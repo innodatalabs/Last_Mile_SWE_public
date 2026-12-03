@@ -1,0 +1,1138 @@
+[?2004hroot@182eeb90fbd9:/app# cat src/common/metrics/Cargo.toml; cat src/common/metrics/src/lib.rs | head -250; rg '^(serde_json|serde|sha2|crc32fast|indexmap|thiserroor) =' Cargo.toml; ls ~/.cargo; ls src/common/metrics/src
+[?2004l[package]
+name = "risingwave_common_metrics"
+version = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+auto_impl = "1"
+bytes = "1"
+cfg-or-panic = "0.2"
+clap = { workspace = true }
+easy-ext = "1"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
+http = "1"
+hyper = { version = "1" }
+hyper-util = { version = "0.1", features = ["client-legacy"] }
+hytra = { workspace = true }
+itertools = { workspace = true }
+parking_lot = { workspace = true }
+pin-project-lite = { workspace = true }
+prometheus = { version = "0.14" }
+rw_resource_util = { workspace = true }
+serde = { workspace = true }
+thiserror-ext = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
+tracing = "0.1"
+tracing-subscriber = "0.3.20"
+
+[target.'cfg(not(madsim))'.dependencies]
+http-body = "1"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+procfs = { version = "0.18", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+darwin-libproc = { git = "https://github.com/risingwavelabs/darwin-libproc.git", rev = "a502be24bd0971463f5bcbfe035a248d8ba503b7" }
+libc = "0.2"
+mach2 = "0.7"
+
+[lints]
+workspace = true
+// Copyright 2024 RisingWave Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![feature(type_alias_impl_trait)]
+#![feature(impl_trait_in_assoc_type)]
+#![feature(register_tool)]
+#![feature(trait_alias)]
+#![register_tool(rw)]
+
+use std::ops::Deref;
+use std::sync::LazyLock;
+
+use hytra::TrAdder;
+use prometheus::core::{Atomic, AtomicU64, GenericCounter, GenericGauge};
+use prometheus::proto::Metric;
+use prometheus::register_int_counter_with_registry;
+use tracing::Subscriber;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::LookupSpan;
+
+mod error_metrics;
+mod gauge_ext;
+mod guarded_metrics;
+mod metrics;
+pub mod monitor;
+mod relabeled_metric;
+
+pub use error_metrics::*;
+pub use gauge_ext::*;
+pub use guarded_metrics::*;
+pub use metrics::*;
+pub use relabeled_metric::*;
+
+#[derive(Debug)]
+pub struct TrAdderAtomic(TrAdder<i64>);
+
+impl Atomic for TrAdderAtomic {
+    type T = i64;
+
+    fn new(val: i64) -> Self {
+        let v = TrAdderAtomic(TrAdder::new());
+        v.0.inc(val);
+        v
+    }
+
+    fn set(&self, _val: i64) {
+        panic!("TrAdderAtomic doesn't support set operation.")
+    }
+
+    fn get(&self) -> i64 {
+        self.0.get()
+    }
+
+    fn inc_by(&self, delta: i64) {
+        self.0.inc(delta)
+    }
+
+    fn dec_by(&self, delta: i64) {
+        self.0.inc(-delta)
+    }
+}
+
+pub type TrAdderGauge = GenericGauge<TrAdderAtomic>;
+
+/// [`MetricsLayer`] is a struct used for monitoring the frequency of certain specific logs and
+/// counting them using Prometheus metrics. Currently, it is used to monitor the frequency of retry
+/// occurrences of aws sdk.
+pub struct MetricsLayer {
+    pub aws_sdk_retry_counts: GenericCounter<AtomicU64>,
+}
+
+impl<S> Layer<S> for MetricsLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_event(&self, _event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        // Currently one retry will only generate one debug log,
+        // so we can monitor the number of retry only through the metadata target.
+        // Refer to <https://docs.rs/aws-smithy-client/0.55.3/src/aws_smithy_client/retry.rs.html>
+        self.aws_sdk_retry_counts.inc();
+    }
+}
+
+impl MetricsLayer {
+    #[expect(clippy::new_without_default)]
+    pub fn new() -> Self {
+        static AWS_SDK_RETRY_COUNTS: LazyLock<GenericCounter<AtomicU64>> = LazyLock::new(|| {
+            let registry = crate::monitor::GLOBAL_METRICS_REGISTRY.deref();
+            register_int_counter_with_registry!(
+                "aws_sdk_retry_counts",
+                "Total number of aws sdk retry happens",
+                registry
+            )
+            .unwrap()
+        });
+
+        Self {
+            aws_sdk_retry_counts: AWS_SDK_RETRY_COUNTS.deref().clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum MetricLevel {
+    #[default]
+    Disabled = 0,
+    Critical = 1,
+    Info = 2,
+    Debug = 3,
+}
+
+impl clap::ValueEnum for MetricLevel {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Disabled, Self::Critical, Self::Info, Self::Debug]
+    }
+
+    fn to_possible_value<'a>(&self) -> ::std::option::Option<clap::builder::PossibleValue> {
+        match self {
+            Self::Disabled => Some(clap::builder::PossibleValue::new("disabled").alias("0")),
+            Self::Critical => Some(clap::builder::PossibleValue::new("critical")),
+            Self::Info => Some(clap::builder::PossibleValue::new("info").alias("1")),
+            Self::Debug => Some(clap::builder::PossibleValue::new("debug")),
+        }
+    }
+}
+
+impl PartialEq<Self> for MetricLevel {
+    fn eq(&self, other: &Self) -> bool {
+        (*self as u8).eq(&(*other as u8))
+    }
+}
+
+impl PartialOrd for MetricLevel {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (*self as u8).partial_cmp(&(*other as u8))
+    }
+}
+
+pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {
+    metric
+        .get_label()
+        .iter()
+        .find(|lp| lp.name() == label)
+        .and_then(|lp| lp.value().parse::<T>().ok())
+}
+
+// Must ensure the label exists and can be parsed into `T`
+pub fn get_label_infallible<T: std::str::FromStr>(metric: &Metric, label: &str) -> T {
+    get_label(metric, label).expect("label not found or can't be parsed")
+}
+bash: rg: command not found
+ls: cannot access '/root/.cargo': No such file or directory
+error_metrics.rs  gauge_ext.rs	guarded_metrics.rs  lib.rs  metrics.rs	monitor  relabeled_metric.rs
+[?2004hroot@182eeb90fbd9:/app# grep -E '^(serde_json|sha2|crc32fast|thiserror|indexmap|edition) =' Cargo.toml; grep -A35 'name = "risingwave_common_metrics"' Cargo.lockk; which cargo rustfmt rustc; echo "$CARGO_HOME"; ls /opt; ls -a /app | head -100; grep -A3 -E '^name = "(crc32fast|indexmap|serde_json|sha2)"' Cargo.lock
+[?2004ledition = "2024"
+indexmap = { version = "2.12.0", features = ["serde"] }
+thiserror = "2"
+name = "risingwave_common_metrics"
+version = "3.2.0-alpha"
+dependencies = [
+ "auto_impl",
+ "bytes",
+ "cfg-or-panic",
+ "clap",
+ "darwin-libproc",
+ "easy-ext",
+ "futures",
+ "http 1.5.0",
+ "http-body 1.1.0",
+ "hyper 1.12.0",
+ "hyper-util",
+ "hytra",
+ "itertools 0.14.0",
+ "libc",
+ "mach2 0.7.0",
+ "madsim-tokio",
+ "madsim-tonic",
+ "parking_lot 0.12.5",
+ "pin-project-lite",
+ "procfs 0.18.0",
+ "prometheus",
+ "rw_resource_util",
+ "serde",
+ "thiserror-ext",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "risingwave_common_proc_macro"
+version = "3.2.0-alpha"
+/usr/local/cargo/bin/cargo
+/usr/local/cargo/bin/rustfmt
+/usr/local/cargo/bin/rustc
+/usr/local/cargo
+.
+..
+.agents
+.bk.yaml
+.cargo
+.config
+.dockerignore
+.gemini
+.git
+.git-blame-ignore-revs
+.gitattributes
+.github
+.gitignore
+.pre-commit-config.yaml
+.typos.toml
+.vscode
+AGENTS.md
+CLAUDE.md
+CODEOWNERS
+CONTRIBUTING.md
+Cargo.lock
+Cargo.toml
+LICENSE
+Makefile.toml
+README.md
+SECURITY.md
+ci
+clippy.toml
+codecov.yml
+dashboard
+develop
+docker
+docs
+e2e_test
+grafana
+integration_tests
+java
+licenserc.toml
+lints
+proto
+risedev
+risedev.yml
+rust-toolchain
+rustfmt.toml
+scripts
+src
+standalone
+target
+tomlfmt.toml
+name = "crc32fast"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
+--
+name = "indexmap"
+version = "1.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd070e393353796e801d209ad339e89596eb4c8d430d18ede6a1cced8fafbd99"
+--
+name = "indexmap"
+version = "2.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
+--
+name = "serde_json"
+version = "1.0.145"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "402a6f66d8c709116cf22f558eab210f5a50187f702eb4d7e5ef38d9a7f1c79c"
+--
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+--
+name = "sha2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+[?2004hroot@182eeb90fbd9:/app# cat rust-toolchain; cat /usr/local/cargo/config.toml 2>/dev/null; ls /usr/local/rustup/toolchains; grep -n 'serde_json' Cargo.toml | headd; find src/common -name AGENTS.md
+[?2004l# To update toolchain, do the following:
+# 1. update this file
+# 2. update `ci/.env` to build a new CI image
+# 3. (optional) **follow the instructions in `lints/README.md`** to update the toolchain and dependencies for lints
+
+[toolchain]
+channel = "nightly-2026-06-21"
+1.100.0-x86_64-unknown-linux-gnu  nightly-2026-06-21-x86_64-unknown-linux-gnu
+96:    "serde_json",
+197:# that require serde_json >= 1.0.149, while RisingWave pins serde_json below
+483:# patch to remove preserve_order from serde_json
+[?2004hroot@182eeb90fbd9:/app# cd /app/src/common/metrics; sed -i '/^serde = /a serde_json = "1"\nsha2 = "0.10"\nthiserror = { workspace = true }' Cargo.toml; python3 -- <<'PY'
+[?2004l[?2004h> p='src/lib.rs'
+[?2004l[?2004h> s=open(p).read().replace('mod error_metrics;', 'pub mod alerts;\nmod error_metrics;'); a=s.index('    metric\n',s.index('pub fn get_label<')); b=s.index('\n}',,a); open(p,'w').write(s[:a]+'''    alerts::label_value(metric.get_label().iter().map(|lp| (lp.name(), lp.value())), label)
+[?2004l[?2004h>         .and_then(|value| value.parse().ok())'''+s[b:])
+[?2004l[?2004h> PY
+[?2004l {[?2004hroot@182eeb90fbd9:/app/src/common/metrics# head -14 src/lib.rs > src/alerts.rs; cat >> src/alerts.rs <<'RS'
+[?2004l[?2004h> //! In-memory alert decisions, driven entirely by caller-supplied instants.
+[?2004l[?2004h> 
+[?2004l[?2004h> use std::collections::BTreeMap;
+[?2004l[?2004h> use std::fmt;
+[?2004l[?2004h> 
+[?2004l[?2004h> use serde::{Deserialize, Serialize};
+[?2004l[?2004h> use sha2::{Digest, Sha256};
+[?2004l[?2004h> 
+[?2004l[?2004h> pub fn label_value<'a>(labels: impl IntoIterator<Item = (&'a str, &'a str)>, name: &str) -> Option<&'a str> {
+[?2004l[?2004h>     labels.into_iter().find(|(key, _)| *key == name).map(|(_, value)| value)
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> pub enum Severity { Critical, Warning, None }
+[?2004l[?2004h> impl Severity {
+[?2004l[?2004h>     pub const fn as_str(&self) -> &'static str { match self { Self::Critical => "critical", Self::Warning => "warning", Self::None => "none" } }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl fmt::Display for Severity {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+[?2004lk[?2004h> }
+[?2004l{[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> pub enum AlertState { Raised, Rerouting, Lapsed, Resolved, Abandoned, Orphaned }
+[?2004l[?2004h> impl AlertState {
+[?2004l[?2004h>     pub const fn is_raised(&self) -> bool { matches!(self, Self::Raised) }
+[?2004l[?2004h>     pub const fn is_rerouting(&self) -> bool { matches!(self, Self::Rerouting) }
+[?2004l[?2004h>     pub const fn is_open(&self) -> bool { self.is_raised() || self.is_rerouting() }
+[?2004l[?2004h>     pub const fn is_closed(&self) -> bool { !self.is_open() }
+[?2004l [?2004h>     pub const fn as_str(&self) -> &'static str { match self { Self::Raised => "raised", Self::Rerouting => "rerouting", Self::Lapsed => "lapsed", Self::Resolveed => "resolved", Self::Abandoned => "abandoned", Self::Orphaned => "orphaned" } }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl fmt::Display for AlertState {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+[?2004l[?2004h> pub enum AlertError {
+[?2004l[?2004h>     #[error("zero slot length")] ZeroSlot,
+[?2004l[?2004h>     #[error("zero capacity")] ZeroCapacity,
+[?2004l[?2004h>     #[error("duplicate receiver: {0}")] ReceiverTwice(String),
+[?2004l[?2004h>     #[error("zero notifications for {0}")] ZeroNotifications(String),
+[?2004l[?2004h>     #[error("zero cap for {0}")] ZeroCap(String),
+[?2004l[?2004h>     #[error("unknown receiver: {0}")] UnknownReceiver(String),
+[?2004li[?2004h>     #[error("receiver silenced: {0}")] ReceiverSilenced(String),
+[?2004l[?2004h>     #[error("already open: {0}")] AlreadyRaised(String),
+[?2004l[?2004h>     #[error("slot {slot} is before mark {mark}")] BeforeMark { slot:u64, mark:u64 },
+[?2004l[?2004h>     #[error("no severity for {0}")] NothingToRaise(String),
+[?2004l[?2004h>     #[error("book is full")] Full,
+[?2004l[?2004h>     #[error("receiver full: {0}")] ReceiverFull(String),
+[?2004l[?2004h>     #[error("no notifications left for {0}")] NoNotifications(String),
+[?2004l[?2004h>     #[error("unknown alert: {0}")] NoSuchAlert(String),
+[?2004l[?2004h>     #[error("not raised: {0}")] NotRaised(String),
+[?2004l[?2004h>     #[error("not rerouting: {0}")] NotRerouting(String),
+[?2004l[?2004h>     #[error("not open: {0}")] NotOpen(String),
+[?2004l[?2004h>     #[error("unreadable alert record")] Unreadable,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> struct Receiver { name:String, horizon:u32, notifications:u32, cap:u32 }
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct AlertTerms { slot_secs:u64, capacity:u32, receivers:Vec<Receiver> }
+[?2004l[?2004h> impl AlertTerms {
+[?2004l[?2004h>     pub fn new(slot_secs:u64, capacity:u32)->Self { Self {slot_secs, capacity, receivers:Vec::new()} }
+[?2004l[?2004h>     pub fn receiver(mut self,name:&str,horizon:u32,notifications:u32,cap:u32)->Self { self.receivers.push(Receiver{name:name.into(),horizon,notifications,cap})); self }
+[?2004l[?2004h>     pub fn slot_secs(&self)->u64 {self.slot_secs}
+[?2004l[?2004h>     pub fn capacity(&self)->u32 {self.capacity}
+[?2004l[?2004h>     pub fn receivers(&self)->Vec<String>{self.receivers.iter().map(|r| r.name.clone()).collect()}
+[?2004l[?2004h>     fn get(&self,name:&str)->Option<&Receiver>{self.receivers.iter().find(|r|r.name==name)}
+[?2004l[?2004h>     pub fn horizon_of(&self,receiver:&str)->Option<u32>{self.get(receiver).map(|r| r.horizon)}
+[?2004l[?2004h>     pub fn notifications_of(&self,receiver:&str)->Option<u32>{self.get(receiver).map(|r| r.notifications)}
+[?2004l[?2004h>     pub fn cap_of(&self,receiver:&str)->Option<u32>{self.get(receiver).map(|r| r.cap)}
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> pub struct Alert { fingerprint:String, receiver:String, check:String, severity:Severity, state:AlertState, since:u64 }
+[?2004l[?2004h> impl Alert {
+[?2004l[?2004h>     pub fn fingerprint(&self)->&str { &self.fingerprint }
+[?2004l[?2004h>     pub fn receiver(&self)->&str { &self.receiver }
+[?2004l[?2004h>     pub fn check(&self)->&str { &self.check }
+[?2004l[?2004h>     pub fn severity(&self)->Severity { self.severity }
+[?2004l[?2004h>     pub fn state(&self)->AlertState { self.state }
+[?2004l[?2004h>     pub fn since(&self)->u64 { self.since }
+[?2004l[?2004h>     pub fn is_open(&self)->bool { self.state.is_open() }
+[?2004l[?2004h>     pub fn is_closed(&self)->bool { self.state.is_closed() }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> struct ReceiverState { used:u32, last_reset:Option<u64>, silenced:bool }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+[?2004l[?2004h> struct Entries { mark:u64, alerts:Vec<Alert>, receivers:BTreeMap<String,ReceiverState> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct AlertBook { terms:AlertTerms, entries:Entries }
+[?2004l[?2004h> impl AlertBook {
+[?2004l[?2004h>     pub fn open(terms:AlertTerms)->Result<Self,AlertError>{
+[?2004l[?2004h>         if terms.slot_secs==0 { return Err(AlertError::ZeroSlot); }
+[?2004l[?2004h>         if terms.capacity==0 { return Err(AlertError::ZeroCapacity); }
+[?2004l[?2004h>         let mut entries=Entries::default();
+[?2004l[?2004h>         for r in &terms.receivers {
+[?2004l[?2004h>             if entries.receivers.insert(r.name.clone(), ReceiverState::default()).is_some() {return Err(AlertError::ReceiverTwice(r.name.clone()));}
+[?2004l[?2004h>             if r.notifications==0 {return Err(AlertError::ZeroNotifications(r.name.clone()));}
+[?2004l[?2004h>             if r.cap==0 {return Err(AlertError::ZeroCap(r.name.clone()));}
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(Self { terms,entries })
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn terms(&self)->&AlertTerms { &self.terms }
+[?2004l[?2004h>     pub fn mark(&self)->u64 { self.entries.mark }
+[?2004l[?2004h>     fn slot(&self, at:u64)->Result<u64, AlertError> { let slot=at/self.terms.slot_secs; if slot<self.mark(){ Err(AlertError::BeforeMark {slot, mark:self.mark())}) } else { Ok(slot) } }
+[?2004l[?2004h>     fn alert(&self, fingerprint:&str)->Option<&Alert> { self.entries.alerts.iter().find(|a|a.fingerprint==fingerprint) }
+[?2004l[?2004h>     fn alert_mut(&mut self, fingerprint:&str)->Result<&mut Alert,AlertError> { self.entries.alerts.iter_mut().find(|a| a.fingerprint==fingerprint).ok_or_else(||| AlertError::NoSuchAlert(fingerprint.into())) }
+[?2004l[?2004h>     fn receiver_mut(&mut self, receiver:&str)->Result<&mut ReceiverState,AlertError>{ self.entries.receivers.get_mut(receiver).ok_or_else(||AlertError::UnknownnReceiver(receiver.into())) }
+[?2004l[?2004h>     fn notify(&mut self, receiver:&str)->Result<(),AlertError> {
+[?2004l[?2004h>         let limit=self.terms.notifications_of(receiver).ok_or_else(||AlertError::UnknownReceiver(receiver.into()))?;
+[?2004l[?2004h>         let state=self.receiver_mut(receiver)?;
+[?2004l[?2004h>         if state.used>=limit { return Err(AlertError::NoNotifications(receiver.into())); }
+[?2004l[?2004h>         state.used+=1; Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> RS
+[?2004l[?2004hroot@182eeb90fbd9:/app/src/common/metrics# sed -n '477,495p' /app/Cargo.toml; ls /app/serde_json; CARGO_NET_OFFLINE=true cargo check -p risingwave_common_metricss >/tmp/alert-check.log 2>&1 &
+[?2004l# tokio-stream = { git = "https://github.com/madsim-rs/tokio.git", rev = "0dd1055" }
+tokio-postgres = { git = "https://github.com/madsim-rs/rust-postgres.git", rev = "ac00d88" }
+tokio-retry = { git = "https://github.com/madsim-rs/rust-tokio-retry.git", rev = "95e2fd3" }
+# sqlx version: v0.8.2
+# patch diffs: https://github.com/madsim-rs/sqlx/pull/4, https://github.com/madsim-rs/sqlx/pull/5
+sqlx = { git = "https://github.com/madsim-rs/sqlx.git", rev = "d43f1f28c0a2ec28144d81fdf78706ce30002b59" }
+# patch to remove preserve_order from serde_json
+bson = { git = "https://github.com/risingwavelabs/bson-rust", tag = "v2.15.0-json-no-preserve_order" }
+# patch to revert `Hash for StringRef` for compatibility with `&str` in vnode
+jsonbb = { git = "https://github.com/risingwavelabs/jsonbb.git", rev = "f618cd8c9bc517f35dec192d4e7553650894a011" }
+
+# patch to make zstd version compatible:
+# desired v4.9.0+2.10.0 requires: zstd-sys >= 2.0.15
+# conflict: parquet@54 requires: zstd-sys <= 2.0.13
+# why this patch work with zstd-sys < 2.0.15?
+# in the last release v4.8.0+2.3.0, the zstd-sys requirement is 2.0.6 < 2.0.13, and the release does not contain zstd related changes
+rdkafka-sys = { git = "https://github.com/risingwavelabs/rust-rdkafka", package = "rdkafka-sys", branch = "downgrade-zstd" }
+
+# Keep prost aligned with tonic-build 0.14.x used by madsim-tonic-build.
+ls: cannot access '/app/serde_json': No such file or directory
+[1] 335
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# cat >> src/alerts.rs <<'RS'
+[?2004l[?2004h>     pub fn raise(&mut self, fingerprint:&str,receiver:&str,check:&str,severity:Severity,at:u64)->Result<(),AlertError>{
+[?2004l[?2004h>         let r=self.terms.get(receiver).ok_or_else(||AlertError::UnknownReceiver(receiver.into()))?;
+[?2004lve[?2004h>         if self.entries.receivers[receiver].silenced {return Err(AlertError::ReceiverSilenced(receiver.into()));}
+[?2004l[?2004h>         if self.alert(fingerprint).is_some_and(Alert::is_open) {return Err(AlertError::AlreadyRaised(fingerprint.into()));}
+[?2004l[?2004h>         let since=self.slot(at)?;
+[?2004l[?2004h>         if severity==Severity::None {return Err(AlertError::NothingToRaise(fingerprint.into()));}
+[?2004l[?2004h>         if self.open_count()>=self.terms.capacity {return Err(AlertError::Full);}
+[?2004l[?2004h>         if self.receiver_open_count(receiver)>=r.cap {return Err(AlertError::ReceiverFull(receiver.into()));}
+[?2004l[?2004h>         self.notify(receiver)?;
+[?2004l[?2004h>         self.entries.alerts.retain(|a|a.fingerprint!=fingerprint);
+[?2004l[?2004h>         self.entries.alerts.push(Alert { fingerprint:fingerprint.into(),receiver:receiver.into(),check:check.into(), severity,state:AlertState::Raised,since }));
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn begin_reroute(&mut self,fingerprint:&str)->Result<(),AlertError>{
+[?2004l[?2004h>         let alert=self.alert_mut(fingerprint)?;
+[?2004l[?2004h>         if !alert.state.is_raised(){return Err(AlertError::NotRaised(fingerprint.into()));}
+[?2004l[?2004h>         alert.state=AlertState::Rerouting; Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn rerouted(&mut self,fingerprint:&str,check:&str,severity:Severity,at:u64)->Result<(),AlertError>{
+[?2004l[?2004h>         let idx=self.entries.alerts.iter().position(|a|a.fingerprint==fingerprint).ok_or_else(||AlertError::NoSuchAlert(fingerprint.into()))?;
+[?2004l[?2004h>         let alert=&self.entries.alerts[idx];
+[?2004l[?2004h>         if !alert.state.is_rerouting(){return Err(AlertError::NotRerouting(fingerprint.into()));}
+[?2004l[?2004h>         let slot=self.slot(at)?;
+[?2004l[?2004h>         let receiver=alert.receiver.clone();
+[?2004l[?2004h>         self.notify(&receiver)?;
+[?2004l[?2004h>         let alert=&mut self.entries.alerts[idx];
+[?2004l[?2004h>         if severity==Severity::None {alert.state=AlertState::Resolved;} else {
+[?2004l[?2004h>             alert.check=check.into(); alert.severity=severity; alert.since=slot; alert.state=AlertState::Raised;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn resolve(&mut self,fingerprint:&str)->Result<(),AlertError>{
+[?2004l[?2004h>         let alert=self.alert_mut(fingerprint)?;
+[?2004l[?2004h>         if !alert.is_open(){return Err(AlertError::NotOpen(fingerprint.into()));}
+[?2004l[?2004h>         alert.state=AlertState::Resolved; Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn reset(&mut self,receiver:&str,at:u64)->Result<(),AlertError>{
+[?2004l[?2004h>         if !self.entries.receivers.contains_key(receiver){return Err(AlertError::UnknownReceiver(receiver.into()));}
+[?2004l[?2004h>         let slot=self.slot(at)?;
+[?2004l[?2004h>         let r=self.receiver_mut(receiver)?; r.used=0; r.last_reset=Some(slot); Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn silence(&mut self,receiver:&str)->Result<(),AlertError>{self.receiver_mut(receiver)?.silenced=true; Ok(())}
+[?2004l[?2004h>     pub fn unsilence(&mut self,receiver:&str)->Result<(),AlertError>{self.receiver_mut(receiver)?.silenced=false; Ok(())}
+[?2004l[?2004h>     pub fn sweep(&mut self,at:u64)->Result<Vec<String>,AlertError>{
+[?2004l[?2004h>         let mark=self.slot(at)?;
+[?2004l[?2004h>         let mut lapsed=Vec::new();
+[?2004lr[?2004h>         for alert in &mut self.entries.alerts {
+[?2004l[?2004h>             if alert.state.is_raised() && Self::deadline(&self.terms,alert)<mark {
+[?2004l[?2004h>                 alert.state=AlertState::Lapsed; lapsed.push(alert.fingerprint.clone());
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         self.entries.mark=mark; Ok(lapsed)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn deadline(terms:&AlertTerms,alert:&Alert)->u64{alert.since.saturating_add(terms.horizon_of(&alert.receiver).unwrap_or_default().into())}
+[?2004l[?2004h>     pub fn alert_of(&self,fingerprint:&str)->Option<Alert>{self.alert(fingerprint).cloned()}
+[?2004l[?2004h>     pub fn state(&self,fingerprint:&str)->Option<AlertState>{self.alert(fingerprint).map(Alert::state)}
+[?2004l[?2004h>     pub fn firing_as(&self,fingerprint:&str)->Option<(String,Severity)>{self.alert(fingerprint).filter(|a|a.is_open()).map(|a|(a.check.clone(),a.severity))}
+[?2004l[?2004h>     pub fn fresh_through(&self,fingerprint:&str)->Option<u64>{self.alert(fingerprint).map(|a|Self::deadline(&self.terms,a))}
+[?2004l[?2004h>     fn matching(&self, predicate:impl Fn(&Alert)->bool)->Vec<String>{self.entries.alerts.iter().filter(|a|predicate(a)).map(|a|a.fingerprint.clone()).collect())}
+[?2004l[?2004h>     pub fn fingerprints(&self)->Vec<String>{self.matching(|_|true)}
+[?2004l[?2004h>     pub fn raised(&self,receiver:&str)->Vec<String>{self.matching(|a|a.state.is_raised() && a.receiver==receiver)}
+[?2004l[?2004h>     pub fn rerouting(&self)->Vec<String>{self.matching(|a|a.state.is_rerouting())}
+[?2004l-[?2004h>     pub fn critical(&self)->Vec<String>{self.matching(|a|a.is_open() && a.severity==Severity::Critical)}
+[?2004l[?2004h>     pub fn lapsing_by(&self,slot:u64)->Vec<String>{self.matching(|a|a.state.is_raised() && Self::deadline(&self.terms,a)<=slot)}
+[?2004l[?2004h>     pub fn next_lapse(&self,receiver:&str)->Option<(String,u64)>{self.entries.alerts.iter().filter(|a|a.receiver==receiver && a.state.is_raised()).map(|a|(a,Seelf::deadline(&self.terms,a))).min_by_key(|(_,slot)|*slot).map(|(a,slot)|(a.fingerprint.clone(),slot))}
+[?2004l[?2004h>     pub fn open_count(&self)->u32 {self.entries.alerts.iter().filter(|a|a.is_open()).count() as u32}
+[?2004l[?2004h>     fn receiver_open_count(&self,receiver:&str)->u32 {self.entries.alerts.iter().filter(|a|a.receiver==receiver && a.is_open()).count() as u32}
+[?2004l[?2004h>     pub fn open_of(&self,receiver:&str)->Option<u32>{self.entries.receivers.get(receiver).map(|_|self.receiver_open_count(receiver))}
+[?2004l[?2004h>     pub fn notifications_left(&self,receiver:&str)->Option<u32>{self.terms.notifications_of(receiver).map(|n|n.saturating_sub(self.entries.receivers[receiver]..used))}
+[?2004l[?2004h>     pub fn is_silenced(&self,receiver:&str)->Option<bool>{self.entries.receivers.get(receiver).map(|r|r.silenced)}
+[?2004l[?2004h>     pub fn last_reset(&self,receiver:&str)->Option<u64>{self.entries.receivers.get(receiver)?.last_reset}
+[?2004l[?2004h>     pub fn tally_of(&self,receiver:&str)->Tally{
+[?2004l[?2004h>         let mut tally=Tally::default();
+[?2004l[?2004h>         for a in self.entries.alerts.iter().filter(|a|a.receiver==receiver){
+[?2004l[?2004h>             match a.state { AlertState::Raised=>tally.raised+=1, AlertState::Rerouting=>tally.rerouting+=1, AlertState::Lapsed=>tally.lapsed+=1,AlertState::Ressolved=>tally.resolved+=1,AlertState::Abandoned=>tally.abandoned+=1,AlertState::Orphaned=>tally.orphaned+=1 }
+[?2004l[?2004h>             if a.is_open() && a.severity==Severity::Critical { tally.critical+=1; }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         tally
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn tallies(&self)->Vec<ReceiverTally>{self.terms.receivers.iter().map(|r|ReceiverTally{receiver:r.name.clone(),tally:self.tally_of(&r.name)}).collect())}
+[?2004l[?2004h> 
+[?2004l[?2004h>     const HEADER:&'static [u8]=b"RWALERT\x01";
+[?2004l[?2004h>     pub fn write(&self)->Vec<u8>{
+[?2004l[?2004h>         let mut bytes=Self::HEADER.to_vec();
+[?2004l[?2004h>         serde_json::to_writer(&mut bytes,&self.entries).expect("alert records serialize to JSON");
+[?2004l[?2004h>         let digest=Sha256::digest(&bytes);
+[?2004l[?2004h>         bytes.extend_from_slice(&digest); bytes
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn read(record:&[u8],terms:&AlertTerms)->Result<Self,AlertError>{
+[?2004l[?2004h>         let mut book=Self::open(terms.clone())?;
+[?2004l[?2004h>         let (body,digest)=record.split_at_checked(record.len().checked_sub(32).ok_or(AlertError::Unreadable)?).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>         let json=body.strip_prefix(Self::HEADER).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>         if &Sha256::digest(body)[..]!=digest {return Err(AlertError::Unreadable);}
+[?2004l[?2004h>         let saved:Entries=serde_json::from_slice(json).map_err(|_|AlertError::Unreadable)?;
+[?2004l[?2004h>         book.entries.mark=saved.mark;
+[?2004l[?2004h>         book.entries.alerts=saved.alerts;
+[?2004l[?2004h>         for a in &mut book.entries.alerts {
+[?2004l[?2004h>             if a.state.is_rerouting(){a.state=AlertState::Abandoned;}
+[?2004l[?2004h>             else if a.is_open() && terms.get(&a.receiver).is_none(){a.state=AlertState::Orphaned;}
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (name,state) in saved.receivers {if let Some(r)=book.entries.receivers.get_mut(&name){*r=state;}}
+[?2004l[?2004h>         Ok(book)
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct Tally { raised:u32, rerouting:u32, lapsed:u32, resolved:u32, abandoned:u32, orphaned:u32, critical:u32 }
+[?2004l[?2004h> impl Tally {
+[?2004l[?2004h>     pub fn alerts(&self)->u32 {self.open()+self.lapsed+self.resolved+self.abandoned+self.orphaned}
+[?2004l[?2004h>     pub fn open(&self)->u32 {self.raised+self.rerouting}
+[?2004l[?2004h>     pub fn is_empty(&self)->bool{self.alerts()==0}
+[?2004l[?2004h> RS
+[?2004l[?2004hroot@182eeb90fbd9:/app/src/common/metrics# for field in raised rerouting lapsed resolved abandoned orphaned critical; do echo "    pub fn $field(&self)->u32 {sellf.$field}" >> src/alerts.rs; done
+[?2004l[?2004hroot@182eeb90fbd9:/app/src/common/metrics# cat >> src/alerts.rs <<'RS'
+[?2004l[?2004h> }
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct ReceiverTally { receiver:String, tally:Tally }
+[?2004l[?2004h> impl ReceiverTally {
+[?2004l[?2004h>     pub fn receiver(&self)->&str {&self.receiver}
+[?2004l[?2004h>     pub fn tally(&self)->Tally {self.tally}
+[?2004l[?2004h> }
+[?2004l[?2004h> RS
+[?2004l[?2004hroot@182eeb90fbd9:/app/src/common/metrics# cat /tmp/alert-check.log | tail -50; git diff --stat; rustfmt --edition 2024 src/alerts.rs src/lib.rs
+[?2004l src/common/metrics/Cargo.toml | 3 [32m+++[m
+ src/common/metrics/src/lib.rs | 8 [32m+++[m[31m-----[m
+ 2 files changed, 6 insertions(+), 5 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K/ert-check.log; git status --short; cat /app/.cargo/config.toml | head -80; ls [K[7mLine too long[27m
+Pattern not found
+[K[1]+  Exit 101                CARGO_NET_OFFLINE=true cargo check -p risingwave_common_metrics > /tmp/alert-check.log 2>&1
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# /usr/local/cargo/registry/src/* | grep -E '^(sha2|serde_json|thiserror)-'; cargo test --offline -p risingwave_common_mmetrics --lib >/tmp/alert-tests.log 2>&1 &
+[?2004lbash: /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f: Is a directory
+[1] 414
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# export GIT_PAGER=cat PAGER=cat; cat /tmp/alert-tests.log; tail -50 /tmp/alert-check.log; git status --short; ls /usr/llocal/cargo/registry/src/* | grep -E '^(sha2|serde_json|thiserror)-'; ls /app/target; head -20 src/alerts.rs
+[?2004lerror: failed to download `block-buffer v0.10.4`
+
+Caused by:
+  attempting to make an HTTP request, but --offline was specified
+[1]+  Exit 101                cargo test --offline -p risingwave_common_metrics --lib > /tmp/alert-tests.log 2>&1
+error: failed to download `block-buffer v0.10.4`
+
+Caused by:
+  attempting to make an HTTP request, but --offline was specified
+ [31mM[m ../../../Cargo.lock
+ [31mM[m Cargo.toml
+ [31mM[m src/lib.rs
+[31m??[m src/alerts.rs
+serde_json-1.0.145
+thiserror-1.0.63
+thiserror-2.0.17
+thiserror-ext-0.3.1-alpha.2
+thiserror-ext-derive-0.3.1-alpha.2
+thiserror-impl-1.0.63
+thiserror-impl-2.0.17
+CACHEDIR.TAG  debug
+// Copyright 2024 RisingWave Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! In-memory alert decisions, driven entirely by caller-supplied instants.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# ls /usr/local/cargo/registry/src/* | grep -Ei '^(crc|ring-|xxhash|blake|adler|sha|digest|twox)'; git diff /app/Cargo.llock | head -100; sed -n '/const HEADER/,+50p' src/alerts.rs; ls /app/target/debug/deps | grep -Ei 'crc|blake|ring-' | head
+[?2004ladler-1.0.2
+sharded-slab-0.1.4
+diff --git a/Cargo.lock b/Cargo.lock
+index 54c5e2a..cfa858a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -14455,6 +14455,9 @@ dependencies = [
+  "prometheus",
+  "rw_resource_util",
+  "serde",
++ "serde_json",
++ "sha2 0.10.9",
++ "thiserror 2.0.17",
+  "thiserror-ext",
+  "tower-layer",
+  "tower-service",
+    const HEADER: &'static [u8] = b"RWALERT\x01";
+
+    pub fn open(terms: AlertTerms) -> Result<Self, AlertError> {
+        if terms.slot_secs == 0 {
+            return Err(AlertError::ZeroSlot);
+        }
+        if terms.capacity == 0 {
+            return Err(AlertError::ZeroCapacity);
+        }
+        let mut entries = Entries::default();
+        for r in &terms.receivers {
+            if entries
+                .receivers
+                .insert(r.name.clone(), ReceiverState::default())
+                .is_some()
+            {
+                return Err(AlertError::ReceiverTwice(r.name.clone()));
+            }
+            if r.notifications == 0 {
+                return Err(AlertError::ZeroNotifications(r.name.clone()));
+            }
+            if r.cap == 0 {
+                return Err(AlertError::ZeroCap(r.name.clone()));
+            }
+        }
+        Ok(Self { terms, entries })
+    }
+
+    pub fn terms(&self) -> &AlertTerms {
+        &self.terms
+    }
+
+    pub fn mark(&self) -> u64 {
+        self.entries.mark
+    }
+
+    fn slot(&self, at: u64) -> Result<u64, AlertError> {
+        let slot = at / self.terms.slot_secs;
+        if slot < self.mark() {
+            Err(AlertError::BeforeMark {
+                slot,
+                mark: self.mark(),
+            })
+        } else {
+            Ok(slot)
+        }
+    }
+
+    fn alert(&self, fingerprint: &str) -> Option<&Alert> {
+        self.entries
+            .alerts
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# grep -n -A27 'pub fn write' src/alerts.rs; grep -n 'pub fn adler' /usr/local/cargo/registry/src/*/adler-*/src/lib.rs
+[?2004l600:    pub fn write(&self) -> Vec<u8> {
+601-        let mut bytes = Self::HEADER.to_vec();
+602-        serde_json::to_writer(&mut bytes, &self.entries).expect("alert records serialize to JSON");
+603-        let digest = Sha256::digest(&bytes);
+604-        bytes.extend_from_slice(&digest);
+605-        bytes
+606-    }
+607-
+608-    pub fn read(record: &[u8], terms: &AlertTerms) -> Result<Self, AlertError> {
+609-        let mut book = Self::open(terms.clone())?;
+610-        let (body, digest) = record
+611-            .split_at_checked(record.len().checked_sub(32).ok_or(AlertError::Unreadable)?)
+612-            .ok_or(AlertError::Unreadable)?;
+613-        let json = body
+614-            .strip_prefix(Self::HEADER)
+615-            .ok_or(AlertError::Unreadable)?;
+616-        if &Sha256::digest(body)[..] != digest {
+617-            return Err(AlertError::Unreadable);
+618-        }
+619-        let saved: Entries = serde_json::from_slice(json).map_err(|_| AlertError::Unreadable)?;
+620-        book.entries.mark = saved.mark;
+621-        book.entries.alerts = saved.alerts;
+622-        for a in &mut book.entries.alerts {
+623-            if a.state.is_rerouting() {
+624-                a.state = AlertState::Abandoned;
+625-            } else if a.is_open() && terms.get(&a.receiver).is_none() {
+626-                a.state = AlertState::Orphaned;
+627-            }
+170:pub fn adler32_slice(data: &[u8]) -> u32 {
+206:pub fn adler32<R: BufRead>(mut reader: R) -> io::Result<u32> {
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# sed -i '/^sha2 = /d; /^auto_impl/i adler = "1"' Cargo.toml; python3 - <<'PY'
+[?2004l[?2004h> p='src/alerts.rs';s=open(p).read().replace('use sha2::{Digest, Sha256};\n','').replace('Sha256::digest(&bytes)','adler::adler32_slice(&bytes).to_le_bytes()');ii=s.index('        let (body, digest)');j=s.index('        let json',i);s=s[:i]+'''        let end = record.len().checked_sub(4).ok_or(AlertError::Unreadable)?; Mi=s.index('        let (body, digest)');j=s.index('        let json',i);s=s[:i]+'''        let end = record.len().checked_sub(4).ok_or(AlertError::Unreadable)?[K;
+[?2004l[?2004h>         let (body, checksum) = record.split_at(end);
+[?2004l[?2004h> '''+s[j:];s=s.replace('&Sha256::digest(body)[..] != digest','adler::adler32_slice(body).to_le_bytes() != checksum');open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@182eeb90fbd9:/app/src/common/metrics# rustfmt --edition 2024 src/alerts.rs; cargo test --offline -p risingwave_common_metrics --lib >/tmp/alert-tests.log 2>>&1 &
+[?2004l[1] 530
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# tail -40 /tmp/alert-tests.log; git diff --check; git diff -- Cargo.toml src/lib.rs /app/Cargo.lock; sed -n '1,160p' srrc/alerts.rs
+[?2004l   Compiling adler v1.0.2
+   Compiling serde_json v1.0.145
+   Compiling miniz_oxide v0.7.2
+   Compiling backtrace v0.3.69
+   Compiling parking_lot_core v0.9.12
+   Compiling parking_lot v0.12.5
+   Compiling prometheus v0.14.0
+   Compiling risingwave_common_metrics v3.2.0-alpha (/app/src/common/metrics)
+    Finished `test` profile [unoptimized] target(s) in 4.14s
+     Running unittests src/lib.rs (/app/target/debug/deps/risingwave_common_metrics-f8214657a2069bab)
+
+running 12 tests
+test monitor::in_mem::tests::test_count_map ... ok
+test monitor::in_mem::tests::test_count_map_drop ... ok
+test guarded_metrics::tests::test_short_lived_guarded_gauge ... ok
+test guarded_metrics::tests::test_label_guarded_metrics_drop ... ok
+test relabeled_metric::tests::test_aggregation_follows_the_effective_first_label ... ok
+test relabeled_metric::tests::test_debug_passthrough_and_distinct_groups ... ok
+test relabeled_metric::tests::test_max_aggregation_ignores_absent_contributions ... ok
+test relabeled_metric::tests::test_min_aggregation_ignores_absent_contributions ... ok
+test relabeled_metric::tests::test_max_aggregation_update_clone_and_drop ... ok
+test relabeled_metric::tests::test_min_aggregation_ignores_uninitialized_handles ... ok
+test relabeled_metric::tests::test_sum_aggregation_update_clone_and_drop ... ok
+test relabeled_metric::tests::test_concurrent_adds_and_sets_keep_exported_value_consistent ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[1]+  Done                    cargo test --offline -p risingwave_common_metrics --lib > /tmp/alert-tests.log 2>&1
+[1mdiff --git a/Cargo.lock b/Cargo.lock[m
+[1mindex 54c5e2a..1e340cb 100644[m
+[1m--- a/Cargo.lock[m
+[1m+++ b/Cargo.lock[m
+[36m@@ -14432,6 +14432,7 @@[m [mdependencies = [[m
+ name = "risingwave_common_metrics"[m
+ version = "3.2.0-alpha"[m
+ dependencies = [[m
+[32m+[m[32m "adler",[m
+  "auto_impl",[m
+  "bytes",[m
+  "cfg-or-panic",[m
+[36m@@ -14455,6 +14456,8 @@[m [mdependencies = [[m
+  "prometheus",[m
+  "rw_resource_util",[m
+  "serde",[m
+[32m+[m[32m "serde_json",[m
+[32m+[m[32m "thiserror 2.0.17",[m
+  "thiserror-ext",[m
+  "tower-layer",[m
+  "tower-service",[m
+[1mdiff --git a/src/common/metrics/Cargo.toml b/src/common/metrics/Cargo.toml[m
+[1mindex d53341d..ad1813b 100644[m
+[1m--- a/src/common/metrics/Cargo.toml[m
+[1m+++ b/src/common/metrics/Cargo.toml[m
+[36m@@ -8,6 +8,7 @@[m [mlicense = { workspace = true }[m
+ repository = { workspace = true }[m
+ [m
+ [dependencies][m
+[32m+[m[32madler = "1"[m
+ auto_impl = "1"[m
+ bytes = "1"[m
+ cfg-or-panic = "0.2"[m
+[36m@@ -24,6 +25,8 @@[m [mpin-project-lite = { workspace = true }[m
+ prometheus = { version = "0.14" }[m
+ rw_resource_util = { workspace = true }[m
+ serde = { workspace = true }[m
+[32m+[m[32mserde_json = "1"[m
+[32m+[m[32mthiserror = { workspace = true }[m
+ thiserror-ext = { workspace = true }[m
+ tokio = { workspace = true }[m
+ tonic = { workspace = true }[m
+[1mdiff --git a/src/common/metrics/src/lib.rs b/src/common/metrics/src/lib.rs[m
+[1mindex 9f54fd3..c78193c 100644[m
+[1m--- a/src/common/metrics/src/lib.rs[m
+[1m+++ b/src/common/metrics/src/lib.rs[m
+[36m@@ -30,6 +30,7 @@[m [muse tracing_subscriber::Layer;[m
+ use tracing_subscriber::layer::Context;[m
+ use tracing_subscriber::registry::LookupSpan;[m
+ [m
+[32m+[m[32mpub mod alerts;[m
+ mod error_metrics;[m
+ mod gauge_ext;[m
+ mod guarded_metrics;[m
+[36m@@ -149,11 +150,11 @@[m [mimpl PartialOrd for MetricLevel {[m
+ }[m
+ [m
+ pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {[m
+[31m-    metric[m
+[31m-        .get_label()[m
+[31m-        .iter()[m
+[31m-        .find(|lp| lp.name() == label)[m
+[31m-        .and_then(|lp| lp.value().parse::<T>().ok())[m
+[32m+[m[32m    alerts::label_value([m
+[32m+[m[32m        metric.get_label().iter().map(|lp| (lp.name(), lp.value())),[m
+[32m+[m[32m        label,[m
+[32m+[m[32m    )[m
+[32m+[m[32m    .and_then(|value| value.parse().ok())[m
+ }[m
+ [m
+ // Must ensure the label exists and can be parsed into `T`[m
+// Copyright 2024 RisingWave Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! In-memory alert decisions, driven entirely by caller-supplied instants.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub fn label_value<'a>(
+    labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+    name: &str,
+) -> Option<&'a str> {
+    labels
+        .into_iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Severity {
+    Critical,
+    Warning,
+    None,
+}
+impl Severity {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Warning => "warning",
+            Self::None => "none",
+        }
+    }
+}
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertState {
+    Raised,
+    Rerouting,
+    Lapsed,
+    Resolved,
+    Abandoned,
+    Orphaned,
+}
+impl AlertState {
+    pub const fn is_raised(&self) -> bool {
+        matches!(self, Self::Raised)
+    }
+
+    pub const fn is_rerouting(&self) -> bool {
+        matches!(self, Self::Rerouting)
+    }
+
+    pub const fn is_open(&self) -> bool {
+        self.is_raised() || self.is_rerouting()
+    }
+
+    pub const fn is_closed(&self) -> bool {
+        !self.is_open()
+    }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Raised => "raised",
+            Self::Rerouting => "rerouting",
+            Self::Lapsed => "lapsed",
+            Self::Resolved => "resolved",
+            Self::Abandoned => "abandoned",
+            Self::Orphaned => "orphaned",
+        }
+    }
+}
+impl fmt::Display for AlertState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AlertError {
+    #[error("zero slot length")]
+    ZeroSlot,
+    #[error("zero capacity")]
+    ZeroCapacity,
+    #[error("duplicate receiver: {0}")]
+    ReceiverTwice(String),
+    #[error("zero notifications for {0}")]
+    ZeroNotifications(String),
+    #[error("zero cap for {0}")]
+    ZeroCap(String),
+    #[error("unknown receiver: {0}")]
+    UnknownReceiver(String),
+    #[error("receiver silenced: {0}")]
+    ReceiverSilenced(String),
+    #[error("already open: {0}")]
+    AlreadyRaised(String),
+    #[error("slot {slot} is before mark {mark}")]
+    BeforeMark { slot: u64, mark: u64 },
+    #[error("no severity for {0}")]
+    NothingToRaise(String),
+    #[error("book is full")]
+    Full,
+    #[error("receiver full: {0}")]
+    ReceiverFull(String),
+    #[error("no notifications left for {0}")]
+    NoNotifications(String),
+    #[error("unknown alert: {0}")]
+    NoSuchAlert(String),
+    #[error("not raised: {0}")]
+    NotRaised(String),
+    #[error("not rerouting: {0}")]
+    NotRerouting(String),
+    #[error("not open: {0}")]
+    NotOpen(String),
+    #[error("unreadable alert record")]
+    Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Receiver {
+    name: String,
+    horizon: u32,
+    notifications: u32,
+    cap: u32,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertTerms {
+    slot_secs: u64,
+    capacity: u32,
+    receivers: Vec<Receiver>,
+}
+impl AlertTerms {
+    pub fn new(slot_secs: u64, capacity: u32) -> Self {
+        Self {
+            slot_secs,
+            capacity,
+            receivers: Vec::new(),
+        }
+    }
+
+    pub fn receiver(mut self, name: &str, horizon: u32, notifications: u32, cap: u32) -> Self {
+        self.receivers.push(Receiver {
+            name: name.into(),
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# cargo build --offline --locked -p risingwave_common_metrics >/tmp/alert-build.log 2>&1 && cat >/tmp/alert-smoke.rs <<''RS'
+[?2004l[?2004h> use risingwave_common_metrics::alerts::*;
+[?2004l[?2004h> fn main() {
+[?2004l[?2004h>     let terms = AlertTerms::new(10, 3).receiver("page", 1, 4, 3).receiver("mail", 0, 1, 1);
+[?2004l[?2004h>     let mut b = AlertBook::open(terms.clone()).unwrap();
+[?2004l[?2004h>     b.raise("a", "page", "lag", Severity::Critical, 10).unwrap();
+[?2004l[?2004h>     b.raise("b", "mail", "cpu", Severity::Warning, 20).unwrap();
+[?2004l[?2004h>     assert!(b.sweep(29).unwrap().is_empty());
+[?2004l[?2004h>     assert_eq!(b.lapsing_by(2), ["a", "b"]);
+[?2004l[?2004h>     b.begin_reroute("a").unwrap();
+[?2004l[?2004h>     b.silence("page").unwrap();
+[?2004l[?2004h>     let saved = b.write();
+[?2004l[?2004h>     assert_eq!(b.raise("a", "page", "lag", Severity::None, 0), Err(AlertError::ReceiverSilenced("page".into())));
+[?2004l[?2004h>     assert_eq!(saved, b.write());
+[?2004l[?2004h>     let new_terms = AlertTerms::new(3, 1).receiver("page", 4, 1, 1);
+[?2004l[?2004h>     let c = AlertBook::read(&saved, &new_terms).unwrap();
+[?2004l[?2004h>     assert_eq!(c.state("a"), Some(AlertState::Abandoned));
+[?2004l[?2004h>     assert_eq!(c.state("b"), Some(AlertState::Orphaned));
+[?2004l[?2004h>     assert_eq!(c.notifications_left("page"), Some(0));
+[?2004l[?2004h>     assert_eq!(c.tally_of("mail").orphaned(), 1);
+[?2004l[?2004h>     assert_eq!(b.sweep(30).unwrap(), ["b"]);
+[?2004l[?2004h>     b.rerouted("a", "new", Severity::None, 31).unwrap();
+[?2004l[?2004h>     assert_eq!(b.alert_of("a").unwrap().check(), "lag");
+[?2004l[?2004h>     for i in 0..saved.len() { let mut bad = saved.clone(); bad[i] ^= 1; assert_eq!(AlertBook::read(&bad, &terms), Err(AlertError::Unreadable)); }
+[?2004l[?2004h> }
+[?2004l[?2004h> RS
+[?2004l[?2004hroot@182eeb90fbd9:/app/src/common/metrics# rustc --edition=2024 /tmp/alert-smoke.rs --extern risingwave_common_metrics=/app/target/debug/librisingwave_common_mettrics.rlib -L dependency=/app/target/debug/deps -o /tmp/alert-smoke && /tmp/alert-smoke && echo 'Public API smoke check passed'
+[?2004lPublic API smoke check passed
+[?2004hroot@182eeb90fbd9:/app/src/common/metrics# 

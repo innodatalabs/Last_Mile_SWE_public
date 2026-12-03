@@ -1,0 +1,2218 @@
+diff --git a/taskflow/tests/unit/quota/__init__.py b/taskflow/tests/unit/quota/__init__.py
+new file mode 100644
+index 0000000..94e731d
+--- /dev/null
++++ b/taskflow/tests/unit/quota/__init__.py
+@@ -0,0 +1,11 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
+diff --git a/taskflow/tests/unit/quota/support.py b/taskflow/tests/unit/quota/support.py
+new file mode 100644
+index 0000000..41bf95c
+--- /dev/null
++++ b/taskflow/tests/unit/quota/support.py
+@@ -0,0 +1,52 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Builders shared by the retry quota tests."""
++
++from taskflow.types.quota import QuotaPool
++from taskflow.types.quota import RetryQuota
++
++
++def a_pool(name="p", retries=("r",), **limits):
++    limits.setdefault("max_retries", 2)
++    limits.setdefault("capacity", 10)
++    limits.setdefault("window", 100)
++    limits.setdefault("delay", 0)
++    limits.setdefault("max_delay", 0)
++    return QuotaPool(name, retries, **limits)
++
++
++def a_quota(*pools):
++    return RetryQuota(pools or (a_pool(),))
++
++
++def failed_once(pairs=(("f", "r"),), now=0, **limits):
++    """A quota with one pool governing the pairs' retries, each failed once."""
++    retries = tuple(dict.fromkeys(retry for _, retry in pairs))
++    quota = RetryQuota([a_pool(retries=retries, **limits)])
++    for flow, retry in pairs:
++        quota.fail(flow, retry, now)
++    return quota
++
++
++def pick_up(quota, pools, now):
++    return RetryQuota.read(quota.write(), pools, now)
++
++
++def on_last_retry(max_retries=2, flow="f", retry="r", **limits):
++    """A quota whose only entry is running the last retry its pool allows."""
++    quota = failed_once(((flow, retry),), max_retries=max_retries, **limits)
++    for i in range(max_retries - 1):
++        assert quota.start(flow, retry, 10 * i + 1)
++        quota.fail(flow, retry, 10 * i + 2)
++    assert quota.start(flow, retry, 100)
++    return quota
+diff --git a/taskflow/tests/unit/quota/test_engine.py b/taskflow/tests/unit/quota/test_engine.py
+new file mode 100644
+index 0000000..8fab7be
+--- /dev/null
++++ b/taskflow/tests/unit/quota/test_engine.py
+@@ -0,0 +1,442 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Retry quotas given to the action engines."""
++
++import time
++
++import pytest
++
++from taskflow import engines
++from taskflow import exceptions
++from taskflow.patterns import linear_flow
++from taskflow.patterns import unordered_flow
++from taskflow.persistence.backends import impl_memory
++from taskflow import retry
++from taskflow import states
++from taskflow import task
++from .support import a_pool
++from taskflow.types.quota import QuotaStage
++from taskflow.types.quota import RetryQuota
++from taskflow.utils import persistence_utils
++
++
++class Flaky(task.Task):
++    """Fails the first ``fails`` times it executes, then succeeds."""
++
++    def __init__(self, fails, name="work", log=None):
++        super().__init__(name=name)
++        self.fails = fails
++        self.log = log if log is not None else []
++
++    def execute(self):
++        self.log.append(self.name)
++        if self.log.count(self.name) <= self.fails:
++            raise RuntimeError("%s failed" % self.name)
++
++
++def guarded(fails, controller=None, log=None, name="r"):
++    if controller is None:
++        controller = retry.Times(50, name=name)
++    work = Flaky(fails, log=log)
++    return linear_flow.Flow("guarded", retry=controller).add(work), work
++
++
++def quota_of(**limits):
++    limits.setdefault("max_retries", 2)
++    limits.setdefault("capacity", 100)
++    limits.setdefault("window", 10 ** 9)
++    return RetryQuota([a_pool(**limits)])
++
++
++def run(engine):
++    try:
++        engine.run()
++    except Exception as e:
++        return e
++    return None
++
++
++def refusals(error):
++    """The RetryQuotaExhausted errors raised by a run (wrapped or not)."""
++    if isinstance(error, exceptions.RetryQuotaExhausted):
++        return [error]
++    if isinstance(error, exceptions.WrappedFailure):
++        return [
++            f.exception
++            for f in error
++            if isinstance(f.exception, exceptions.RetryQuotaExhausted)
++        ]
++    return []
++
++
++def fresh_detail():
++    backend = impl_memory.MemoryBackend()
++    book, detail = persistence_utils.temporary_flow_detail(backend)
++    return backend, detail
++
++
++def last_retry_running_for(flow, max_retries=2):
++    """A quota whose entry for the flow runs its last allowed retry."""
++    quota = RetryQuota([a_pool(max_retries=max_retries, window=10 ** 9)])
++    quota.fail(flow, "r", 1)
++    for i in range(max_retries - 1):
++        quota.start(flow, "r", 2 + i)
++        quota.fail(flow, "r", 2 + i)
++    quota.start(flow, "r", 50)
++    return quota
++
++
++# -- options -----------------------------------------------------------------
++
++
++def test_an_engine_keeps_the_quota_it_was_given():
++    quota = quota_of()
++    flow, _ = guarded(0)
++    engine = engines.load(flow, retry_quota=quota)
++    assert engine.retry_quota is quota
++
++
++def test_an_engine_without_a_quota_reports_none():
++    flow, _ = guarded(0)
++    assert engines.load(flow).retry_quota is None
++
++
++def test_an_engine_accepts_none_as_the_quota():
++    flow, _ = guarded(0)
++    assert engines.load(flow, retry_quota=None).retry_quota is None
++
++
++def test_an_engine_refuses_a_quota_of_the_wrong_type():
++    flow, _ = guarded(0)
++    with pytest.raises(TypeError):
++        engines.load(flow, retry_quota={"max_retries": 2})
++
++
++def test_the_parallel_engine_refuses_a_quota_of_the_wrong_type():
++    flow, _ = guarded(0)
++    with pytest.raises(TypeError):
++        engines.load(flow, engine="parallel", retry_quota="quota")
++
++
++# -- runs ----------------------------------------------------------------------
++
++
++def test_a_flow_that_never_fails_makes_no_entry():
++    quota = quota_of()
++    flow, _ = guarded(0)
++    engine = engines.load(flow, retry_quota=quota)
++    engine.run()
++    assert len(quota) == 0
++
++
++def test_a_recovered_flow_clears_its_entry():
++    quota = quota_of()
++    flow, work = guarded(1)
++    engine = engines.load(flow, retry_quota=quota)
++    engine.run()
++    view = quota.view(engine.storage.flow_uuid, "r")
++    assert view.stage is QuotaStage.CLEARED
++    assert view.used == 0
++    assert len(work.log) == 2
++
++
++def test_a_recovered_flow_counts_one_start_one_failure_and_one_clear():
++    quota = quota_of()
++    flow, _ = guarded(1)
++    engines.load(flow, retry_quota=quota).run()
++    tallies = quota.tallies()
++    assert tallies["failed"] == 1
++    assert tallies["started"] == 1
++    assert tallies["cleared"] == 1
++
++
++def test_the_entry_is_keyed_by_the_flow_detail_uuid():
++    quota = quota_of()
++    backend, detail = fresh_detail()
++    flow, _ = guarded(1)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    engine.run()
++    assert quota.entries() == [(detail.uuid, "r")]
++
++
++def test_the_quota_caps_retries_below_the_controller():
++    quota = quota_of(max_retries=2)
++    flow, work = guarded(10)
++    engine = engines.load(flow, retry_quota=quota)
++    error = run(engine)
++    assert isinstance(error, RuntimeError)
++    assert len(work.log) == 3
++    assert engine.storage.get_flow_state() == states.REVERTED
++
++
++def test_a_capped_flow_leaves_its_entry_exhausted():
++    quota = quota_of(max_retries=2)
++    flow, _ = guarded(10)
++    engine = engines.load(flow, retry_quota=quota)
++    run(engine)
++    view = quota.view(engine.storage.flow_uuid, "r")
++    assert view.stage is QuotaStage.EXHAUSTED
++    assert view.used == 2
++
++
++def test_a_pool_without_retries_lets_the_flow_run_once():
++    quota = quota_of(max_retries=0)
++    flow, work = guarded(10)
++    run(engines.load(flow, retry_quota=quota))
++    assert len(work.log) == 1
++
++
++def test_the_controller_still_decides_when_it_gives_up_first():
++    quota = quota_of(max_retries=5)
++    flow, work = guarded(10, controller=retry.Times(2, name="r"))
++    engine = engines.load(flow, retry_quota=quota)
++    run(engine)
++    assert len(work.log) == 2
++
++
++def test_a_controller_giving_up_releases_the_running_retry():
++    quota = quota_of(max_retries=5)
++    flow, _ = guarded(10, controller=retry.Times(2, name="r"))
++    engine = engines.load(flow, retry_quota=quota)
++    run(engine)
++    view = quota.view(engine.storage.flow_uuid, "r")
++    assert view.stage is QuotaStage.WAITING
++    assert view.used == 0
++    assert quota.tallies()["released"] == 1
++
++
++def test_a_controller_no_pool_governs_is_untouched():
++    quota = quota_of(retries=("someone_else",), max_retries=0)
++    flow, work = guarded(3)
++    engines.load(flow, retry_quota=quota).run()
++    assert len(work.log) == 4
++    assert len(quota) == 0
++
++
++def test_flows_share_one_quota_but_not_their_entries():
++    quota = quota_of(max_retries=1)
++    first, _ = guarded(1)
++    second, _ = guarded(1)
++    e1 = engines.load(first, retry_quota=quota)
++    e2 = engines.load(second, retry_quota=quota)
++    e1.run()
++    e2.run()
++    assert len(quota) == 2
++    assert quota.view(e1.storage.flow_uuid, "r").stage is QuotaStage.CLEARED
++    assert quota.view(e2.storage.flow_uuid, "r").stage is QuotaStage.CLEARED
++
++
++def test_no_capacity_refuses_the_controller():
++    quota = quota_of(max_retries=5, capacity=1)
++    flow, work = guarded(10)
++    engine = engines.load(flow, retry_quota=quota)
++    error = run(engine)
++    found = refusals(error)
++    assert len(found) == 1
++    assert found[0].reason == "no_capacity"
++    assert len(work.log) == 2
++
++
++def test_a_refusal_carries_the_retry_and_the_flow():
++    quota = quota_of(max_retries=5, capacity=1)
++    flow, _ = guarded(10)
++    engine = engines.load(flow, retry_quota=quota)
++    found = refusals(run(engine))
++    assert found[0].retry == "r"
++    assert found[0].flow == engine.storage.flow_uuid
++
++
++def test_a_refused_flow_ends_reverted():
++    quota = quota_of(max_retries=5, capacity=1)
++    flow, _ = guarded(10)
++    engine = engines.load(flow, retry_quota=quota)
++    run(engine)
++    assert engine.storage.get_flow_state() == states.REVERTED
++
++
++def test_an_expensive_controller_uses_up_the_capacity_with_one_retry():
++    quota = quota_of(max_retries=5, capacity=3, costs={"r": 3})
++    flow, work = guarded(2)
++    engine = engines.load(flow, retry_quota=quota)
++    found = refusals(run(engine))
++    assert len(found) == 1
++    assert found[0].reason == "no_capacity"
++    assert len(work.log) == 2
++
++
++def test_a_cheap_controller_retries_where_an_expensive_one_could_not():
++    quota = quota_of(max_retries=5, capacity=3)
++    flow, work = guarded(2)
++    engines.load(flow, retry_quota=quota).run()
++    assert len(work.log) == 3
++
++
++def test_an_exhausted_entry_refuses_the_controller_before_it_runs():
++    backend, detail = fresh_detail()
++    quota = RetryQuota([a_pool(max_retries=0, window=10 ** 9)])
++    quota.fail(detail.uuid, "r", 0)
++    flow, work = guarded(0)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    error = run(engine)
++    assert isinstance(error, exceptions.RetryQuotaExhausted)
++    assert error.reason == "exhausted"
++    assert len(work.log) == 0
++
++
++def test_a_waiting_entry_starts_a_retry_before_the_controller_runs():
++    backend, detail = fresh_detail()
++    quota = RetryQuota([a_pool(max_retries=3, window=10 ** 9)])
++    quota.fail(detail.uuid, "r", 0)
++    flow, work = guarded(0)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    engine.run()
++    assert len(work.log) == 1
++    assert quota.tallies()["started"] == 1
++    assert quota.view(detail.uuid, "r").stage is QuotaStage.CLEARED
++
++
++def test_the_engine_waits_until_the_entry_is_eligible():
++    backend, detail = fresh_detail()
++    quota = RetryQuota([a_pool(max_retries=3, window=10 ** 9)])
++    quota.fail(detail.uuid, "r", time.time() + 0.3)
++    flow, _ = guarded(0)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    before = time.time()
++    engine.run()
++    assert time.time() - before >= 0.25
++
++
++def test_a_picked_up_streak_with_nothing_left_refuses_the_controller():
++    backend, detail = fresh_detail()
++    written = last_retry_running_for(detail.uuid, max_retries=2).write()
++    quota = RetryQuota.read(
++        written, [a_pool(max_retries=2, window=10 ** 9)], time.time()
++    )
++    flow, work = guarded(0)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    error = run(engine)
++    assert isinstance(error, exceptions.RetryQuotaExhausted)
++    assert error.reason == "exhausted"
++
++
++def test_a_picked_up_streak_with_nothing_left_does_not_run_the_flow_again():
++    backend, detail = fresh_detail()
++    written = last_retry_running_for(detail.uuid, max_retries=2).write()
++    quota = RetryQuota.read(
++        written, [a_pool(max_retries=2, window=10 ** 9)], time.time()
++    )
++    flow, work = guarded(0)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    run(engine)
++    assert len(work.log) == 0
++
++
++def test_a_picked_up_cut_allowance_refuses_the_controller():
++    backend, detail = fresh_detail()
++    quota = RetryQuota([a_pool(max_retries=4, window=10 ** 9)])
++    quota.fail(detail.uuid, "r", 1)
++    for now in (2, 3):
++        quota.start(detail.uuid, "r", now)
++        quota.fail(detail.uuid, "r", now)
++    back = RetryQuota.read(
++        quota.write(), [a_pool(max_retries=2, window=10 ** 9)], time.time()
++    )
++    flow, work = guarded(0)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=back
++    )
++    error = run(engine)
++    assert isinstance(error, exceptions.RetryQuotaExhausted)
++    assert error.reason == "exhausted"
++    assert len(work.log) == 0
++
++
++def test_a_picked_up_streak_with_retries_left_runs_and_clears():
++    backend, detail = fresh_detail()
++    written = last_retry_running_for(detail.uuid, max_retries=2).write()
++    quota = RetryQuota.read(
++        written, [a_pool(max_retries=3, window=10 ** 9)], time.time()
++    )
++    flow, work = guarded(0)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    engine.run()
++    assert len(work.log) == 1
++    assert quota.view(detail.uuid, "r").stage is QuotaStage.CLEARED
++
++
++def test_a_picked_up_streak_continues_counting_failures():
++    backend, detail = fresh_detail()
++    written = last_retry_running_for(detail.uuid, max_retries=2).write()
++    quota = RetryQuota.read(
++        written, [a_pool(max_retries=3, window=10 ** 9)], time.time()
++    )
++    flow, work = guarded(10)
++    engine = engines.load(
++        flow, flow_detail=detail, backend=backend, retry_quota=quota
++    )
++    run(engine)
++    assert len(work.log) == 1
++    assert quota.view(detail.uuid, "r").stage is QuotaStage.EXHAUSTED
++
++
++def test_the_parallel_engine_honours_the_quota():
++    quota = quota_of(max_retries=1)
++    log = []
++    controller = retry.Times(50, name="r")
++    flow = unordered_flow.Flow("both", retry=controller).add(
++        Flaky(10, name="left", log=log), Flaky(10, name="right", log=log)
++    )
++    engine = engines.load(flow, engine="parallel", retry_quota=quota)
++    run(engine)
++    assert log.count("left") == 2
++    assert log.count("right") == 2
++    assert quota.view(engine.storage.flow_uuid, "r").used == 1
++
++
++def test_a_nested_controller_has_its_own_entry():
++    quota = RetryQuota(
++        [a_pool("outer", ("o",), max_retries=0), a_pool("inner", ("i",))]
++    )
++    log = []
++    inner = linear_flow.Flow("inner", retry=retry.Times(50, name="i")).add(
++        Flaky(1, name="deep", log=log)
++    )
++    outer = linear_flow.Flow("outer", retry=retry.Times(50, name="o")).add(inner)
++    engine = engines.load(outer, retry_quota=quota)
++    engine.run()
++    flow = engine.storage.flow_uuid
++    assert quota.view(flow, "i").stage is QuotaStage.CLEARED
++    assert quota.view(flow, "o") is None
++    assert log.count("deep") == 2
++
++
++def test_retry_quota_exhausted_is_an_execution_failure():
++    error = exceptions.RetryQuotaExhausted("r", "f", "exhausted")
++    assert isinstance(error, exceptions.ExecutionFailure)
++    assert error.retry == "r"
++    assert error.flow == "f"
++    assert error.reason == "exhausted"
+diff --git a/taskflow/tests/unit/quota/test_inspection.py b/taskflow/tests/unit/quota/test_inspection.py
+new file mode 100644
+index 0000000..18de594
+--- /dev/null
++++ b/taskflow/tests/unit/quota/test_inspection.py
+@@ -0,0 +1,239 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Views, summaries, tallies and the report."""
++
++import threading
++
++import pytest
++
++from .support import a_pool
++from .support import a_quota
++from .support import failed_once
++from taskflow.types.quota import RetryQuota
++
++
++def test_a_view_does_not_change_after_it_was_taken():
++    quota = failed_once()
++    view = quota.view("f", "r")
++    quota.start("f", "r", 0)
++    assert view.stage == "waiting"
++    assert view.used == 0
++    assert view.started_at is None
++
++
++def test_a_view_can_not_be_changed():
++    view = failed_once().view("f", "r")
++    with pytest.raises(AttributeError):
++        view.used = 5
++    assert view.used == 0
++
++
++def test_a_view_reports_every_field():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 2.5)
++    view = quota.view("f", "r")
++    assert view.flow == "f"
++    assert view.retry == "r"
++    assert view.pool == "p"
++    assert view.stage == "running"
++    assert view.used == 1
++    assert view.started_at == 2.5
++
++
++def test_entries_are_a_new_list_of_tuples():
++    quota = failed_once()
++    listed = quota.entries()
++    listed.append(("x", "y"))
++    assert quota.entries() == [("f", "r")]
++    assert isinstance(quota.entries()[0], tuple)
++
++
++def test_the_views_of_a_flow_are_its_entries_in_order():
++    quota = a_quota(a_pool(retries=("a", "b")))
++    quota.fail("f", "b", 0)
++    quota.fail("g", "a", 0)
++    quota.fail("f", "a", 0)
++    views = quota.views("f")
++    assert [v.retry for v in views] == ["b", "a"]
++    assert all(v.flow == "f" for v in views)
++
++
++def test_the_views_of_a_flow_without_entries_are_empty():
++    assert len(failed_once().views("nobody")) == 0
++
++
++def test_the_views_of_a_flow_are_a_new_list():
++    quota = failed_once()
++    quota.views("f").clear()
++    assert len(quota.views("f")) == 1
++
++
++def test_the_next_eligible_instant_is_the_earliest_waiting_one():
++    quota = a_quota(a_pool(delay=5, max_delay=5))
++    quota.fail("a", "r", 10)
++    quota.fail("b", "r", 2)
++    quota.fail("c", "r", 6)
++    assert quota.next_eligible() == 7
++
++
++def test_the_next_eligible_instant_ignores_entries_that_are_not_waiting():
++    quota = a_quota(a_pool(delay=5, max_delay=5))
++    quota.fail("a", "r", 0)
++    quota.fail("b", "r", 20)
++    quota.start("a", "r", 5)
++    assert quota.next_eligible() == 25
++
++
++def test_there_is_no_next_eligible_instant_when_nothing_waits():
++    quota = failed_once()
++    quota.start("f", "r", 0)
++    assert quota.next_eligible() is None
++    assert a_quota().next_eligible() is None
++
++
++def test_the_summary_counts_every_stage():
++    quota = failed_once(
++        (("w", "r"), ("run", "r"), ("c", "r"), ("x", "r")), max_retries=1
++    )
++    quota.start("run", "r", 0)
++    quota.clear("c", "r", 0)
++    quota.start("x", "r", 0)
++    quota.fail("x", "r", 0)
++    assert quota.summary() == {
++        "waiting": 1,
++        "running": 1,
++        "cleared": 1,
++        "exhausted": 1,
++    }
++
++
++def test_an_empty_quota_summary_has_the_four_keys_at_zero():
++    assert a_quota().summary() == {
++        "waiting": 0,
++        "running": 0,
++        "cleared": 0,
++        "exhausted": 0,
++    }
++
++
++def test_a_new_quota_has_every_tally_at_zero():
++    assert a_quota().tallies() == {
++        "started": 0,
++        "failed": 0,
++        "cleared": 0,
++        "released": 0,
++        "exhausted": 0,
++    }
++
++
++def test_the_tallies_are_a_copy():
++    quota = failed_once()
++    quota.tallies()["failed"] = 50
++    assert quota.tallies()["failed"] == 1
++
++
++def test_the_tallies_follow_a_whole_streak():
++    quota = failed_once(max_retries=2)
++    quota.start("f", "r", 0)
++    quota.release("f", "r", 1)
++    quota.start("f", "r", 1)
++    quota.fail("f", "r", 2)
++    quota.start("f", "r", 2)
++    quota.fail("f", "r", 3)
++    assert quota.tallies() == {
++        "started": 3,
++        "failed": 3,
++        "cleared": 0,
++        "released": 1,
++        "exhausted": 1,
++    }
++
++
++def test_the_report_has_a_row_per_pool_in_order():
++    quota = RetryQuota([a_pool("y", ("b",)), a_pool("x", ("a",))])
++    assert list(quota.report(0)) == ["y", "x"]
++
++
++def test_a_report_row_has_exactly_the_documented_keys():
++    row = a_quota().report(0)["p"]
++    assert sorted(row) == sorted(
++        ["waiting", "running", "cleared", "exhausted", "used", "capacity_left"]
++    )
++
++
++def test_the_report_counts_stages_and_used_retries_of_open_entries():
++    quota = failed_once(
++        (("a", "r"), ("b", "r"), ("c", "r")), max_retries=3, capacity=10
++    )
++    quota.start("a", "r", 0)
++    quota.start("b", "r", 0)
++    quota.fail("b", "r", 0)
++    quota.start("c", "r", 0)
++    quota.clear("c", "r", 0)
++    row = quota.report(0)["p"]
++    assert row["waiting"] == 1
++    assert row["running"] == 1
++    assert row["cleared"] == 1
++    assert row["exhausted"] == 0
++    assert row["used"] == 2
++    assert row["capacity_left"] == 7
++
++
++def test_the_report_leaves_exhausted_retries_out_of_used():
++    quota = failed_once(max_retries=1)
++    quota.start("f", "r", 0)
++    quota.fail("f", "r", 0)
++    row = quota.report(0)["p"]
++    assert row["exhausted"] == 1
++    assert row["used"] == 0
++
++
++def test_the_report_counts_costs_in_the_capacity_left():
++    quota = failed_once((("f", "big"),), capacity=6, costs={"big": 5})
++    quota.start("f", "big", 0)
++    assert quota.report(0)["p"]["capacity_left"] == 1
++    assert quota.report(200)["p"]["capacity_left"] == 6
++
++
++def test_the_report_of_a_pool_without_entries_is_all_zero_but_capacity():
++    row = a_quota(a_pool(capacity=4)).report(0)["p"]
++    assert row["waiting"] == 0
++    assert row["used"] == 0
++    assert row["capacity_left"] == 4
++
++
++def test_a_pair_is_in_the_quota_only_with_an_entry():
++    quota = failed_once()
++    assert ("f", "r") in quota
++    assert ("f", "other") not in quota
++
++
++def test_concurrent_starts_never_exceed_the_capacity():
++    pairs = tuple(("f%d" % i, "r") for i in range(40))
++    quota = failed_once(pairs, capacity=7)
++    results = []
++    lock = threading.Lock()
++
++    def go(flow):
++        ok = quota.start(flow, "r", 1)
++        with lock:
++            results.append(ok)
++
++    threads = [threading.Thread(target=go, args=(f,)) for f, _ in pairs]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    assert results.count(True) == 7
++    assert quota.capacity_left("p", 1) == 0
++    assert quota.tallies()["started"] == 7
+diff --git a/taskflow/tests/unit/quota/test_pick_up.py b/taskflow/tests/unit/quota/test_pick_up.py
+new file mode 100644
+index 0000000..316ee19
+--- /dev/null
++++ b/taskflow/tests/unit/quota/test_pick_up.py
+@@ -0,0 +1,335 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Writing a quota down and picking it up again."""
++
++from .support import a_pool
++from .support import a_quota
++from .support import failed_once
++from .support import on_last_retry
++from .support import pick_up
++from taskflow.types.quota import QuotaStage
++from taskflow.types.quota import RetryQuota
++
++
++def test_writing_produces_bytes():
++    assert isinstance(failed_once().write(), bytes)
++
++
++def test_writing_changes_nothing():
++    quota = failed_once()
++    quota.write()
++    assert quota.view("f", "r").stage is QuotaStage.WAITING
++    assert quota.tallies()["failed"] == 1
++
++
++def test_an_empty_quota_picks_up_empty():
++    back = pick_up(a_quota(), [a_pool()], 0)
++    assert len(back) == 0
++
++
++def test_reading_returns_a_retry_quota():
++    assert isinstance(pick_up(failed_once(), [a_pool()], 0), RetryQuota)
++
++
++def test_a_picked_up_quota_uses_the_pools_given_to_the_read():
++    new = a_pool(max_retries=7, capacity=3)
++    back = pick_up(failed_once(), [new], 0)
++    assert back.pools == (new,)
++    assert back.retries_left("f", "r") == 7
++
++
++def test_entries_come_back_in_the_same_order():
++    quota = a_quota(a_pool(retries=("a", "b")))
++    quota.fail("g", "b", 0)
++    quota.fail("f", "a", 0)
++    quota.fail("f", "b", 0)
++    back = pick_up(quota, [a_pool(retries=("a", "b"))], 0)
++    assert back.entries() == [("g", "b"), ("f", "a"), ("f", "b")]
++
++
++def test_a_waiting_entry_keeps_its_eligible_instant():
++    quota = a_quota(a_pool(delay=4, max_delay=4))
++    quota.fail("f", "r", 10)
++    back = pick_up(quota, [a_pool()], 0)
++    view = back.view("f", "r")
++    assert view.stage is QuotaStage.WAITING
++    assert view.eligible_at == 14
++
++
++def test_a_waiting_entry_keeps_the_retries_it_used():
++    quota = failed_once(max_retries=4)
++    quota.start("f", "r", 0)
++    quota.fail("f", "r", 1)
++    back = pick_up(quota, [a_pool(max_retries=4)], 5)
++    assert back.view("f", "r").used == 1
++    assert back.retries_left("f", "r") == 3
++
++
++def test_a_cleared_entry_comes_back_cleared():
++    quota = failed_once()
++    quota.clear("f", "r", 3)
++    view = pick_up(quota, [a_pool()], 9).view("f", "r")
++    assert view.stage is QuotaStage.CLEARED
++    assert view.used == 0
++
++
++def test_an_exhausted_entry_comes_back_exhausted():
++    quota = a_quota(a_pool(max_retries=0))
++    quota.fail("f", "r", 0)
++    back = pick_up(quota, [a_pool(max_retries=5)], 9)
++    assert back.view("f", "r").stage is QuotaStage.EXHAUSTED
++
++
++def test_an_entry_takes_the_pool_given_to_the_read():
++    back = pick_up(failed_once(), [a_pool("renamed", ("r",))], 0)
++    assert back.view("f", "r").pool == "renamed"
++
++
++def test_a_running_entry_comes_back_waiting_from_the_read():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 1)
++    view = pick_up(quota, [a_pool(max_retries=3)], 50).view("f", "r")
++    assert view.stage is QuotaStage.WAITING
++    assert view.eligible_at == 50
++    assert view.started_at is None
++
++
++def test_a_running_entry_keeps_the_retry_it_was_running():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 1)
++    back = pick_up(quota, [a_pool(max_retries=3)], 50)
++    assert back.view("f", "r").used == 1
++    assert back.retries_left("f", "r") == 2
++
++
++def test_a_picked_up_running_entry_may_start_at_the_read():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 1)
++    back = pick_up(quota, [a_pool(max_retries=3)], 50)
++    assert back.start("f", "r", 50) is True
++    assert back.view("f", "r").used == 2
++
++
++def test_nothing_is_running_after_a_pick_up():
++    quota = failed_once((("a", "r"), ("b", "r")), max_retries=3)
++    quota.start("a", "r", 0)
++    quota.start("b", "r", 0)
++    back = pick_up(quota, [a_pool(max_retries=3)], 10)
++    assert back.summary()["running"] == 0
++
++
++def test_an_entry_whose_retry_is_no_longer_governed_comes_back_closed():
++    quota = failed_once()
++    back = pick_up(quota, [a_pool("other", ("elsewhere",))], 0)
++    view = back.view("f", "r")
++    assert view.is_closed is True
++    assert view.pool is None
++
++
++def test_a_closed_entry_whose_retry_is_no_longer_governed_stays_closed():
++    quota = failed_once()
++    quota.clear("f", "r", 0)
++    back = pick_up(quota, [a_pool("other", ("elsewhere",))], 0)
++    assert back.view("f", "r").stage is QuotaStage.CLEARED
++
++
++def test_an_ungoverned_entry_has_no_retries_left():
++    back = pick_up(failed_once(), [], 0)
++    assert back.retries_left("f", "r") == 0
++
++
++def test_a_picked_up_quota_starts_its_tallies_at_zero():
++    quota = failed_once()
++    quota.start("f", "r", 0)
++    back = pick_up(quota, [a_pool()], 10)
++    assert back.tallies() == {
++        "started": 0,
++        "failed": 0,
++        "cleared": 0,
++        "released": 0,
++        "exhausted": 0,
++    }
++
++
++def test_capacity_used_in_the_same_window_is_carried_across():
++    quota = failed_once((("a", "r"), ("b", "r")), capacity=3, window=100)
++    quota.start("a", "r", 10)
++    back = pick_up(quota, [a_pool(capacity=3, window=100)], 60)
++    assert back.capacity_left("p", 60) == 2
++
++
++def test_carried_capacity_counts_costs():
++    quota = failed_once((("a", "big"),), capacity=6, costs={"big": 4})
++    quota.start("a", "big", 10)
++    pools = [a_pool(retries=("big",), capacity=6, costs={"big": 4})]
++    back = pick_up(quota, pools, 20)
++    assert back.capacity_left("p", 20) == 2
++
++
++def test_capacity_is_not_carried_into_another_window():
++    quota = failed_once(capacity=3, window=100)
++    quota.start("f", "r", 10)
++    back = pick_up(quota, [a_pool(capacity=3, window=100)], 150)
++    assert back.capacity_left("p", 150) == 3
++
++
++def test_capacity_is_not_carried_when_the_window_changed():
++    quota = failed_once(capacity=3, window=100)
++    quota.start("f", "r", 10)
++    back = pick_up(quota, [a_pool(capacity=3, window=200)], 20)
++    assert back.capacity_left("p", 20) == 3
++
++
++def test_capacity_is_not_carried_to_a_pool_with_another_name():
++    quota = failed_once(capacity=3, window=100)
++    quota.start("f", "r", 10)
++    back = pick_up(quota, [a_pool("q", capacity=3, window=100)], 20)
++    assert back.capacity_left("q", 20) == 3
++
++
++def test_picking_up_twice_gives_the_same_entries():
++    quota = failed_once((("a", "r"), ("b", "r")), max_retries=3)
++    quota.start("a", "r", 0)
++    once = pick_up(quota, [a_pool(max_retries=3)], 10)
++    twice = pick_up(once, [a_pool(max_retries=3)], 10)
++    assert twice.entries() == once.entries()
++    for pair in once.entries():
++        for field in ("flow", "retry", "pool", "stage", "used", "eligible_at", "started_at"):
++            assert getattr(twice.view(*pair), field) == getattr(
++                once.view(*pair), field
++            )
++
++
++def test_a_streak_with_nothing_left_is_closed_on_pick_up():
++    # The retry caught running was the last one the pool allows; the pool is
++    # the same on both sides of the restart.
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=2)], 500)
++    assert back.view("f", "r").is_closed is True
++
++
++def test_a_streak_with_nothing_left_comes_back_exhausted():
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=2)], 500)
++    assert back.view("f", "r").stage is QuotaStage.EXHAUSTED
++
++
++def test_a_streak_with_nothing_left_does_not_start_again():
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=2)], 500)
++    assert back.start("f", "r", 500) is False
++    assert back.view("f", "r").used <= 2
++
++
++def test_a_streak_with_nothing_left_is_not_due():
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=2)], 500)
++    assert len(back.due(500)) == 0
++
++
++def test_a_single_retry_allowance_caught_running_is_closed_on_pick_up():
++    back = pick_up(on_last_retry(max_retries=1), [a_pool(max_retries=1)], 500)
++    assert back.view("f", "r").is_closed is True
++
++
++def test_retries_left_and_readiness_agree_after_a_pick_up():
++    # The invariant: an open entry has retries left.
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=2)], 500)
++    started = back.start("f", "r", 500)
++    if back.view("f", "r").is_open:
++        assert back.retries_left("f", "r") > 0
++    else:
++        assert started is False
++
++
++def test_the_report_after_a_pick_up_counts_the_spent_streak_as_exhausted():
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=2)], 500)
++    row = back.report(500)["p"]
++    assert row["exhausted"] == 1
++    assert row["waiting"] == 0
++
++
++def test_picking_up_when_the_allowance_has_been_cut():
++    # Two entries have each used two of the three retries their streak was
++    # allowed; one was caught running, the other waits for its next retry.
++    # The pool now allows two.
++    quota = failed_once((("caught", "r"), ("waiting", "r")), max_retries=3)
++    quota.start("caught", "r", 0)
++    quota.fail("caught", "r", 1)
++    quota.start("waiting", "r", 0)
++    quota.fail("waiting", "r", 1)
++    quota.start("caught", "r", 2)
++    quota.start("waiting", "r", 2)
++    quota.fail("waiting", "r", 3)
++    back = pick_up(quota, [a_pool(max_retries=2)], 500)
++    assert back.view("caught", "r").is_closed is True
++    assert back.view("waiting", "r").is_closed is True
++
++
++def test_a_cut_allowance_starts_nothing():
++    quota = failed_once((("caught", "r"), ("waiting", "r")), max_retries=3)
++    quota.start("caught", "r", 0)
++    quota.fail("caught", "r", 1)
++    quota.start("waiting", "r", 0)
++    quota.fail("waiting", "r", 1)
++    quota.start("caught", "r", 2)
++    quota.start("waiting", "r", 2)
++    quota.fail("waiting", "r", 3)
++    back = pick_up(quota, [a_pool(max_retries=2)], 500)
++    assert back.start("caught", "r", 500) is False
++    assert back.start("waiting", "r", 500) is False
++    assert len(back.due(500)) == 0
++
++
++def test_a_cut_allowance_below_the_retries_used_leaves_nothing_open():
++    quota = failed_once(max_retries=5)
++    for now in (1, 2, 3):
++        quota.start("f", "r", now)
++        quota.fail("f", "r", now)
++    back = pick_up(quota, [a_pool(max_retries=1)], 500)
++    assert back.view("f", "r").is_closed is True
++    assert back.retries_left("f", "r") == 0
++
++
++def test_a_grown_allowance_leaves_a_streak_open():
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=4)], 500)
++    assert back.view("f", "r").is_open is True
++
++
++def test_a_grown_allowance_keeps_the_retries_already_used():
++    back = pick_up(on_last_retry(max_retries=2), [a_pool(max_retries=4)], 500)
++    assert back.view("f", "r").used == 2
++    assert back.retries_left("f", "r") == 2
++
++
++def test_an_unchanged_allowance_with_retries_left_stays_open():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 1)
++    back = pick_up(quota, [a_pool(max_retries=3)], 500)
++    assert back.view("f", "r").is_open is True
++
++
++def test_clearing_after_a_pick_up_returns_the_full_allowance():
++    quota = failed_once(max_retries=4)
++    quota.start("f", "r", 1)
++    quota.fail("f", "r", 2)
++    back = pick_up(quota, [a_pool(max_retries=4)], 500)
++    back.start("f", "r", 500)
++    back.clear("f", "r", 501)
++    assert back.retries_left("f", "r") == 4
++
++
++def test_a_failure_after_a_pick_up_continues_the_streak():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 1)
++    back = pick_up(quota, [a_pool(max_retries=3)], 500)
++    back.start("f", "r", 500)
++    view = back.fail("f", "r", 501)
++    assert view.used == 2
++    assert view.stage is QuotaStage.WAITING
+diff --git a/taskflow/tests/unit/quota/test_pools.py b/taskflow/tests/unit/quota/test_pools.py
+new file mode 100644
+index 0000000..ed9ec04
+--- /dev/null
++++ b/taskflow/tests/unit/quota/test_pools.py
+@@ -0,0 +1,355 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Pools and the quota's configuration."""
++
++import pytest
++
++import taskflow.types.quota
++from taskflow.types.quota import QuotaPool
++from taskflow.types.quota import QuotaStage
++from taskflow.types.quota import RetryQuota
++
++
++# -- R1 pools ----------------------------------------------------------------
++
++
++def test_the_module_exports_exactly_the_public_names():
++    assert sorted(taskflow.types.quota.__all__) == [
++        "QuotaPool",
++        "QuotaStage",
++        "QuotaView",
++        "RetryQuota",
++    ]
++
++
++def test_stage_values_are_the_documented_strings():
++    assert QuotaStage.WAITING.value == "waiting"
++    assert QuotaStage.RUNNING.value == "running"
++    assert QuotaStage.CLEARED.value == "cleared"
++    assert QuotaStage.EXHAUSTED.value == "exhausted"
++
++
++def test_stages_compare_equal_to_their_strings():
++    assert QuotaStage.WAITING == "waiting"
++    assert QuotaStage.EXHAUSTED == "exhausted"
++
++
++def test_a_pool_has_the_documented_defaults():
++    pool = QuotaPool("p", ["r"])
++    assert pool.max_retries == 3
++    assert pool.capacity == 10
++    assert pool.window == 60
++    assert pool.delay == 1
++    assert pool.max_delay == 60
++
++
++def test_a_pool_without_costs_charges_one_for_every_retry():
++    pool = QuotaPool("p", ["a", "b"])
++    assert pool.costs == {"a": 1, "b": 1}
++    assert pool.cost_of("a") == 1
++
++
++def test_a_pool_keeps_its_retries_as_a_tuple_in_order():
++    pool = QuotaPool("p", ["b", "a", "c"])
++    assert isinstance(pool.retries, tuple)
++    assert pool.retries == ("b", "a", "c")
++
++
++def test_a_pool_accepts_retries_from_any_iterable():
++    pool = QuotaPool("p", (name for name in ["x", "y"]))
++    assert pool.retries == ("x", "y")
++
++
++def test_a_pool_accepts_integer_and_float_seconds():
++    pool = QuotaPool("p", ["r"], window=5, delay=1, max_delay=2.5)
++    assert pool.window == 5
++    assert pool.delay == 1
++    assert pool.max_delay == 2.5
++
++
++def test_a_pool_allows_no_retries_and_no_delay():
++    pool = QuotaPool("p", ["r"], max_retries=0, delay=0, max_delay=0)
++    assert pool.max_retries == 0
++    assert pool.delay == 0
++    assert pool.max_delay == 0
++
++
++def test_given_costs_apply_and_the_rest_cost_one():
++    pool = QuotaPool("p", ["a", "b", "c"], capacity=5, costs={"b": 3})
++    assert pool.cost_of("a") == 1
++    assert pool.cost_of("b") == 3
++    assert pool.cost_of("c") == 1
++
++
++def test_costs_maps_every_retry_of_the_pool():
++    pool = QuotaPool("p", ["a", "b"], capacity=4, costs={"a": 4})
++    assert pool.costs == {"a": 4, "b": 1}
++
++
++def test_costs_is_a_new_dict_on_every_access():
++    pool = QuotaPool("p", ["a"], capacity=4, costs={"a": 2})
++    first = pool.costs
++    first["a"] = 99
++    assert pool.costs == {"a": 2}
++    assert pool.cost_of("a") == 2
++
++
++def test_changing_the_given_costs_afterwards_does_not_change_the_pool():
++    costs = {"a": 2}
++    pool = QuotaPool("p", ["a"], capacity=4, costs=costs)
++    costs["a"] = 3
++    assert pool.cost_of("a") == 2
++
++
++def test_a_cost_may_equal_the_capacity():
++    pool = QuotaPool("p", ["a"], capacity=3, costs={"a": 3})
++    assert pool.cost_of("a") == 3
++
++
++def test_asking_the_cost_of_a_retry_the_pool_does_not_govern_is_a_key_error():
++    pool = QuotaPool("p", ["a"])
++    with pytest.raises(KeyError):
++        pool.cost_of("b")
++
++
++def test_a_pool_needs_a_non_empty_name():
++    with pytest.raises(ValueError):
++        QuotaPool("", ["r"])
++
++
++def test_a_pool_name_must_be_a_string():
++    with pytest.raises(ValueError):
++        QuotaPool(7, ["r"])
++
++
++def test_a_pool_refuses_a_string_for_retries():
++    with pytest.raises(ValueError):
++        QuotaPool("p", "retry")
++
++
++def test_a_pool_refuses_empty_retries():
++    with pytest.raises(ValueError):
++        QuotaPool("p", [])
++
++
++def test_a_pool_refuses_a_retry_that_is_not_a_string():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["a", 3])
++
++
++def test_a_pool_refuses_an_empty_retry_name():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["a", ""])
++
++
++def test_a_pool_refuses_a_retry_named_twice():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["a", "b", "a"])
++
++
++def test_a_pool_refuses_negative_max_retries():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], max_retries=-1)
++
++
++def test_a_pool_refuses_a_float_max_retries():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], max_retries=2.0)
++
++
++def test_a_pool_refuses_a_boolean_max_retries():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], max_retries=True)
++
++
++def test_a_pool_refuses_zero_capacity():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], capacity=0)
++
++
++def test_a_pool_refuses_a_float_capacity():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], capacity=2.5)
++
++
++def test_a_pool_refuses_a_zero_window():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], window=0)
++
++
++def test_a_pool_refuses_a_window_that_is_not_a_number():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], window="60")
++
++
++def test_a_pool_refuses_a_negative_delay():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], delay=-0.5)
++
++
++def test_a_pool_refuses_a_max_delay_below_the_delay():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], delay=5, max_delay=4)
++
++
++def test_a_pool_refuses_costs_that_are_not_a_mapping():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], costs=[("r", 1)])
++
++
++def test_a_pool_refuses_a_cost_for_a_retry_it_does_not_govern():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], costs={"other": 1})
++
++
++def test_a_pool_refuses_a_cost_of_zero():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], costs={"r": 0})
++
++
++def test_a_pool_refuses_a_cost_above_its_capacity():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], capacity=3, costs={"r": 4})
++
++
++def test_a_pool_refuses_a_cost_that_is_not_an_integer():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], costs={"r": 1.5})
++
++
++def test_a_pool_refuses_a_boolean_cost():
++    with pytest.raises(ValueError):
++        QuotaPool("p", ["r"], costs={"r": True})
++
++
++def test_a_pool_can_not_be_changed():
++    pool = QuotaPool("p", ["r"])
++    with pytest.raises(AttributeError):
++        pool.capacity = 5
++    with pytest.raises(AttributeError):
++        pool.name = "q"
++    assert pool.capacity == 10
++
++
++def test_equal_pools_compare_equal_and_hash_alike():
++    one = QuotaPool("p", ["a", "b"], capacity=4, costs={"a": 2})
++    two = QuotaPool("p", ("a", "b"), capacity=4, costs={"a": 2, "b": 1})
++    assert one == two
++    assert hash(one) == hash(two)
++
++
++def test_pools_with_different_costs_differ():
++    one = QuotaPool("p", ["a"], capacity=4, costs={"a": 2})
++    two = QuotaPool("p", ["a"], capacity=4, costs={"a": 3})
++    assert one != two
++
++
++def test_pools_with_different_limits_differ():
++    assert QuotaPool("p", ["a"], max_retries=1) != QuotaPool("p", ["a"])
++
++
++def test_the_delay_grows_by_the_delay_with_each_retry():
++    pool = QuotaPool("p", ["r"], delay=2, max_delay=100)
++    assert pool.delay_before(1) == 2
++    assert pool.delay_before(2) == 4
++    assert pool.delay_before(3) == 6
++    assert pool.delay_before(10) == 20
++
++
++def test_the_delay_never_exceeds_the_ceiling():
++    pool = QuotaPool("p", ["r"], delay=3, max_delay=7)
++    assert pool.delay_before(2) == 6
++    assert pool.delay_before(3) == 7
++    assert pool.delay_before(1000) == 7
++
++
++def test_a_zero_delay_stays_zero():
++    pool = QuotaPool("p", ["r"], delay=0, max_delay=5)
++    assert pool.delay_before(4) == 0
++
++
++def test_the_delay_before_retry_zero_is_refused():
++    pool = QuotaPool("p", ["r"])
++    with pytest.raises(ValueError):
++        pool.delay_before(0)
++
++
++def test_the_delay_before_a_float_retry_number_is_refused():
++    pool = QuotaPool("p", ["r"])
++    with pytest.raises(ValueError):
++        pool.delay_before(1.0)
++
++
++def test_windows_start_at_multiples_of_the_window():
++    pool = QuotaPool("p", ["r"], window=10)
++    assert pool.window_of(0) == 0
++    assert pool.window_of(9.99) == 0
++    assert pool.window_of(10) == 1
++    assert pool.window_of(25) == 2
++
++
++def test_windows_before_zero_are_negative():
++    pool = QuotaPool("p", ["r"], window=10)
++    assert pool.window_of(-0.5) == -1
++
++
++# -- R2 the quota --------------------------------------------------------------
++
++
++def test_a_quota_may_have_no_pools():
++    quota = RetryQuota()
++    assert quota.pools == ()
++    assert quota.governs("r") is False
++
++
++def test_a_quota_lists_its_pools_in_order():
++    a = QuotaPool("a", ["x"])
++    b = QuotaPool("b", ["y"])
++    quota = RetryQuota([b, a])
++    assert quota.pools == (b, a)
++
++
++def test_a_quota_accepts_pools_from_any_iterable():
++    quota = RetryQuota(pool for pool in [QuotaPool("a", ["x"])])
++    assert len(quota.pools) == 1
++
++
++def test_a_quota_looks_pools_up_by_name_and_by_retry():
++    a = QuotaPool("a", ["x", "y"])
++    quota = RetryQuota([a])
++    assert quota.pool("a") == a
++    assert quota.pool("b") is None
++    assert quota.pool_for("y") == a
++    assert quota.pool_for("z") is None
++
++
++def test_a_quota_governs_the_retries_its_pools_name():
++    quota = RetryQuota([QuotaPool("a", ["x"]), QuotaPool("b", ["y"])])
++    assert quota.governs("x") is True
++    assert quota.governs("y") is True
++    assert quota.governs("z") is False
++
++
++def test_a_quota_refuses_something_that_is_not_a_pool():
++    with pytest.raises(ValueError):
++        RetryQuota([QuotaPool("a", ["x"]), "b"])
++
++
++def test_a_quota_refuses_two_pools_with_one_name():
++    with pytest.raises(ValueError):
++        RetryQuota([QuotaPool("a", ["x"]), QuotaPool("a", ["y"])])
++
++
++def test_a_quota_refuses_a_retry_in_two_pools():
++    with pytest.raises(ValueError):
++        RetryQuota([QuotaPool("a", ["x"]), QuotaPool("b", ["x"])])
+diff --git a/taskflow/tests/unit/quota/test_record.py b/taskflow/tests/unit/quota/test_record.py
+new file mode 100644
+index 0000000..d0a5db1
+--- /dev/null
++++ b/taskflow/tests/unit/quota/test_record.py
+@@ -0,0 +1,89 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Reading refuses anything writing did not produce."""
++
++import pytest
++
++from taskflow import exceptions
++from .support import a_pool
++from .support import failed_once
++from taskflow.types.quota import RetryQuota
++
++
++def written():
++    quota = failed_once((("a", "r"), ("b", "r")), max_retries=3)
++    quota.start("a", "r", 1)
++    return quota.write()
++
++
++def refused(data):
++    with pytest.raises(exceptions.InvalidFormat):
++        RetryQuota.read(data, [a_pool(max_retries=3)], 10)
++
++
++def test_reading_what_was_written_works():
++    back = RetryQuota.read(written(), [a_pool(max_retries=3)], 10)
++    assert len(back) == 2
++
++
++def test_a_string_is_refused():
++    refused(written().decode("latin-1"))
++
++
++def test_none_is_refused():
++    refused(None)
++
++
++def test_unrelated_bytes_are_refused():
++    refused(b"definitely not a retry quota")
++
++
++def test_json_that_was_not_written_by_a_quota_is_refused():
++    refused(b'{"entries": [], "usage": []}')
++
++
++def test_a_truncated_record_is_refused():
++    data = written()
++    refused(data[: len(data) // 2])
++
++
++def test_a_record_missing_its_last_byte_is_refused():
++    data = written()
++    refused(data[:-1])
++
++
++def test_a_record_with_bytes_appended_is_refused():
++    refused(written() + b"x")
++
++
++def test_a_record_with_a_byte_changed_in_the_middle_is_refused():
++    data = bytearray(written())
++    middle = len(data) // 2
++    data[middle] = data[middle] ^ 0x01
++    refused(bytes(data))
++
++
++def test_a_record_with_its_last_byte_changed_is_refused():
++    data = bytearray(written())
++    data[-1] = data[-1] ^ 0x20
++    refused(bytes(data))
++
++
++def test_a_record_with_its_first_byte_changed_is_refused():
++    data = bytearray(written())
++    data[0] = data[0] ^ 0x01
++    refused(bytes(data))
++
++
++def test_invalid_format_is_a_taskflow_exception():
++    assert issubclass(exceptions.InvalidFormat, exceptions.TaskFlowException)
+diff --git a/taskflow/tests/unit/quota/test_starting.py b/taskflow/tests/unit/quota/test_starting.py
+new file mode 100644
+index 0000000..b9e880a
+--- /dev/null
++++ b/taskflow/tests/unit/quota/test_starting.py
+@@ -0,0 +1,265 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Starting retries, capacity windows, costs and the due list."""
++
++import pytest
++
++from .support import a_pool
++from .support import a_quota
++from .support import failed_once
++from taskflow.types.quota import QuotaStage
++from taskflow.types.quota import RetryQuota
++
++
++def test_a_waiting_eligible_entry_starts():
++    quota = failed_once()
++    assert quota.start("f", "r", 0) is True
++
++
++def test_starting_makes_the_entry_running_from_that_instant():
++    quota = failed_once()
++    quota.start("f", "r", 4)
++    view = quota.view("f", "r")
++    assert view.stage is QuotaStage.RUNNING
++    assert view.started_at == 4
++    assert view.is_open is True
++
++
++def test_starting_uses_one_retry():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 0)
++    assert quota.view("f", "r").used == 1
++
++
++def test_starting_counts_in_the_started_tally():
++    quota = failed_once()
++    quota.start("f", "r", 0)
++    assert quota.tallies()["started"] == 1
++
++
++def test_an_entry_does_not_start_before_it_is_eligible():
++    quota = a_quota(a_pool(delay=5, max_delay=5))
++    quota.fail("f", "r", 0)
++    assert quota.start("f", "r", 4.5) is False
++    assert quota.view("f", "r").stage is QuotaStage.WAITING
++    assert quota.view("f", "r").used == 0
++
++
++def test_an_entry_starts_at_exactly_its_eligible_instant():
++    quota = a_quota(a_pool(delay=5, max_delay=5))
++    quota.fail("f", "r", 0)
++    assert quota.start("f", "r", 5) is True
++
++
++def test_a_running_entry_does_not_start_again():
++    quota = failed_once()
++    quota.start("f", "r", 0)
++    assert quota.start("f", "r", 1) is False
++    assert quota.view("f", "r").used == 1
++    assert quota.tallies()["started"] == 1
++
++
++def test_a_cleared_entry_does_not_start():
++    quota = failed_once()
++    quota.clear("f", "r", 0)
++    assert quota.start("f", "r", 1) is False
++
++
++def test_an_exhausted_entry_does_not_start():
++    quota = a_quota(a_pool(max_retries=0))
++    quota.fail("f", "r", 0)
++    assert quota.start("f", "r", 1) is False
++
++
++def test_a_refused_start_changes_nothing():
++    quota = a_quota(a_pool(delay=5, max_delay=5))
++    quota.fail("f", "r", 0)
++    before = quota.view("f", "r")
++    quota.start("f", "r", 1)
++    after = quota.view("f", "r")
++    for field in ("flow", "retry", "pool", "stage", "used", "eligible_at", "started_at"):
++        assert getattr(after, field) == getattr(before, field)
++    assert quota.tallies()["started"] == 0
++    assert quota.capacity_left("p", 1) == 10
++
++
++def test_a_pool_starts_no_more_than_its_capacity_in_a_window():
++    quota = failed_once((("a", "r"), ("b", "r"), ("c", "r")), capacity=2)
++    assert quota.start("a", "r", 0) is True
++    assert quota.start("b", "r", 0) is True
++    assert quota.start("c", "r", 0) is False
++    assert quota.view("c", "r").stage is QuotaStage.WAITING
++
++
++def test_capacity_comes_back_in_the_next_window():
++    quota = failed_once((("a", "r"), ("b", "r")), capacity=1, window=10)
++    quota.start("a", "r", 3)
++    assert quota.start("b", "r", 9.5) is False
++    assert quota.start("b", "r", 10) is True
++
++
++def test_the_capacity_left_counts_the_current_window_only():
++    quota = failed_once((("a", "r"), ("b", "r")), capacity=5, window=10)
++    quota.start("a", "r", 1)
++    assert quota.capacity_left("p", 1) == 4
++    assert quota.capacity_left("p", 12) == 5
++
++
++def test_a_new_pool_has_its_whole_capacity_left():
++    assert a_quota(a_pool(capacity=7)).capacity_left("p", 0) == 7
++
++
++def test_asking_the_capacity_of_an_unknown_pool_is_a_key_error():
++    with pytest.raises(KeyError):
++        a_quota().capacity_left("nope", 0)
++
++
++def test_flows_share_their_pool_capacity():
++    quota = failed_once((("f1", "r"), ("f2", "r")), capacity=1)
++    quota.start("f1", "r", 0)
++    assert quota.start("f2", "r", 0) is False
++
++
++def test_retries_of_a_pool_share_its_capacity():
++    quota = failed_once((("f", "a"), ("f", "b")), capacity=1)
++    quota.start("f", "a", 0)
++    assert quota.start("f", "b", 0) is False
++
++
++def test_pools_do_not_share_capacity():
++    quota = RetryQuota(
++        [a_pool("x", ("a",), capacity=1), a_pool("y", ("b",), capacity=1)]
++    )
++    quota.fail("f", "a", 0)
++    quota.fail("f", "b", 0)
++    assert quota.start("f", "a", 0) is True
++    assert quota.start("f", "b", 0) is True
++
++
++def test_a_retry_uses_its_cost_from_the_capacity():
++    quota = failed_once((("f", "big"),), capacity=10, costs={"big": 4})
++    quota.start("f", "big", 0)
++    assert quota.capacity_left("p", 0) == 6
++
++
++def test_an_expensive_retry_does_not_start_without_room_for_its_cost():
++    quota = failed_once(
++        (("f", "small"), ("f", "big")), capacity=5, costs={"big": 3}
++    )
++    quota.start("f", "small", 0)
++    quota.fail("f", "small", 0)
++    quota.start("f", "small", 0)
++    assert quota.capacity_left("p", 0) == 3
++    quota.fail("g", "small", 0)
++    quota.start("g", "small", 0)
++    assert quota.start("f", "big", 0) is False
++    assert quota.view("f", "big").stage is QuotaStage.WAITING
++
++
++def test_an_expensive_retry_starts_when_exactly_its_cost_is_left():
++    quota = failed_once(
++        (("f", "small"), ("f", "big")), capacity=4, costs={"big": 3}
++    )
++    quota.start("f", "small", 0)
++    assert quota.start("f", "big", 0) is True
++    assert quota.capacity_left("p", 0) == 0
++
++
++def test_a_cheap_retry_may_start_where_an_expensive_one_may_not():
++    quota = failed_once(
++        (("f", "big"), ("f", "small"), ("g", "big")),
++        capacity=4,
++        costs={"big": 3},
++    )
++    assert quota.start("f", "big", 0) is True
++    assert quota.start("g", "big", 0) is False
++    assert quota.start("f", "small", 0) is True
++
++
++def test_one_expensive_retry_takes_the_room_of_several_cheap_ones():
++    quota = failed_once(
++        (("a", "cheap"), ("b", "cheap"), ("c", "cheap"), ("d", "dear")),
++        capacity=4,
++        costs={"dear": 4},
++    )
++    assert quota.start("d", "dear", 0) is True
++    assert quota.start("a", "cheap", 0) is False
++
++
++def test_the_due_list_is_empty_without_entries():
++    assert len(a_quota().due(0)) == 0
++
++
++def test_the_due_list_holds_the_eligible_waiting_pairs_in_order():
++    quota = failed_once((("b", "r"), ("a", "r")))
++    assert quota.due(0) == [("b", "r"), ("a", "r")]
++
++
++def test_the_due_list_leaves_out_entries_not_yet_eligible():
++    quota = a_quota(a_pool(delay=5, max_delay=5))
++    quota.fail("early", "r", 0)
++    quota.fail("late", "r", 3)
++    assert quota.due(6) == [("early", "r")]
++
++
++def test_the_due_list_leaves_out_running_and_closed_entries():
++    quota = failed_once(
++        (("run", "r"), ("clear", "r"), ("wait", "r"), ("tired", "r")),
++        max_retries=1,
++    )
++    quota.start("run", "r", 0)
++    quota.clear("clear", "r", 0)
++    quota.start("tired", "r", 0)
++    quota.fail("tired", "r", 0)
++    assert quota.due(1) == [("wait", "r")]
++
++
++def test_the_due_list_stops_at_the_capacity_left():
++    quota = failed_once((("a", "r"), ("b", "r"), ("c", "r")), capacity=2)
++    assert quota.due(0) == [("a", "r"), ("b", "r")]
++
++
++def test_the_due_list_takes_costs_into_account():
++    quota = failed_once(
++        (("a", "big"), ("b", "big"), ("c", "small")),
++        capacity=4,
++        costs={"big": 3},
++    )
++    assert quota.due(0) == [("a", "big"), ("c", "small")]
++
++
++def test_the_due_list_counts_capacity_already_used():
++    quota = failed_once((("a", "r"), ("b", "r"), ("c", "r")), capacity=2)
++    quota.start("a", "r", 0)
++    assert quota.due(0) == [("b", "r")]
++
++
++def test_taking_the_due_list_changes_nothing():
++    quota = failed_once((("a", "r"), ("b", "r")))
++    quota.due(0)
++    assert quota.summary()["waiting"] == 2
++    assert quota.tallies()["started"] == 0
++    assert quota.capacity_left("p", 0) == 10
++
++
++def test_every_pair_on_the_due_list_can_be_started():
++    quota = failed_once(
++        (("a", "big"), ("b", "small"), ("c", "big"), ("d", "small")),
++        capacity=5,
++        costs={"big": 2},
++    )
++    due = quota.due(0)
++    assert len(due) > 0
++    for flow, retry in due:
++        assert quota.start(flow, retry, 0) is True
++    assert len(quota.due(0)) == 0
+diff --git a/taskflow/tests/unit/quota/test_streaks.py b/taskflow/tests/unit/quota/test_streaks.py
+new file mode 100644
+index 0000000..bfa9e6a
+--- /dev/null
++++ b/taskflow/tests/unit/quota/test_streaks.py
+@@ -0,0 +1,376 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Entries, streaks, failures, clearing, releases and forgetting."""
++
++import pytest
++
++from .support import a_pool
++from .support import a_quota
++from .support import failed_once
++from taskflow.types.quota import QuotaStage
++from taskflow.types.quota import QuotaView
++from taskflow.types.quota import RetryQuota
++
++
++# -- R3 entries ----------------------------------------------------------------
++
++
++def test_a_new_quota_has_no_entries():
++    quota = a_quota()
++    assert len(quota) == 0
++    assert len(quota.entries()) == 0
++
++
++def test_the_first_failure_gives_the_pair_an_entry():
++    quota = a_quota()
++    quota.fail("f", "r", 0)
++    assert len(quota) == 1
++    assert ("f", "r") in quota
++
++
++def test_a_failure_returns_a_view():
++    view = a_quota().fail("f", "r", 0)
++    assert isinstance(view, QuotaView)
++    assert view.flow == "f"
++    assert view.retry == "r"
++    assert view.pool == "p"
++
++
++def test_pairs_of_different_flows_have_separate_entries():
++    quota = a_quota()
++    quota.fail("f1", "r", 0)
++    quota.fail("f2", "r", 0)
++    assert quota.entries() == [("f1", "r"), ("f2", "r")]
++
++
++def test_the_order_is_the_order_entries_were_made():
++    quota = a_quota(a_pool(retries=("a", "b")))
++    quota.fail("f", "b", 0)
++    quota.fail("f", "a", 0)
++    quota.fail("g", "b", 0)
++    assert quota.entries() == [("f", "b"), ("f", "a"), ("g", "b")]
++
++
++def test_an_entry_made_again_after_forgetting_goes_last():
++    quota = a_quota(a_pool(retries=("a", "b")))
++    quota.fail("f", "a", 0)
++    quota.fail("f", "b", 0)
++    quota.forget("f", "a")
++    quota.fail("f", "a", 5)
++    assert quota.entries() == [("f", "b"), ("f", "a")]
++
++
++def test_a_failure_for_a_retry_no_pool_governs_is_a_key_error():
++    quota = a_quota()
++    with pytest.raises(KeyError):
++        quota.fail("f", "unknown", 0)
++    assert len(quota) == 0
++
++
++def test_starting_a_pair_without_an_entry_is_a_key_error():
++    with pytest.raises(KeyError):
++        a_quota().start("f", "r", 0)
++
++
++def test_releasing_a_pair_without_an_entry_is_a_key_error():
++    with pytest.raises(KeyError):
++        a_quota().release("f", "r", 0)
++
++
++def test_forgetting_a_pair_without_an_entry_is_a_key_error():
++    with pytest.raises(KeyError):
++        a_quota().forget("f", "r")
++
++
++def test_retries_left_for_a_pair_without_an_entry_is_a_key_error():
++    with pytest.raises(KeyError):
++        a_quota().retries_left("f", "r")
++
++
++def test_clearing_a_pair_without_an_entry_does_nothing():
++    quota = a_quota()
++    assert quota.clear("f", "r", 0) is None
++    assert len(quota) == 0
++    assert quota.tallies()["cleared"] == 0
++
++
++def test_a_view_of_a_pair_without_an_entry_is_none():
++    assert a_quota().view("f", "r") is None
++
++
++# -- R4 / R5 streaks and failures ---------------------------------------------
++
++
++def test_a_first_failure_opens_a_waiting_streak_with_nothing_used():
++    view = a_quota().fail("f", "r", 0)
++    assert view.stage is QuotaStage.WAITING
++    assert view.used == 0
++    assert view.is_open is True
++    assert view.is_closed is False
++
++
++def test_a_first_failure_waits_the_delay_before_the_first_retry():
++    quota = a_quota(a_pool(delay=3, max_delay=100))
++    view = quota.fail("f", "r", 10)
++    assert view.eligible_at == 13
++
++
++def test_a_waiting_entry_has_no_started_at():
++    assert a_quota().fail("f", "r", 0).started_at is None
++
++
++def test_a_failed_retry_stays_used():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 0)
++    view = quota.fail("f", "r", 1)
++    assert view.used == 1
++    assert view.stage is QuotaStage.WAITING
++
++
++def test_each_failed_retry_waits_longer():
++    quota = failed_once(max_retries=5, delay=2, max_delay=100)
++    quota.start("f", "r", 2)
++    assert quota.fail("f", "r", 10).eligible_at == 14
++    quota.start("f", "r", 14)
++    assert quota.fail("f", "r", 20).eligible_at == 26
++
++
++def test_the_wait_is_capped_by_the_ceiling():
++    quota = failed_once(max_retries=9, delay=4, max_delay=6)
++    quota.start("f", "r", 10)
++    assert quota.fail("f", "r", 20).eligible_at == 26
++    quota.start("f", "r", 26)
++    assert quota.fail("f", "r", 30).eligible_at == 36
++
++
++def test_using_the_whole_allowance_exhausts_the_entry():
++    quota = failed_once(max_retries=2)
++    quota.start("f", "r", 0)
++    quota.fail("f", "r", 1)
++    quota.start("f", "r", 1)
++    view = quota.fail("f", "r", 2)
++    assert view.stage is QuotaStage.EXHAUSTED
++    assert view.is_closed is True
++    assert view.used == 2
++
++
++def test_an_exhausted_entry_has_no_started_at():
++    quota = failed_once(max_retries=1)
++    quota.start("f", "r", 0)
++    assert quota.fail("f", "r", 1).started_at is None
++
++
++def test_a_pool_without_retries_exhausts_on_the_first_failure():
++    quota = a_quota(a_pool(max_retries=0))
++    view = quota.fail("f", "r", 0)
++    assert view.stage is QuotaStage.EXHAUSTED
++    assert view.used == 0
++
++
++def test_each_exhausted_entry_counts_once():
++    quota = a_quota(a_pool(max_retries=0))
++    quota.fail("f", "r", 0)
++    quota.fail("g", "r", 0)
++    assert quota.tallies()["exhausted"] == 2
++
++
++def test_each_failure_counts_in_the_failed_tally():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 0)
++    quota.fail("f", "r", 1)
++    assert quota.tallies()["failed"] == 2
++
++
++def test_a_failure_for_a_waiting_entry_is_refused():
++    quota = failed_once()
++    with pytest.raises(ValueError):
++        quota.fail("f", "r", 1)
++    assert quota.tallies()["failed"] == 1
++
++
++def test_a_failure_for_an_exhausted_entry_is_refused():
++    quota = a_quota(a_pool(max_retries=0))
++    quota.fail("f", "r", 0)
++    with pytest.raises(ValueError):
++        quota.fail("f", "r", 1)
++
++
++def test_retries_left_start_at_the_allowance():
++    quota = failed_once(max_retries=3)
++    assert quota.retries_left("f", "r") == 3
++
++
++def test_retries_left_fall_as_retries_are_used():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 0)
++    assert quota.retries_left("f", "r") == 2
++    quota.fail("f", "r", 1)
++    assert quota.retries_left("f", "r") == 2
++
++
++def test_an_exhausted_entry_has_no_retries_left():
++    quota = a_quota(a_pool(max_retries=0))
++    quota.fail("f", "r", 0)
++    assert quota.retries_left("f", "r") == 0
++
++
++# -- R7 clearing, releases and forgetting -------------------------------------
++
++
++def test_clearing_closes_the_streak():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 0)
++    view = quota.clear("f", "r", 7)
++    assert view.stage is QuotaStage.CLEARED
++    assert view.is_closed is True
++    assert view.used == 0
++    assert view.eligible_at == 7
++    assert view.started_at is None
++
++
++def test_clearing_a_waiting_entry_closes_it_too():
++    quota = failed_once()
++    assert quota.clear("f", "r", 3).stage is QuotaStage.CLEARED
++
++
++def test_clearing_returns_the_full_allowance():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 0)
++    quota.clear("f", "r", 1)
++    assert quota.retries_left("f", "r") == 3
++
++
++def test_clearing_an_open_entry_counts_once():
++    quota = failed_once()
++    quota.clear("f", "r", 1)
++    quota.clear("f", "r", 2)
++    assert quota.tallies()["cleared"] == 1
++
++
++def test_clearing_an_exhausted_entry_is_refused():
++    quota = a_quota(a_pool(max_retries=0))
++    quota.fail("f", "r", 0)
++    with pytest.raises(ValueError):
++        quota.clear("f", "r", 1)
++
++
++def test_a_failure_after_clearing_starts_a_new_streak():
++    quota = failed_once(max_retries=2)
++    quota.start("f", "r", 0)
++    quota.fail("f", "r", 1)
++    quota.start("f", "r", 1)
++    quota.clear("f", "r", 2)
++    view = quota.fail("f", "r", 3)
++    assert view.stage is QuotaStage.WAITING
++    assert view.used == 0
++
++
++def test_a_cleared_streak_can_use_the_whole_allowance_again():
++    quota = failed_once(max_retries=3)
++    for now in (1, 2):
++        quota.start("f", "r", now)
++        quota.fail("f", "r", now)
++    quota.clear("f", "r", 3)
++    quota.fail("f", "r", 4)
++    assert quota.start("f", "r", 4) is True
++    quota.fail("f", "r", 5)
++    assert quota.start("f", "r", 5) is True
++
++
++def test_a_new_streak_keeps_its_place_in_the_order():
++    quota = a_quota(a_pool(retries=("a", "b")))
++    quota.fail("f", "a", 0)
++    quota.fail("f", "b", 0)
++    quota.clear("f", "a", 1)
++    quota.fail("f", "a", 2)
++    assert quota.entries() == [("f", "a"), ("f", "b")]
++
++
++def test_releasing_hands_back_the_running_retry():
++    quota = failed_once(max_retries=3)
++    quota.start("f", "r", 0)
++    view = quota.release("f", "r", 9)
++    assert view.stage is QuotaStage.WAITING
++    assert view.used == 0
++    assert view.eligible_at == 9
++    assert view.started_at is None
++
++
++def test_a_release_keeps_the_capacity_used():
++    quota = failed_once(capacity=3)
++    quota.start("f", "r", 0)
++    quota.release("f", "r", 1)
++    assert quota.capacity_left("p", 1) == 2
++
++
++def test_a_released_entry_may_start_again():
++    quota = failed_once()
++    quota.start("f", "r", 0)
++    quota.release("f", "r", 1)
++    assert quota.start("f", "r", 1) is True
++
++
++def test_each_release_counts_once():
++    quota = failed_once()
++    quota.start("f", "r", 0)
++    quota.release("f", "r", 1)
++    assert quota.tallies()["released"] == 1
++
++
++def test_releasing_an_entry_that_is_not_running_is_refused():
++    quota = failed_once()
++    with pytest.raises(ValueError):
++        quota.release("f", "r", 1)
++
++
++def test_forgetting_removes_an_entry_whatever_its_stage():
++    quota = a_quota(a_pool(max_retries=0))
++    quota.fail("f", "r", 0)
++    assert quota.forget("f", "r") is None
++    assert ("f", "r") not in quota
++    assert quota.view("f", "r") is None
++
++
++def test_forgetting_a_flow_removes_only_its_entries():
++    quota = a_quota(a_pool(retries=("a", "b")))
++    quota.fail("f", "a", 0)
++    quota.fail("g", "a", 0)
++    quota.fail("f", "b", 0)
++    assert quota.forget_flow("f") == 2
++    assert quota.entries() == [("g", "a")]
++
++
++def test_forgetting_a_flow_without_entries_removes_nothing():
++    quota = failed_once()
++    assert quota.forget_flow("other") == 0
++    assert len(quota) == 1
++
++
++def test_pruning_removes_only_cleared_entries():
++    quota = a_quota(a_pool(retries=("a", "b", "c"), max_retries=1))
++    quota.fail("f", "a", 0)
++    quota.fail("f", "b", 0)
++    quota.fail("f", "c", 0)
++    quota.clear("f", "a", 1)
++    quota.start("f", "c", 1)
++    quota.fail("f", "c", 2)
++    assert quota.prune() == 1
++    assert quota.entries() == [("f", "b"), ("f", "c")]
++
++
++def test_a_quota_may_be_shared_by_many_flows():
++    quota = RetryQuota([a_pool(max_retries=1)])
++    for i in range(5):
++        quota.fail("f%d" % i, "r", 0)
++    assert len(quota) == 5
++    assert quota.summary()["waiting"] == 5

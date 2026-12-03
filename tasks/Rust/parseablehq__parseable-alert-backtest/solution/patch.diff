@@ -1,0 +1,1124 @@
+diff --git a/src/alerts/backtest/evaluate.rs b/src/alerts/backtest/evaluate.rs
+new file mode 100644
+index 0000000..80fce0f
+--- /dev/null
++++ b/src/alerts/backtest/evaluate.rs
+@@ -0,0 +1,252 @@
++/*
++ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as
++ * published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++//! Running the alert query for one evaluation: the dataset is restricted to the evaluation window wherever the query
++//! reads it, and each result row becomes a group key and an aggregate value.
++
++use std::sync::Arc;
++
++use arrow::compute::cast;
++use arrow_array::cast::AsArray;
++use arrow_array::types::Float64Type;
++use arrow_array::{Array, RecordBatch};
++use arrow_schema::DataType;
++use datafusion::common::tree_node::{Transformed, TreeNode};
++use datafusion::common::{Column, ScalarValue};
++use datafusion::logical_expr::{Expr, Filter, LogicalPlan, and, lit};
++use datafusion::prelude::SessionContext;
++
++use super::{BacktestError, invalid};
++use crate::event::DEFAULT_TIMESTAMP_KEY;
++use crate::query::resolve_stream_names;
++
++/// The values of a result's group columns, in result column order; `None` for a null value.
++pub(super) type GroupKey = Vec<Option<String>>;
++
++/// One row of the alert query's result.
++pub(super) struct Row {
++    pub key: GroupKey,
++    pub value: Option<f64>,
++}
++
++/// The rows of one evaluation, ordered by group key.
++pub(super) struct Rows {
++    pub group_columns: Arc<Vec<String>>,
++    pub rows: Vec<Row>,
++}
++
++/// A planned alert query over one dataset.
++pub(super) struct AlertQuery {
++    dataset: String,
++    plan: LogicalPlan,
++    aggregate_index: usize,
++    group_columns: Arc<Vec<String>>,
++    group_indices: Vec<usize>,
++}
++
++impl AlertQuery {
++    /// Checks the query against the rules of an alert query and plans it once.
++    pub async fn prepare(ctx: &SessionContext, sql: &str) -> Result<Self, BacktestError> {
++        let mut datasets = resolve_stream_names(sql)
++            .map_err(|err| invalid(format!("the query could not be parsed: {err}")))?;
++        datasets.sort();
++        datasets.dedup();
++        let dataset = match datasets.as_slice() {
++            [dataset] => dataset.clone(),
++            [] => return Err(invalid("the query does not read a dataset")),
++            _ => {
++                return Err(invalid(format!(
++                    "the query must read exactly one dataset, found {datasets:?}"
++                )));
++            }
++        };
++
++        let table = ctx.table(dataset.as_str()).await?;
++        if table
++            .schema()
++            .field_with_unqualified_name(DEFAULT_TIMESTAMP_KEY)
++            .is_err()
++        {
++            return Err(invalid(format!(
++                "dataset `{dataset}` has no {DEFAULT_TIMESTAMP_KEY} column"
++            )));
++        }
++
++        let plan = ctx.state().create_logical_plan(sql).await?;
++        let aggregate_columns: Vec<usize> = (0..plan.schema().fields().len())
++            .filter(|index| is_aggregate_output(&plan, *index))
++            .collect();
++        let aggregate_index = match aggregate_columns.as_slice() {
++            [index] => *index,
++            [] => return Err(invalid("the query result has no aggregate column")),
++            _ => {
++                return Err(invalid(format!(
++                    "the query result must have exactly one aggregate column, found {}",
++                    aggregate_columns.len()
++                )));
++            }
++        };
++        let group_indices: Vec<usize> = (0..plan.schema().fields().len())
++            .filter(|index| *index != aggregate_index)
++            .collect();
++        let group_columns = group_indices
++            .iter()
++            .map(|index| plan.schema().field(*index).name().clone())
++            .collect();
++
++        Ok(Self {
++            dataset,
++            plan,
++            aggregate_index,
++            group_columns: Arc::new(group_columns),
++            group_indices,
++        })
++    }
++
++    /// Runs the query on the records with `start <= p_timestamp < end` and returns its rows in group order.
++    pub async fn evaluate(
++        &self,
++        ctx: &SessionContext,
++        start_ms: i64,
++        end_ms: i64,
++    ) -> Result<Rows, BacktestError> {
++        let plan = scope_to_window(self.plan.clone(), &self.dataset, start_ms, end_ms)?;
++        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
++        let mut rows = Vec::new();
++        for batch in &batches {
++            self.collect_rows(batch, &mut rows)?;
++        }
++        rows.sort_by(|left, right| compare_keys(&left.key, &right.key));
++        Ok(Rows {
++            group_columns: Arc::clone(&self.group_columns),
++            rows,
++        })
++    }
++
++    fn collect_rows(&self, batch: &RecordBatch, rows: &mut Vec<Row>) -> Result<(), BacktestError> {
++        let values = cast(batch.column(self.aggregate_index), &DataType::Float64)
++            .map_err(|err| BacktestError::Query(format!("the aggregate is not numeric: {err}")))?;
++        let values = values.as_primitive::<Float64Type>();
++        let mut groups = Vec::with_capacity(self.group_indices.len());
++        for index in &self.group_indices {
++            let column = cast(batch.column(*index), &DataType::Utf8).map_err(|err| {
++                BacktestError::Query(format!("a group column cannot be read as text: {err}"))
++            })?;
++            groups.push(column);
++        }
++        for row in 0..batch.num_rows() {
++            let key = groups
++                .iter()
++                .map(|column| {
++                    let column = column.as_string::<i32>();
++                    (!column.is_null(row)).then(|| column.value(row).to_owned())
++                })
++                .collect();
++            let value = (!values.is_null(row)).then(|| values.value(row));
++            rows.push(Row { key, value });
++        }
++        Ok(())
++    }
++}
++
++/// Orders group keys column by column as strings, a null value after every other value.
++pub(super) fn compare_keys(left: &GroupKey, right: &GroupKey) -> std::cmp::Ordering {
++    for (left, right) in left.iter().zip(right) {
++        let ordering = match (left, right) {
++            (Some(left), Some(right)) => left.as_bytes().cmp(right.as_bytes()),
++            (Some(_), None) => std::cmp::Ordering::Less,
++            (None, Some(_)) => std::cmp::Ordering::Greater,
++            (None, None) => std::cmp::Ordering::Equal,
++        };
++        if ordering.is_ne() {
++            return ordering;
++        }
++    }
++    left.len().cmp(&right.len())
++}
++
++/// Whether output column `index` of `plan` carries the value of an aggregate function.
++fn is_aggregate_output(plan: &LogicalPlan, index: usize) -> bool {
++    match plan {
++        LogicalPlan::Aggregate(aggregate) => {
++            let group_width = aggregate.schema.fields().len() - aggregate.aggr_expr.len();
++            index >= group_width
++        }
++        LogicalPlan::Projection(projection) => match projection.expr.get(index) {
++            Some(expr) => projected_aggregate(expr, &projection.input),
++            None => false,
++        },
++        LogicalPlan::Window(window) => {
++            index < window.input.schema().fields().len() && is_aggregate_output(&window.input, index)
++        }
++        LogicalPlan::Filter(_)
++        | LogicalPlan::Sort(_)
++        | LogicalPlan::Limit(_)
++        | LogicalPlan::SubqueryAlias(_)
++        | LogicalPlan::Distinct(_) => match plan.inputs().as_slice() {
++            [input] => is_aggregate_output(input, index),
++            _ => false,
++        },
++        _ => false,
++    }
++}
++
++fn projected_aggregate(expr: &Expr, input: &LogicalPlan) -> bool {
++    // `COUNT(*) AS n` is planned as `count(Int64(1)) AS count(*) AS n`: aliases nest
++    let mut expr = expr;
++    while let Expr::Alias(alias) = expr {
++        expr = alias.expr.as_ref();
++    }
++    match expr {
++        Expr::Column(column) => input
++            .schema()
++            .index_of_column(column)
++            .is_ok_and(|index| is_aggregate_output(input, index)),
++        expr => expr
++            .exists(|node| Ok(matches!(node, Expr::AggregateFunction(_))))
++            .unwrap_or(false),
++    }
++}
++
++/// Restricts every scan of `dataset` in `plan` (subqueries included) to `start <= p_timestamp < end`.
++fn scope_to_window(
++    plan: LogicalPlan,
++    dataset: &str,
++    start_ms: i64,
++    end_ms: i64,
++) -> Result<LogicalPlan, BacktestError> {
++    let scoped = plan.transform_up_with_subqueries(|node| match node {
++        LogicalPlan::TableScan(scan) if scan.table_name.table() == dataset => {
++            let timestamp = || {
++                Expr::Column(Column::new(
++                    Some(scan.table_name.clone()),
++                    DEFAULT_TIMESTAMP_KEY,
++                ))
++            };
++            let bound = |ms: i64| lit(ScalarValue::TimestampMillisecond(Some(ms), None));
++            let predicate = and(
++                timestamp().gt_eq(bound(start_ms)),
++                timestamp().lt(bound(end_ms)),
++            );
++            let filter = Filter::try_new(predicate, Arc::new(LogicalPlan::TableScan(scan)))?;
++            Ok(Transformed::yes(LogicalPlan::Filter(filter)))
++        }
++        node => Ok(Transformed::no(node)),
++    })?;
++    Ok(scoped.data)
++}
+diff --git a/src/alerts/backtest/mod.rs b/src/alerts/backtest/mod.rs
+new file mode 100644
+index 0000000..93b1c41
+--- /dev/null
++++ b/src/alerts/backtest/mod.rs
+@@ -0,0 +1,300 @@
++/*
++ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as
++ * published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++//! Alert backtesting: replays an alert definition over a historical range, one evaluation at a time, and reports
++//! the evaluations, the incidents the alert would have opened and resolved, their notifications and a summary.
++
++mod evaluate;
++mod replay;
++mod schedule;
++
++use actix_web::http::StatusCode;
++use datafusion::error::DataFusionError;
++use datafusion::prelude::SessionContext;
++use serde::{Deserialize, Serialize};
++use serde_json::{Map, Value};
++
++use crate::alerts::AlertState;
++use crate::alerts::alert_enums::EvalConfig;
++use crate::alerts::alert_structs::{MTTRStats, ThresholdConfig};
++
++use evaluate::AlertQuery;
++use replay::Replay;
++use schedule::{EvaluationClock, MuteWindows, parse_instant, parse_window_length};
++
++/// Upper bound on the number of evaluations a single backtest may run.
++pub const MAX_EVALUATIONS: u64 = 10_000;
++
++/// What an evaluation without data counts as.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum NoDataPolicy {
++    #[default]
++    Ok,
++    Breaching,
++    Ignore,
++}
++
++/// How many `triggered` and `repeat` notifications an incident may produce.
++#[derive(Debug, Clone, Deserialize)]
++#[serde(untagged)]
++pub enum NotificationLimit {
++    Count(u64),
++    Keyword(String),
++}
++
++impl Default for NotificationLimit {
++    fn default() -> Self {
++        Self::Count(1)
++    }
++}
++
++#[derive(Debug, Clone, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BacktestNotificationConfig {
++    #[serde(default = "default_notification_interval")]
++    pub interval: u64,
++    #[serde(default)]
++    pub times: NotificationLimit,
++}
++
++impl Default for BacktestNotificationConfig {
++    fn default() -> Self {
++        Self {
++            interval: default_notification_interval(),
++            times: NotificationLimit::default(),
++        }
++    }
++}
++
++fn default_notification_interval() -> u64 {
++    1
++}
++
++fn default_consecutive() -> u64 {
++    1
++}
++
++#[derive(Debug, Clone, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct MuteWindow {
++    pub start: String,
++    pub end: String,
++}
++
++/// Request body of `POST /alerts/backtest`.
++#[derive(Debug, Clone, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BacktestRequest {
++    pub query: String,
++    pub threshold_config: ThresholdConfig,
++    pub eval_config: EvalConfig,
++    pub start_time: String,
++    pub end_time: String,
++    #[serde(default = "default_consecutive")]
++    pub trigger_after: u64,
++    #[serde(default = "default_consecutive")]
++    pub resolve_after: u64,
++    #[serde(default)]
++    pub no_data: NoDataPolicy,
++    #[serde(default)]
++    pub notification_config: BacktestNotificationConfig,
++    #[serde(default)]
++    pub mutes: Vec<MuteWindow>,
++}
++
++/// One row of the alert query's result at one evaluation.
++#[derive(Debug, Clone, Serialize)]
++pub struct ResultRow {
++    pub group: Map<String, Value>,
++    pub value: Option<f64>,
++    pub breached: bool,
++}
++
++#[derive(Debug, Clone, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct EvaluationRecord {
++    pub time: String,
++    pub results: Vec<ResultRow>,
++    pub no_data: bool,
++    pub breached: bool,
++    pub state: AlertState,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "lowercase")]
++pub enum NotificationKind {
++    Triggered,
++    Repeat,
++    Resolved,
++}
++
++#[derive(Debug, Clone, Serialize)]
++pub struct NotificationRecord {
++    pub time: String,
++    pub kind: NotificationKind,
++    pub muted: bool,
++}
++
++#[derive(Debug, Clone, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct IncidentRecord {
++    pub started_at: String,
++    pub first_breach_at: String,
++    pub resolved_at: Option<String>,
++    pub duration_seconds: Option<i64>,
++    pub breached_groups: Vec<Map<String, Value>>,
++    pub notifications: Vec<NotificationRecord>,
++}
++
++#[derive(Debug, Clone, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BacktestSummary {
++    pub evaluations: u64,
++    pub breached_evaluations: u64,
++    pub no_data_evaluations: u64,
++    pub incidents: u64,
++    pub open_incident: bool,
++    pub triggered_seconds: i64,
++    pub notifications_sent: u64,
++    pub notifications_muted: u64,
++    pub mttr: MTTRStats,
++}
++
++/// Response body of `POST /alerts/backtest`.
++#[derive(Debug, Clone, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct BacktestReport {
++    pub evaluations: Vec<EvaluationRecord>,
++    pub incidents: Vec<IncidentRecord>,
++    pub summary: BacktestSummary,
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum BacktestError {
++    #[error("invalid backtest request: {0}")]
++    InvalidRequest(String),
++    #[error("backtest query failed: {0}")]
++    Query(String),
++}
++
++impl From<DataFusionError> for BacktestError {
++    fn from(err: DataFusionError) -> Self {
++        Self::Query(err.to_string())
++    }
++}
++
++impl actix_web::ResponseError for BacktestError {
++    fn status_code(&self) -> StatusCode {
++        match self {
++            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
++            Self::Query(_) => StatusCode::INTERNAL_SERVER_ERROR,
++        }
++    }
++
++    fn error_response(&self) -> actix_web::HttpResponse<actix_web::body::BoxBody> {
++        actix_web::HttpResponse::build(self.status_code())
++            .insert_header(actix_web::http::header::ContentType::plaintext())
++            .body(self.to_string())
++    }
++}
++
++pub(crate) fn invalid(message: impl Into<String>) -> BacktestError {
++    BacktestError::InvalidRequest(message.into())
++}
++
++/// The validated replay settings that do not depend on the dataset.
++pub(crate) struct ReplaySettings {
++    pub threshold: ThresholdConfig,
++    pub trigger_after: u64,
++    pub resolve_after: u64,
++    pub no_data: NoDataPolicy,
++    pub interval_ms: i64,
++    /// `None` for an unlimited number of notifications.
++    pub max_notifications: Option<u64>,
++    pub mutes: MuteWindows,
++    pub end_ms: i64,
++}
++
++fn notification_limit(limit: &NotificationLimit) -> Result<Option<u64>, BacktestError> {
++    match limit {
++        NotificationLimit::Count(0) => Err(invalid("notificationConfig.times must be at least 1")),
++        NotificationLimit::Count(count) => Ok(Some(*count)),
++        NotificationLimit::Keyword(word) if word == "infinite" => Ok(None),
++        NotificationLimit::Keyword(word) => Err(invalid(format!(
++            "notificationConfig.times must be a positive integer or \"infinite\", got {word:?}"
++        ))),
++    }
++}
++
++/// Replays the alert described by `request`, reading its dataset as the table of that name in `ctx`.
++pub async fn run_backtest(
++    ctx: &SessionContext,
++    request: BacktestRequest,
++) -> Result<BacktestReport, BacktestError> {
++    let start_ms = parse_instant(&request.start_time, "startTime")?;
++    let end_ms = parse_instant(&request.end_time, "endTime")?;
++    if end_ms <= start_ms {
++        return Err(invalid("endTime must be after startTime"));
++    }
++
++    let EvalConfig::RollingWindow(rolling_window) = &request.eval_config;
++    let window_ms = parse_window_length(&rolling_window.eval_start)?;
++    if rolling_window.eval_end != "now" {
++        return Err(invalid("evalConfig.rollingWindow.evalEnd must be \"now\""));
++    }
++    let clock = EvaluationClock::new(rolling_window.eval_frequency, start_ms, end_ms)?;
++
++    if request.trigger_after == 0 {
++        return Err(invalid("triggerAfter must be at least 1"));
++    }
++    if request.resolve_after == 0 {
++        return Err(invalid("resolveAfter must be at least 1"));
++    }
++    let notification = &request.notification_config;
++    if notification.interval == 0 {
++        return Err(invalid("notificationConfig.interval must be at least 1"));
++    }
++    let interval_ms = i64::try_from(notification.interval)
++        .ok()
++        .and_then(|minutes| minutes.checked_mul(60_000))
++        .ok_or_else(|| invalid("notificationConfig.interval is too large"))?;
++    let max_notifications = notification_limit(&notification.times)?;
++    let mutes = MuteWindows::parse(&request.mutes)?;
++
++    let alert_query = AlertQuery::prepare(ctx, &request.query).await?;
++
++    let settings = ReplaySettings {
++        threshold: request.threshold_config,
++        trigger_after: request.trigger_after,
++        resolve_after: request.resolve_after,
++        no_data: request.no_data,
++        interval_ms,
++        max_notifications,
++        mutes,
++        end_ms,
++    };
++    let mut replay = Replay::new(&settings);
++    for time_ms in clock.instants() {
++        let rows = alert_query
++            .evaluate(ctx, time_ms - window_ms, time_ms)
++            .await?;
++        replay.step(time_ms, rows);
++    }
++    Ok(replay.finish())
++}
+diff --git a/src/alerts/backtest/replay.rs b/src/alerts/backtest/replay.rs
+new file mode 100644
+index 0000000..e685826
+--- /dev/null
++++ b/src/alerts/backtest/replay.rs
+@@ -0,0 +1,305 @@
++/*
++ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as
++ * published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++//! The alert state machine of a backtest: breach and recovery counting, incidents, notifications and the summary.
++
++use serde_json::{Map, Value};
++
++use super::evaluate::{GroupKey, Rows, compare_keys};
++use super::schedule::format_instant;
++use super::{
++    BacktestReport, BacktestSummary, EvaluationRecord, IncidentRecord, NoDataPolicy,
++    NotificationKind, NotificationRecord, ReplaySettings, ResultRow,
++};
++use crate::alerts::AlertState;
++use crate::alerts::alert_structs::MTTRStats;
++use crate::alerts::alerts_utils::evaluate_condition;
++
++/// How one evaluation counts for the state machine.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Outcome {
++    Breaching,
++    Clear,
++    Ignored,
++}
++
++struct OpenIncident {
++    started_ms: i64,
++    first_breach_ms: i64,
++    breached_groups: Vec<GroupKey>,
++    group_columns: Vec<String>,
++    notifications: Vec<NotificationRecord>,
++    last_notified_ms: i64,
++    notified: u64,
++}
++
++pub(super) struct Replay<'a> {
++    settings: &'a ReplaySettings,
++    state: AlertState,
++    breach_run: u64,
++    recovery_run: u64,
++    /// Time of the first evaluation of the current breach run, and the groups breached during that run.
++    run_start_ms: Option<i64>,
++    run_groups: Vec<GroupKey>,
++    open: Option<OpenIncident>,
++    evaluations: Vec<EvaluationRecord>,
++    incidents: Vec<IncidentRecord>,
++    recovery_times: Vec<i64>,
++    triggered_ms: i64,
++}
++
++impl<'a> Replay<'a> {
++    pub fn new(settings: &'a ReplaySettings) -> Self {
++        Self {
++            settings,
++            state: AlertState::NotTriggered,
++            breach_run: 0,
++            recovery_run: 0,
++            run_start_ms: None,
++            run_groups: Vec::new(),
++            open: None,
++            evaluations: Vec::new(),
++            incidents: Vec::new(),
++            recovery_times: Vec::new(),
++            triggered_ms: 0,
++        }
++    }
++
++    /// Applies the evaluation at `time_ms` with the query rows it produced.
++    pub fn step(&mut self, time_ms: i64, rows: Rows) {
++        let threshold = &self.settings.threshold;
++        let results: Vec<(GroupKey, ResultRow)> = rows
++            .rows
++            .into_iter()
++            .map(|row| {
++                let breached = row
++                    .value
++                    .is_some_and(|value| evaluate_condition(&threshold.operator, value, threshold.value));
++                let group = group_object(&rows.group_columns, &row.key);
++                (row.key, ResultRow { group, value: row.value, breached })
++            })
++            .collect();
++
++        let no_data = results.iter().all(|(_, result)| result.value.is_none());
++        let any_breached = results.iter().any(|(_, result)| result.breached);
++        let outcome = match (no_data, self.settings.no_data) {
++            (true, NoDataPolicy::Breaching) => Outcome::Breaching,
++            (true, NoDataPolicy::Ignore) => Outcome::Ignored,
++            (true, NoDataPolicy::Ok) => Outcome::Clear,
++            (false, _) if any_breached => Outcome::Breaching,
++            (false, _) => Outcome::Clear,
++        };
++        let breached_keys: Vec<GroupKey> = results
++            .iter()
++            .filter(|(_, result)| result.breached)
++            .map(|(key, _)| key.clone())
++            .collect();
++
++        match self.state {
++            AlertState::Triggered => self.step_triggered(time_ms, outcome, breached_keys),
++            _ => self.step_not_triggered(time_ms, outcome, breached_keys, &rows.group_columns),
++        }
++
++        self.evaluations.push(EvaluationRecord {
++            time: format_instant(time_ms),
++            results: results.into_iter().map(|(_, result)| result).collect(),
++            no_data,
++            breached: outcome == Outcome::Breaching,
++            state: self.state,
++        });
++    }
++
++    fn step_not_triggered(
++        &mut self,
++        time_ms: i64,
++        outcome: Outcome,
++        breached_keys: Vec<GroupKey>,
++        group_columns: &[String],
++    ) {
++        match outcome {
++            Outcome::Ignored => {}
++            Outcome::Clear => {
++                self.breach_run = 0;
++                self.run_start_ms = None;
++                self.run_groups.clear();
++            }
++            Outcome::Breaching => {
++                self.breach_run += 1;
++                self.run_start_ms.get_or_insert(time_ms);
++                self.run_groups.extend(breached_keys);
++                if self.breach_run >= self.settings.trigger_after {
++                    self.open_incident(time_ms, group_columns);
++                }
++            }
++        }
++    }
++
++    fn step_triggered(&mut self, time_ms: i64, outcome: Outcome, breached_keys: Vec<GroupKey>) {
++        match outcome {
++            Outcome::Ignored => {}
++            Outcome::Breaching => {
++                self.recovery_run = 0;
++                if let Some(incident) = self.open.as_mut() {
++                    incident.breached_groups.extend(breached_keys);
++                }
++            }
++            Outcome::Clear => {
++                self.recovery_run += 1;
++                if self.recovery_run >= self.settings.resolve_after {
++                    self.resolve_incident(time_ms);
++                    return;
++                }
++            }
++        }
++        self.maybe_repeat(time_ms);
++    }
++
++    fn open_incident(&mut self, time_ms: i64, group_columns: &[String]) {
++        self.state = AlertState::Triggered;
++        self.breach_run = 0;
++        self.recovery_run = 0;
++        let first_breach_ms = self.run_start_ms.take().unwrap_or(time_ms);
++        let mut incident = OpenIncident {
++            started_ms: time_ms,
++            first_breach_ms,
++            breached_groups: std::mem::take(&mut self.run_groups),
++            group_columns: group_columns.to_vec(),
++            notifications: Vec::new(),
++            last_notified_ms: time_ms,
++            notified: 1,
++        };
++        incident
++            .notifications
++            .push(self.notification(time_ms, NotificationKind::Triggered));
++        self.open = Some(incident);
++    }
++
++    fn maybe_repeat(&mut self, time_ms: i64) {
++        let Some(incident) = self.open.as_ref() else {
++            return;
++        };
++        let below_limit = self
++            .settings
++            .max_notifications
++            .is_none_or(|limit| incident.notified < limit);
++        let interval_elapsed = time_ms - incident.last_notified_ms >= self.settings.interval_ms;
++        if time_ms > incident.started_ms && below_limit && interval_elapsed {
++            let notification = self.notification(time_ms, NotificationKind::Repeat);
++            if let Some(incident) = self.open.as_mut() {
++                incident.notifications.push(notification);
++                incident.notified += 1;
++                incident.last_notified_ms = time_ms;
++            }
++        }
++    }
++
++    fn resolve_incident(&mut self, time_ms: i64) {
++        self.state = AlertState::NotTriggered;
++        self.breach_run = 0;
++        self.recovery_run = 0;
++        self.run_start_ms = None;
++        self.run_groups.clear();
++        let resolved = self.notification(time_ms, NotificationKind::Resolved);
++        if let Some(mut incident) = self.open.take() {
++            incident.notifications.push(resolved);
++            let duration_seconds = (time_ms - incident.started_ms) / 1_000;
++            self.recovery_times.push(duration_seconds);
++            self.triggered_ms += time_ms - incident.started_ms;
++            self.incidents
++                .push(close(incident, Some(time_ms), Some(duration_seconds)));
++        }
++    }
++
++    fn notification(&self, time_ms: i64, kind: NotificationKind) -> NotificationRecord {
++        NotificationRecord {
++            time: format_instant(time_ms),
++            kind,
++            muted: self.settings.mutes.covers(time_ms),
++        }
++    }
++
++    pub fn finish(mut self) -> BacktestReport {
++        let open_incident = self.open.is_some();
++        if let Some(incident) = self.open.take() {
++            self.triggered_ms += (self.settings.end_ms - incident.started_ms).max(0);
++            self.incidents.push(close(incident, None, None));
++        }
++
++        let notifications = self
++            .incidents
++            .iter()
++            .flat_map(|incident| incident.notifications.iter());
++        let (mut sent, mut muted) = (0, 0);
++        for notification in notifications {
++            if notification.muted {
++                muted += 1;
++            } else {
++                sent += 1;
++            }
++        }
++
++        let summary = BacktestSummary {
++            evaluations: self.evaluations.len() as u64,
++            breached_evaluations: self.evaluations.iter().filter(|e| e.breached).count() as u64,
++            no_data_evaluations: self.evaluations.iter().filter(|e| e.no_data).count() as u64,
++            incidents: self.incidents.len() as u64,
++            open_incident,
++            triggered_seconds: self.triggered_ms / 1_000,
++            notifications_sent: sent,
++            notifications_muted: muted,
++            mttr: MTTRStats::from_recovery_times(self.recovery_times),
++        };
++        BacktestReport {
++            evaluations: self.evaluations,
++            incidents: self.incidents,
++            summary,
++        }
++    }
++}
++
++fn close(
++    incident: OpenIncident,
++    resolved_ms: Option<i64>,
++    duration_seconds: Option<i64>,
++) -> IncidentRecord {
++    let mut groups = incident.breached_groups;
++    groups.sort_by(compare_keys);
++    groups.dedup();
++    IncidentRecord {
++        started_at: format_instant(incident.started_ms),
++        first_breach_at: format_instant(incident.first_breach_ms),
++        resolved_at: resolved_ms.map(format_instant),
++        duration_seconds,
++        breached_groups: groups
++            .iter()
++            .map(|key| group_object(&incident.group_columns, key))
++            .collect(),
++        notifications: incident.notifications,
++    }
++}
++
++fn group_object(columns: &[String], key: &GroupKey) -> Map<String, Value> {
++    columns
++        .iter()
++        .zip(key)
++        .map(|(column, value)| {
++            let value = value.clone().map(Value::String).unwrap_or(Value::Null);
++            (column.clone(), value)
++        })
++        .collect()
++}
+diff --git a/src/alerts/backtest/schedule.rs b/src/alerts/backtest/schedule.rs
+new file mode 100644
+index 0000000..7b82e04
+--- /dev/null
++++ b/src/alerts/backtest/schedule.rs
+@@ -0,0 +1,153 @@
++/*
++ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as
++ * published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++//! Time handling of a backtest: instants, the evaluation window length, the evaluation clock and mute windows.
++
++use chrono::{DateTime, TimeZone, Utc};
++
++use super::{BacktestError, MAX_EVALUATIONS, MuteWindow, invalid};
++
++/// Parses an RFC 3339 instant (with a timezone) into milliseconds since the Unix epoch.
++pub(super) fn parse_instant(value: &str, field: &str) -> Result<i64, BacktestError> {
++    DateTime::parse_from_rfc3339(value.trim())
++        .map(|time| time.with_timezone(&Utc).timestamp_millis())
++        .map_err(|_| invalid(format!("{field} must be RFC 3339 with a timezone, got {value:?}")))
++}
++
++/// Formats an instant as RFC 3339 in UTC, without a fraction of a second.
++pub(super) fn format_instant(time_ms: i64) -> String {
++    match Utc.timestamp_millis_opt(time_ms).single() {
++        Some(time) => time.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
++        None => time_ms.to_string(),
++    }
++}
++
++/// Parses a window length such as `90s`, `5m` or `1h 30m` into milliseconds.
++pub(super) fn parse_window_length(value: &str) -> Result<i64, BacktestError> {
++    let reject = || {
++        invalid(format!(
++            "evalConfig.rollingWindow.evalStart must be a duration made of <number><s|m|h|d> parts, got {value:?}"
++        ))
++    };
++    let mut total_seconds: i64 = 0;
++    let mut parts = 0;
++    let mut chars = value.trim().chars().peekable();
++    while chars.peek().is_some() {
++        while chars.peek() == Some(&' ') {
++            chars.next();
++        }
++        let mut digits = String::new();
++        while let Some(digit) = chars.peek().copied().filter(char::is_ascii_digit) {
++            digits.push(digit);
++            chars.next();
++        }
++        let unit_seconds = match chars.next() {
++            Some('s') => 1,
++            Some('m') => 60,
++            Some('h') => 3_600,
++            Some('d') => 86_400,
++            _ => return Err(reject()),
++        };
++        if digits.is_empty() {
++            return Err(reject());
++        }
++        let amount: i64 = digits.parse().map_err(|_| reject())?;
++        total_seconds = amount
++            .checked_mul(unit_seconds)
++            .and_then(|seconds| total_seconds.checked_add(seconds))
++            .ok_or_else(reject)?;
++        parts += 1;
++        if chars.peek().is_some_and(|next| *next != ' ' && !next.is_ascii_digit()) {
++            return Err(reject());
++        }
++    }
++    if parts == 0 || total_seconds == 0 {
++        return Err(invalid(
++            "evalConfig.rollingWindow.evalStart must be longer than zero",
++        ));
++    }
++    total_seconds.checked_mul(1_000).ok_or_else(reject)
++}
++
++/// The evaluation instants: every whole multiple of the evaluation frequency since the Unix epoch inside
++/// `[start, end)`.
++pub(super) struct EvaluationClock {
++    first_ms: i64,
++    step_ms: i64,
++    count: u64,
++}
++
++impl EvaluationClock {
++    pub fn new(frequency_minutes: u64, start_ms: i64, end_ms: i64) -> Result<Self, BacktestError> {
++        if frequency_minutes == 0 {
++            return Err(invalid("evalConfig.rollingWindow.evalFrequency must be at least 1"));
++        }
++        let step_ms = i64::try_from(frequency_minutes)
++            .ok()
++            .and_then(|minutes| minutes.checked_mul(60_000))
++            .ok_or_else(|| invalid("evalConfig.rollingWindow.evalFrequency is too large"))?;
++        let first_ms = start_ms.div_euclid(step_ms) * step_ms
++            + if start_ms.rem_euclid(step_ms) == 0 { 0 } else { step_ms };
++        let count = if first_ms >= end_ms {
++            0
++        } else {
++            ((end_ms - 1 - first_ms) / step_ms + 1) as u64
++        };
++        if count > MAX_EVALUATIONS {
++            return Err(invalid(format!(
++                "the backtest would run {count} evaluations; at most {MAX_EVALUATIONS} are allowed"
++            )));
++        }
++        Ok(Self {
++            first_ms,
++            step_ms,
++            count,
++        })
++    }
++
++    pub fn instants(&self) -> impl Iterator<Item = i64> + '_ {
++        (0..self.count as i64).map(move |index| self.first_ms + index * self.step_ms)
++    }
++}
++
++/// Half-open windows `[start, end)` during which notifications are muted.
++pub(crate) struct MuteWindows(Vec<(i64, i64)>);
++
++impl MuteWindows {
++    pub fn parse(windows: &[MuteWindow]) -> Result<Self, BacktestError> {
++        let mut parsed = Vec::with_capacity(windows.len());
++        for window in windows {
++            let start = parse_instant(&window.start, "mutes.start")?;
++            let end = parse_instant(&window.end, "mutes.end")?;
++            if end <= start {
++                return Err(invalid(format!(
++                    "mute window {:?} - {:?} must end after it starts",
++                    window.start, window.end
++                )));
++            }
++            parsed.push((start, end));
++        }
++        Ok(Self(parsed))
++    }
++
++    pub fn covers(&self, time_ms: i64) -> bool {
++        self.0
++            .iter()
++            .any(|(start, end)| *start <= time_ms && time_ms < *end)
++    }
++}
+diff --git a/src/alerts/mod.rs b/src/alerts/mod.rs
+index 1d1b909..0523a10 100644
+--- a/src/alerts/mod.rs
++++ b/src/alerts/mod.rs
+@@ -42,6 +42,7 @@ pub mod alert_structs;
+ pub mod alert_traits;
+ pub mod alert_types;
+ pub mod alerts_utils;
++pub mod backtest;
+ pub mod target;
+ 
+ pub use crate::alerts::alert_enums::{
+diff --git a/src/handlers/http/alerts.rs b/src/handlers/http/alerts.rs
+index db5ccc9..7c0d203 100644
+--- a/src/handlers/http/alerts.rs
++++ b/src/handlers/http/alerts.rs
+@@ -25,17 +25,21 @@ use crate::{
+         alert_structs::{AlertConfig, AlertRequest, AlertStateEntry, NotificationStateRequest},
+         alert_traits::AlertTrait,
+         alert_types::ThresholdAlert,
++        backtest::{BacktestRequest, run_backtest},
+         target::Retry,
+     },
++    handlers::http::query::create_streams_for_distributed,
++    query::{QUERY_SESSION, resolve_stream_names},
+     metastore::metastore_traits::MetastoreObject,
+     parseable::PARSEABLE,
+     utils::{actix::extract_session_key_from_req, get_tenant_id_from_request, user_auth_for_query},
+ };
+ use actix_web::{
+-    HttpRequest, Responder,
++    HttpRequest, HttpResponse, Responder,
+     web::{self, Json, Path},
+ };
+ use chrono::{DateTime, Utc};
++use datafusion::prelude::SessionContext;
+ use ulid::Ulid;
+ 
+ // Reserved query parameter names that are not treated as other_fields filters
+@@ -636,6 +640,32 @@ pub async fn evaluate_alert(
+     Ok(Json(config))
+ }
+ 
++// POST /alerts/backtest
++/// Replays an alert definition over a historical range of its dataset without creating the alert.
++pub async fn backtest(
++    req: HttpRequest,
++    Json(request): Json<BacktestRequest>,
++) -> Result<HttpResponse, actix_web::Error> {
++    let session_key = extract_session_key_from_req(&req)?;
++    let tenant_id = get_tenant_id_from_request(&req);
++    user_auth_for_query(&session_key, &request.query).await?;
++
++    let datasets = resolve_stream_names(&request.query)
++        .map_err(|err| actix_web::error::ErrorBadRequest(err.to_string()))?;
++    create_streams_for_distributed(datasets, &tenant_id).await?;
++
++    let mut session_state = QUERY_SESSION.get_ctx().state();
++    session_state
++        .config_mut()
++        .options_mut()
++        .catalog
++        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
++    let ctx = SessionContext::new_with_state(session_state);
++
++    let report = run_backtest(&ctx, request).await?;
++    Ok(HttpResponse::Ok().json(report))
++}
++
+ pub async fn list_tags(req: HttpRequest) -> Result<impl Responder, AlertError> {
+     let guard = ALERTS.read().await;
+     let alerts = if let Some(alerts) = guard.as_ref() {
+diff --git a/src/handlers/http/modal/server.rs b/src/handlers/http/modal/server.rs
+index 6a03090..cd1a718 100644
+--- a/src/handlers/http/modal/server.rs
++++ b/src/handlers/http/modal/server.rs
+@@ -266,6 +266,13 @@ impl Server {
+                         .authorize(Action::ListDashboard),
+                 ),
+             )
++            .service(
++                web::resource("/backtest").route(
++                    web::post()
++                        .to(alerts::backtest)
++                        .authorize(Action::PutAlert),
++                ),
++            )
+             .service(
+                 web::resource("/{alert_id}")
+                     .route(web::get().to(alerts::get).authorize(Action::GetAlert))

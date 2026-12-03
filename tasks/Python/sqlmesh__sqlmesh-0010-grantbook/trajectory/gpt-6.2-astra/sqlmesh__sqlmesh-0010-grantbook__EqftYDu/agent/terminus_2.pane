@@ -1,0 +1,3361 @@
+[?2004hroot@021975d2fa1c:/app# rg -n 'sync_grants|set_correlation_id|def get_adapter|class SnapshotEvaluator|DataObjectType|get_console' sqlmesh/core/snapshot/evaluator.py; rg -n 'SnapshotEvaluator\(|def snapshot_evaluator|cache_dir|class GenericContext' sqlmesh/core/context.py; rg -n 'load=|invoked_subcommand|def cli\(' sqlmesh/cli/main.py
+[?2004lbash: rg: command not found
+bash: rg: command not found
+bash: rg: command not found
+[?2004hroot@021975d2fa1c:/app# sed -n '80,230p' sqlmesh/core/snapshot/evaluator.py; cat sqlmesh/core/config/__init__.py; head -130 sqlmesh/core/config/root.py
+[?2004l    DestructiveChangeError,
+    MigrationNotSupportedError,
+    SQLMeshError,
+    format_destructive_change_msg,
+    format_additive_change_msg,
+    AdditiveChangeError,
+)
+from sqlmesh.utils.jinja import MacroReturnVal
+
+if sys.version_info >= (3, 12):
+    from importlib import metadata
+else:
+    import importlib_metadata as metadata  # type: ignore
+
+if t.TYPE_CHECKING:
+    from sqlmesh.core.engine_adapter._typing import DF, QueryOrDF
+    from sqlmesh.core.engine_adapter.base import EngineAdapter
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+
+logger = logging.getLogger(__name__)
+
+
+class SnapshotCreationFailedError(SQLMeshError):
+    def __init__(
+        self, errors: t.List[NodeExecutionFailedError[SnapshotId]], skipped: t.List[SnapshotId]
+    ):
+        messages = "\n\n".join(f"{error}\n  {error.__cause__}" for error in errors)
+        super().__init__(f"Physical table creation failed:\n\n{messages}")
+        self.errors = errors
+        self.skipped = skipped
+
+
+class SnapshotEvaluator:
+    """Evaluates a snapshot given runtime arguments through an arbitrary EngineAdapter.
+
+    The SnapshotEvaluator contains the business logic to generically evaluate a snapshot.
+    It is responsible for delegating queries to the EngineAdapter. The SnapshotEvaluator
+    does not directly communicate with the underlying execution engine.
+
+    Args:
+        adapters: A single EngineAdapter or a dictionary of EngineAdapters where
+            the key is the gateway name. When a dictionary is provided, and not an
+            explicit default gateway its first item is treated as the default
+            adapter and used for the virtual layer.
+        ddl_concurrent_tasks: The number of concurrent tasks used for DDL
+            operations (table / view creation, deletion, etc). Default: 1.
+    """
+
+    def __init__(
+        self,
+        adapters: EngineAdapter | t.Dict[str, EngineAdapter],
+        ddl_concurrent_tasks: int = 1,
+        selected_gateway: t.Optional[str] = None,
+    ):
+        self.adapters = (
+            adapters if isinstance(adapters, t.Dict) else {selected_gateway or "": adapters}
+        )
+        self.execution_tracker = QueryExecutionTracker()
+        self.adapters = {
+            gateway: adapter.with_settings(query_execution_tracker=self.execution_tracker)
+            for gateway, adapter in self.adapters.items()
+        }
+        self.adapter = (
+            next(iter(self.adapters.values()))
+            if not selected_gateway
+            else self.adapters[selected_gateway]
+        )
+        self.selected_gateway = selected_gateway
+        self.ddl_concurrent_tasks = ddl_concurrent_tasks
+
+    def evaluate(
+        self,
+        snapshot: Snapshot,
+        *,
+        start: TimeLike,
+        end: TimeLike,
+        execution_time: TimeLike,
+        snapshots: t.Dict[str, Snapshot],
+        allow_destructive_snapshots: t.Optional[t.Set[str]] = None,
+        allow_additive_snapshots: t.Optional[t.Set[str]] = None,
+        deployability_index: t.Optional[DeployabilityIndex] = None,
+        batch_index: int = 0,
+        target_table_exists: t.Optional[bool] = None,
+        **kwargs: t.Any,
+    ) -> t.Optional[str]:
+        """Renders the snapshot's model, executes it and stores the result in the snapshot's physical table.
+
+        Args:
+            snapshot: Snapshot to evaluate.
+            start: The start datetime to render.
+            end: The end datetime to render.
+            execution_time: The date/time time reference to use for execution time.
+            snapshots: All upstream snapshots (by name) to use for expansion and mapping of physical locations.
+            allow_destructive_snapshots: Snapshots for which destructive schema changes are allowed.
+            allow_additive_snapshots: Snapshots for which additive schema changes are allowed.
+            deployability_index: Determines snapshots that are deployable in the context of this evaluation.
+            batch_index: If the snapshot is part of a batch of related snapshots; which index in the batch is it
+            target_table_exists: Whether the target table exists. If None, the table will be checked for existence.
+            kwargs: Additional kwargs to pass to the renderer.
+
+        Returns:
+            The WAP ID of this evaluation if supported, None otherwise.
+        """
+        with self.execution_tracker.track_execution(
+            SnapshotIdBatch(snapshot_id=snapshot.snapshot_id, batch_id=batch_index)
+        ):
+            result = self._evaluate_snapshot(
+                start=start,
+                end=end,
+                execution_time=execution_time,
+                snapshot=snapshot,
+                snapshots=snapshots,
+                allow_destructive_snapshots=allow_destructive_snapshots or set(),
+                allow_additive_snapshots=allow_additive_snapshots or set(),
+                deployability_index=deployability_index,
+                batch_index=batch_index,
+                target_table_exists=target_table_exists,
+                **kwargs,
+            )
+        if result is None or isinstance(result, str):
+            return result
+        raise SQLMeshError(
+            f"Unexpected result {result} when evaluating snapshot {snapshot.snapshot_id}."
+        )
+
+    def evaluate_and_fetch(
+        self,
+        snapshot: Snapshot,
+        *,
+        start: TimeLike,
+        end: TimeLike,
+        execution_time: TimeLike,
+        snapshots: t.Dict[str, Snapshot],
+        limit: int,
+        deployability_index: t.Optional[DeployabilityIndex] = None,
+        **kwargs: t.Any,
+    ) -> DF:
+        """Renders the snapshot's model, executes it and returns a dataframe with the result.
+
+        Args:
+            snapshot: Snapshot to evaluate.
+            start: The start datetime to render.
+            end: The end datetime to render.
+            execution_time: The date/time time reference to use for execution time.
+            snapshots: All upstream snapshots (by name) to use for expansion and mapping of physical locations.
+            limit: The maximum number of rows to fetch.
+            deployability_index: Determines snapshots that are deployable in the context of this evaluation.
+            kwargs: Additional kwargs to pass to the renderer.
+
+        Returns:
+            The result of the evaluation as a dataframe.
+from sqlmesh.core.config.categorizer import (
+    AutoCategorizationMode as AutoCategorizationMode,
+    CategorizerConfig as CategorizerConfig,
+)
+from sqlmesh.core.config.common import (
+    EnvironmentSuffixTarget as EnvironmentSuffixTarget,
+    TableNamingConvention as TableNamingConvention,
+)
+from sqlmesh.core.config.connection import (
+    AthenaConnectionConfig as AthenaConnectionConfig,
+    BaseDuckDBConnectionConfig as BaseDuckDBConnectionConfig,
+    BigQueryConnectionConfig as BigQueryConnectionConfig,
+    ConnectionConfig as ConnectionConfig,
+    DatabricksConnectionConfig as DatabricksConnectionConfig,
+    DuckDBConnectionConfig as DuckDBConnectionConfig,
+    FabricConnectionConfig as FabricConnectionConfig,
+    GCPPostgresConnectionConfig as GCPPostgresConnectionConfig,
+    MotherDuckConnectionConfig as MotherDuckConnectionConfig,
+    MSSQLConnectionConfig as MSSQLConnectionConfig,
+    MySQLConnectionConfig as MySQLConnectionConfig,
+    PostgresConnectionConfig as PostgresConnectionConfig,
+    RedshiftConnectionConfig as RedshiftConnectionConfig,
+    SnowflakeConnectionConfig as SnowflakeConnectionConfig,
+    SparkConnectionConfig as SparkConnectionConfig,
+    StarRocksConnectionConfig as StarRocksConnectionConfig,
+    TrinoConnectionConfig as TrinoConnectionConfig,
+    parse_connection_config as parse_connection_config,
+)
+from sqlmesh.core.config.gateway import GatewayConfig as GatewayConfig
+from sqlmesh.core.config.loader import (
+    load_config_from_paths as load_config_from_paths,
+    load_config_from_yaml as load_config_from_yaml,
+    load_configs as load_configs,
+)
+from sqlmesh.core.config.migration import MigrationConfig as MigrationConfig
+from sqlmesh.core.config.model import ModelDefaultsConfig as ModelDefaultsConfig
+from sqlmesh.core.config.naming import NameInferenceConfig as NameInferenceConfig
+from sqlmesh.core.config.linter import LinterConfig as LinterConfig
+from sqlmesh.core.config.plan import PlanConfig as PlanConfig
+from sqlmesh.core.config.root import Config as Config, DbtConfig as DbtConfig
+from sqlmesh.core.config.run import RunConfig as RunConfig
+from sqlmesh.core.config.scheduler import BuiltInSchedulerConfig as BuiltInSchedulerConfig
+from __future__ import annotations
+
+import pickle
+import re
+import typing as t
+import zlib
+
+from pydantic import Field
+from pydantic.functional_validators import BeforeValidator
+from sqlglot import exp
+from sqlglot.helper import first
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+
+from sqlmesh.cicd.config import CICDBotConfig
+from sqlmesh.core import constants as c
+from sqlmesh.core.console import get_console
+from sqlmesh.core.config.common import (
+    EnvironmentSuffixTarget,
+    TableNamingConvention,
+    VirtualEnvironmentMode,
+)
+from sqlmesh.core.config.base import BaseConfig, UpdateStrategy
+from sqlmesh.core.config.common import variables_validator, compile_regex_mapping
+from sqlmesh.core.config.connection import (
+    ConnectionConfig,
+    DuckDBConnectionConfig,
+    SerializableConnectionConfig,
+    connection_config_validator,
+)
+from sqlmesh.core.config.format import FormatConfig
+from sqlmesh.core.config.gateway import GatewayConfig
+from sqlmesh.core.config.janitor import JanitorConfig
+from sqlmesh.core.config.migration import MigrationConfig
+from sqlmesh.core.config.model import ModelDefaultsConfig
+from sqlmesh.core.config.naming import NameInferenceConfig as NameInferenceConfig
+from sqlmesh.core.config.linter import LinterConfig as LinterConfig
+from sqlmesh.core.config.plan import PlanConfig
+from sqlmesh.core.config.run import RunConfig
+from sqlmesh.core.config.dbt import DbtConfig
+from sqlmesh.core.config.scheduler import (
+    BuiltInSchedulerConfig,
+    SchedulerConfig,
+    scheduler_config_validator,
+)
+from sqlmesh.core.config.ui import UIConfig
+from sqlmesh.core.loader import Loader, SqlMeshLoader
+from sqlmesh.core.notification_target import NotificationTarget
+from sqlmesh.core.user import User
+from sqlmesh.utils.date import to_timestamp, now
+from sqlmesh.utils.errors import ConfigError
+from sqlmesh.utils.pydantic import model_validator
+
+
+def validate_no_past_ttl(v: str) -> str:
+    current_time = now()
+    if to_timestamp(v, relative_base=current_time) < to_timestamp(current_time):
+        raise ValueError(
+            f"TTL '{v}' is in the past. Please specify a relative time in the future. Ex: `in 1 week` instead of `1 week`."
+        )
+    return v
+
+
+def gateways_ensure_dict(value: t.Dict[str, t.Any]) -> t.Dict[str, t.Any]:
+    try:
+        if not isinstance(value, GatewayConfig):
+            GatewayConfig.parse_obj(value)
+        return {"": value}
+    except Exception:
+        # Normalize all gateway keys to lowercase for case-insensitive matching
+        if isinstance(value, dict):
+            return {k.lower(): v for k, v in value.items()}
+        return value
+
+
+def validate_regex_key_dict(value: t.Dict[str | re.Pattern, t.Any]) -> t.Dict[re.Pattern, t.Any]:
+    return compile_regex_mapping(value)
+
+
+def _canonicalize(obj: object) -> object:
+    """Recursively convert an object into a canonical, order-stable form for hashing.
+
+    ``set``/``frozenset`` iteration order is not stable across Python processes, so
+    pickling them directly yields non-deterministic bytes. That makes any hash derived
+    from the pickle (e.g. ``Config.fingerprint``) change run-to-run, which silently
+    invalidates on-disk caches keyed by the fingerprint. Sorting set members into a
+    list restores determinism while preserving contents.
+    """
+    if isinstance(obj, (set, frozenset)):
+        return sorted(map(_canonicalize, obj))  # type: ignore[type-var]
+    if isinstance(obj, dict):
+        return {k: _canonicalize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(map(_canonicalize, obj))
+    return obj
+
+
+if t.TYPE_CHECKING:
+    from sqlmesh.core._typing import Self
+
+    NoPastTTLString = str
+    GatewayDict = t.Dict[str, GatewayConfig]
+    RegexKeyDict = t.Dict[re.Pattern, str]
+else:
+    NoPastTTLString = t.Annotated[str, BeforeValidator(validate_no_past_ttl)]
+    GatewayDict = t.Annotated[t.Dict[str, GatewayConfig], BeforeValidator(gateways_ensure_dict)]
+    RegexKeyDict = t.Annotated[t.Dict[re.Pattern, str], BeforeValidator(validate_regex_key_dict)]
+
+
+class Config(BaseConfig):
+    """An object used by a Context to configure your SQLMesh project.
+
+    Args:
+        gateways: Supported gateways and their configurations. Key represents a unique name of a gateway.
+        default_connection: The default connection to use if one is not specified in a gateway.
+        default_test_connection: The default connection to use for tests if one is not specified in a gateway.
+        default_scheduler: The default scheduler configuration to use if one is not specified in a gateway.
+        default_gateway: The default gateway.
+        notification_targets: The notification targets to use.
+        project: The project name of this config. Used for multi-repo setups.
+        snapshot_ttl: The period of time that a model snapshot that is not a part of any environment should exist before being deleted.
+        environment_ttl: The period of time that a development environment should exist before being deleted.
+        ignore_patterns: Files that match glob patterns specified in this list are ignored when scanning the project folder.
+        time_column_format: The default format to use for all model time columns. Defaults to %Y-%m-%d.
+            This time format uses python format codes. https://docs.python.org/3/library/datetime.html#strftime-and-strptime-format-codes.
+        users: A list of users that can be used for approvals/notifications.
+        username: Name of a single user who should receive approvals/notification, instead of all users in the `users` list.
+        pinned_environments: A list of development environment names that should not be deleted by the janitor task.
+        loader: Loader class used for loading project files.
+        loader_kwargs: Key-value arguments to pass to the loader instance.
+        env_vars: A dictionary of environmental variable names and values.
+[?2004hroot@021975d2fa1c:/app# grep -nE 'sync_grants|set_correlation_id|def get_adapter|get_console|_evaluation_strategy' sqlmesh/core/snapshot/evaluator.py; grep -nE 'SnapshotEvaluator\(|def snapshot_evaluator|cache_dir|class GenericContext' sqlmesh/core/context.py; grep -nE 'load=|invoked_subcommand|def cli\(|pass_obj' sqlmesh/cli/main.py | head -70; grep -n -C 10 sync_grants_config sqlmesh/core/snapshot/evaluator.py; cat sqlmesh/core/config/__init__.py
+[?2004l688:    def set_correlation_id(self, correlation_id: CorrelationId) -> SnapshotEvaluator:
+774:        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+901:        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+977:        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+1149:        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+1235:            evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+1294:            _evaluation_strategy(snapshot, adapter).promote(
+1341:            _evaluation_strategy(snapshot, adapter).demote(view_name)
+1359:        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+1482:    def get_adapter(self, gateway: t.Optional[str] = None) -> EngineAdapter:
+1503:        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+1665:def _evaluation_strategy(snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> EvaluationStrategy:
+1908:            self.adapter.sync_grants_config(
+3004:        from sqlmesh.core.console import get_console
+3006:        get_console().log_warning(str(e))
+356:class GenericContext(BaseContext, t.Generic[C]):
+497:    def snapshot_evaluator(self) -> SnapshotEvaluator:
+500:            self._snapshot_evaluator = SnapshotEvaluator(
+568:            cache_dir=self.cache_dir,
+834:            cache_dir=self.cache_dir,
+2832:        paths_to_remove.append(self.cache_dir)
+3009:    def cache_dir(self) -> Path:
+3010:        if self.config.cache_dir:
+3011:            cache_path = Path(self.config.cache_dir)
+3338:            cache_dir=self.cache_dir,
+108:def cli(
+133:    load_state = ctx.invoked_subcommand not in LOCAL_ONLY_COMMANDS
+137:        ctx.invoked_subcommand in OPTIONAL_LOCAL_COMMANDS
+144:        if ctx.invoked_subcommand in SKIP_CONTEXT_COMMANDS:
+147:        if ctx.invoked_subcommand in SKIP_LOAD_COMMANDS:
+151:    if ctx.invoked_subcommand == "lint":
+164:            load=load,
+780:@click.pass_obj
+827:@click.pass_obj
+869:@click.pass_obj
+942:@click.pass_obj
+1020:@click.pass_obj
+1034:@click.pass_obj
+1109:@click.pass_obj
+1145:@click.pass_obj
+1159:@click.pass_obj
+1180:@click.pass_obj
+1236:@click.pass_obj
+1263:@click.pass_obj
+1312:@click.pass_obj
+1355:@click.pass_obj
+1898-            model_grants_table_type = model.grants_table_type
+1899-
+1900-        if (
+1901-            model_grants_target_layer.is_all
+1902-            or model_grants_target_layer == target_layer
+1903-            # Always apply grants in production when VDE is dev_only regardless of target_layer
+1904-            # since only physical tables are created in production
+1905-            or deployable_vde_dev_only
+1906-        ):
+1907-            logger.info(f"Applying grants for model {model.name} to table {table_name}")
+1908:            self.adapter.sync_grants_config(
+1909-                exp.to_table(table_name, dialect=self.adapter.dialect),
+1910-                grants_config,
+1911-                model_grants_table_type,
+1912-            )
+1913-        else:
+1914-            logger.debug(
+1915-                f"Skipping grants application for model {model.name} in {target_layer} layer"
+1916-            )
+1917-
+1918-
+from sqlmesh.core.config.categorizer import (
+    AutoCategorizationMode as AutoCategorizationMode,
+    CategorizerConfig as CategorizerConfig,
+)
+from sqlmesh.core.config.common import (
+    EnvironmentSuffixTarget as EnvironmentSuffixTarget,
+    TableNamingConvention as TableNamingConvention,
+)
+from sqlmesh.core.config.connection import (
+    AthenaConnectionConfig as AthenaConnectionConfig,
+    BaseDuckDBConnectionConfig as BaseDuckDBConnectionConfig,
+    BigQueryConnectionConfig as BigQueryConnectionConfig,
+    ConnectionConfig as ConnectionConfig,
+    DatabricksConnectionConfig as DatabricksConnectionConfig,
+    DuckDBConnectionConfig as DuckDBConnectionConfig,
+    FabricConnectionConfig as FabricConnectionConfig,
+    GCPPostgresConnectionConfig as GCPPostgresConnectionConfig,
+    MotherDuckConnectionConfig as MotherDuckConnectionConfig,
+    MSSQLConnectionConfig as MSSQLConnectionConfig,
+    MySQLConnectionConfig as MySQLConnectionConfig,
+    PostgresConnectionConfig as PostgresConnectionConfig,
+    RedshiftConnectionConfig as RedshiftConnectionConfig,
+    SnowflakeConnectionConfig as SnowflakeConnectionConfig,
+    SparkConnectionConfig as SparkConnectionConfig,
+    StarRocksConnectionConfig as StarRocksConnectionConfig,
+    TrinoConnectionConfig as TrinoConnectionConfig,
+    parse_connection_config as parse_connection_config,
+)
+from sqlmesh.core.config.gateway import GatewayConfig as GatewayConfig
+from sqlmesh.core.config.loader import (
+    load_config_from_paths as load_config_from_paths,
+    load_config_from_yaml as load_config_from_yaml,
+    load_configs as load_configs,
+)
+from sqlmesh.core.config.migration import MigrationConfig as MigrationConfig
+from sqlmesh.core.config.model import ModelDefaultsConfig as ModelDefaultsConfig
+from sqlmesh.core.config.naming import NameInferenceConfig as NameInferenceConfig
+from sqlmesh.core.config.linter import LinterConfig as LinterConfig
+from sqlmesh.core.config.plan import PlanConfig as PlanConfig
+from sqlmesh.core.config.root import Config as Config, DbtConfig as DbtConfig
+from sqlmesh.core.config.run import RunConfig as RunConfig
+from sqlmesh.core.config.scheduler import BuiltInSchedulerConfig as BuiltInSchedulerConfig
+[?2004hroot@021975d2fa1c:/app# grep -nE 'apply_grants|def __init__|DataObjectType' sqlmesh/core/snapshot/evaluator.py; sed -n '680,712p;1476,1495p;1655,1735p;1850,1915p' sqlmesh/core/snapshot/evaluator.py; sed -n '482,518p;3004,3021p' sqlmesh/core/context.py; sed -n '34,175p;1140,1175p' sqlmesh/cli/main.py; which python black ruff; ls -a | grep venv
+[?2004l41:from sqlmesh.core.engine_adapter.shared import InsertOverwriteStrategy, DataObjectType, DataObject
+103:    def __init__(
+128:    def __init__(
+1716:    def __init__(self, adapter: EngineAdapter):
+1858:    def _apply_grants(
+1896:            model_grants_table_type = DataObjectType.VIEW
+2038:        self._apply_grants(model, view_name, GrantsTargetLayer.VIRTUAL, is_snapshot_deployable)
+2140:            self._apply_grants(
+2174:        self._apply_grants(
+2232:            self._apply_grants(model, name, GrantsTargetLayer.PHYSICAL, is_snapshot_deployable)
+2535:                self._apply_grants(
+2625:            self._apply_grants(
+2698:        self._apply_grants(model, table_name, GrantsTargetLayer.PHYSICAL, is_snapshot_deployable)
+2780:        self._apply_grants(model, table_name, GrantsTargetLayer.PHYSICAL, is_snapshot_deployable)
+2810:                self._apply_grants(
+2839:            self._apply_grants(
+2885:        self._apply_grants(
+3029:    def __init__(
+3062:            self._apply_grants(
+3087:            self._apply_grants(
+3223:                self._apply_grants(
+3265:            self._apply_grants(
+3321:        self._apply_grants(
+3413:def _snapshot_to_data_object_type(snapshot: Snapshot) -> DataObjectType:
+3415:        return DataObjectType.MANAGED_TABLE
+3417:        return DataObjectType.MATERIALIZED_VIEW
+3419:        return DataObjectType.VIEW
+3421:        return DataObjectType.TABLE
+3422:    return DataObjectType.UNKNOWN
+    def close(self) -> None:
+        """Closes all open connections and releases all allocated resources."""
+        try:
+            for adapter in self.adapters.values():
+                adapter.close()
+        except Exception:
+            logger.exception("Failed to close Snapshot Evaluator")
+
+    def set_correlation_id(self, correlation_id: CorrelationId) -> SnapshotEvaluator:
+        return SnapshotEvaluator(
+            {
+                gateway: adapter.with_settings(correlation_id=correlation_id)
+                for gateway, adapter in self.adapters.items()
+            },
+            self.ddl_concurrent_tasks,
+            self.selected_gateway,
+        )
+
+    def _evaluate_snapshot(
+        self,
+        start: TimeLike,
+        end: TimeLike,
+        execution_time: TimeLike,
+        snapshot: Snapshot,
+        snapshots: t.Dict[str, Snapshot],
+        allow_destructive_snapshots: t.Set[str],
+        allow_additive_snapshots: t.Set[str],
+        deployability_index: t.Optional[DeployabilityIndex],
+        batch_index: int,
+        target_table_exists: t.Optional[bool],
+        **kwargs: t.Any,
+    ) -> t.Optional[str]:
+        """Renders the snapshot's model and executes it. The return value depends on whether the limit was specified.
+            concurrent_apply_to_values(
+                list(unique_schemas),
+                lambda item: _create_schema(item[0], item[1], item[2]),
+                self.ddl_concurrent_tasks,
+            )
+
+    def get_adapter(self, gateway: t.Optional[str] = None) -> EngineAdapter:
+        """Returns the adapter for the specified gateway or the default adapter if none is provided."""
+        if gateway:
+            if adapter := self.adapters.get(gateway):
+                return adapter
+            raise SQLMeshError(f"Gateway '{gateway}' not found in the available engine adapters.")
+        return self.adapter
+
+    def _execute_create(
+        self,
+        snapshot: Snapshot,
+        table_name: str,
+        is_table_deployable: bool,
+        deployability_index: DeployabilityIndex,
+
+                for schema, objs in zip(schema_list, results):
+                    snapshots_by_name = snapshots_by_table_name.get(schema, {})
+                    for obj in objs:
+                        if obj.name in snapshots_by_name:
+                            snapshot_id_to_obj[snapshots_by_name[obj.name].snapshot_id] = obj
+
+        return snapshot_id_to_obj
+
+
+def _evaluation_strategy(snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> EvaluationStrategy:
+    klass: t.Type
+    if snapshot.is_embedded:
+        klass = EmbeddedStrategy
+    elif snapshot.is_symbolic or snapshot.is_audit:
+        klass = SymbolicStrategy
+    elif snapshot.is_full:
+        klass = FullRefreshStrategy
+    elif snapshot.is_seed:
+        klass = SeedStrategy
+    elif snapshot.is_incremental_by_time_range:
+        klass = IncrementalByTimeRangeStrategy
+    elif snapshot.is_incremental_by_unique_key:
+        klass = IncrementalByUniqueKeyStrategy
+    elif snapshot.is_incremental_by_partition:
+        klass = IncrementalByPartitionStrategy
+    elif snapshot.is_incremental_unmanaged:
+        klass = IncrementalUnmanagedStrategy
+    elif snapshot.is_view:
+        klass = ViewStrategy
+    elif snapshot.is_scd_type_2:
+        klass = SCDType2Strategy
+    elif snapshot.is_dbt_custom:
+        if hasattr(snapshot, "model") and isinstance(
+            (model_kind := snapshot.model.kind), DbtCustomKind
+        ):
+            return DbtCustomMaterializationStrategy(
+                adapter=adapter,
+                materialization_name=model_kind.materialization,
+                materialization_template=model_kind.definition,
+            )
+
+        raise SQLMeshError(
+            f"Expected DbtCustomKind for dbt custom materialization in model '{snapshot.name}'"
+        )
+    elif snapshot.is_custom:
+        if snapshot.custom_materialization is None:
+            raise SQLMeshError(
+                f"Missing the name of a custom evaluation strategy in model '{snapshot.name}'."
+            )
+        _, klass = get_custom_materialization_type_or_raise(snapshot.custom_materialization)
+        return klass(adapter)
+    elif snapshot.is_managed:
+        klass = EngineManagedStrategy
+    else:
+        raise SQLMeshError(f"Unexpected snapshot: {snapshot}")
+
+    return klass(adapter)
+
+
+class EvaluationStrategy(abc.ABC):
+    def __init__(self, adapter: EngineAdapter):
+        self.adapter = adapter
+
+    @abc.abstractmethod
+    def insert(
+        self,
+        table_name: str,
+        query_or_df: QueryOrDF,
+        model: Model,
+        is_first_insert: bool,
+        render_kwargs: t.Dict[str, t.Any],
+        **kwargs: t.Any,
+    ) -> None:
+        """Inserts the given query or a DataFrame into the target table or a view.
+
+        Args:
+            table_name: The name of the target table or view.
+            query_or_df: A query or a DataFrame to insert.
+            model: The target model.
+            is_first_insert: Whether this is the first insert for this version of a model. This value is set to True
+    def run_post_statements(self, snapshot: Snapshot, render_kwargs: t.Any) -> None:
+        """Executes the snapshot's post statements.
+
+        Args:
+            snapshot: The target snapshot.
+            render_kwargs: Additional key-value arguments to pass when rendering the statements.
+        """
+
+    def _apply_grants(
+        self,
+        model: Model,
+        table_name: str,
+        target_layer: GrantsTargetLayer,
+        is_snapshot_deployable: bool = False,
+    ) -> None:
+        """Apply grants for a model if grants are configured.
+
+        This method provides consistent grants application across all evaluation strategies.
+        It ensures that whenever a physical database object (table, view, materialized view)
+        is created or modified, the appropriate grants are applied.
+
+        Args:
+            model: The SQLMesh model containing grants configuration
+            table_name: The target table/view name to apply grants to
+            target_layer: The grants application layer (physical or virtual)
+            is_snapshot_deployable: Whether the snapshot is deployable (targeting production)
+        """
+        grants_config = model.grants
+        if grants_config is None:
+            return
+
+        if not self.adapter.SUPPORTS_GRANTS:
+            logger.warning(
+                f"Engine {self.adapter.__class__.__name__} does not support grants. "
+                f"Skipping grants application for model {model.name}"
+            )
+            return
+
+        model_grants_target_layer = model.grants_target_layer
+        deployable_vde_dev_only = (
+            is_snapshot_deployable and model.virtual_environment_mode.is_dev_only
+        )
+
+        # table_type is always a VIEW in the virtual layer unless model is deployable and VDE is dev_only
+        # in which case we fall back to the model's model_grants_table_type
+        if target_layer == GrantsTargetLayer.VIRTUAL and not deployable_vde_dev_only:
+            model_grants_table_type = DataObjectType.VIEW
+        else:
+            model_grants_table_type = model.grants_table_type
+
+        if (
+            model_grants_target_layer.is_all
+            or model_grants_target_layer == target_layer
+            # Always apply grants in production when VDE is dev_only regardless of target_layer
+            # since only physical tables are created in production
+            or deployable_vde_dev_only
+        ):
+            logger.info(f"Applying grants for model {model.name} to table {table_name}")
+            self.adapter.sync_grants_config(
+                exp.to_table(table_name, dialect=self.adapter.dialect),
+                grants_config,
+                model_grants_table_type,
+            )
+        else:
+            logger.debug(
+                f"Skipping grants application for model {model.name} in {target_layer} layer"
+        if load:
+            self.load()
+
+    @property
+    def default_dialect(self) -> t.Optional[str]:
+        return self.config.dialect
+
+    @property
+    def engine_adapter(self) -> EngineAdapter:
+        """Returns the default engine adapter."""
+        if self._engine_adapter is None:
+            self._engine_adapter = self.connection_config.create_engine_adapter()
+        return self._engine_adapter
+
+    @property
+    def snapshot_evaluator(self) -> SnapshotEvaluator:
+        if not self._snapshot_evaluator:
+            self._ensure_virtual_catalog_injection()
+            self._snapshot_evaluator = SnapshotEvaluator(
+                {
+                    gateway: adapter.with_settings(execute_log_level=logging.INFO)
+                    for gateway, adapter in self.engine_adapters.items()
+                },
+                ddl_concurrent_tasks=self.concurrent_tasks,
+                selected_gateway=self.selected_gateway,
+            )
+        return self._snapshot_evaluator
+
+    def _ensure_virtual_catalog_injection(self) -> None:
+        """Ensure virtual catalog injection has run before adapters are cloned for SnapshotEvaluator.
+
+        Injection is a side effect of get_default_catalog_per_gateway. In normal usage it fires
+        earlier (default_catalog is accessed during model loading), but this guard covers the edge
+        case where snapshot_evaluator is accessed directly on a fresh context before any model ops.
+        """
+        _ = self.default_catalog_per_gateway
+
+            )
+            for fqn, snapshot in self.snapshots.items()
+        }
+
+    @cached_property
+    def cache_dir(self) -> Path:
+        if self.config.cache_dir:
+            cache_path = Path(self.config.cache_dir)
+            if cache_path.is_absolute():
+                return cache_path
+            return self.path / cache_path
+
+        # Default to .cache directory in the project path
+        return self.path / c.CACHE
+
+    @cached_property
+    def engine_adapters(self) -> t.Dict[str, EngineAdapter]:
+        """Returns all the engine adapters for the gateways defined in the configurations."""
+    "destroy",
+    "environments",
+    "invalidate",
+    "janitor",
+    "migrate",
+    "rollback",
+    "run",
+    "table_name",
+)
+SKIP_CONTEXT_COMMANDS = ("init", "ui")
+LOCAL_ONLY_COMMANDS = ("format",)
+# Commands that are local-only when they're passed --local.
+OPTIONAL_LOCAL_COMMANDS = ("lint", "test")
+
+
+class _SQLMeshGroup(click.Group):
+    def parse_args(self, ctx: click.Context, args: t.List[str]) -> t.List[str]:
+        rest = super().parse_args(ctx, args)
+        # Preserve the subcommand arguments because Click consumes them before invoking the group callback.
+        protected_args = getattr(ctx, "_protected_args", None)
+        if protected_args is None:
+            protected_args = ctx.protected_args
+        ctx.meta["subcommand_args"] = tuple(protected_args) + tuple(ctx.args)
+        return rest
+
+
+def _sqlmesh_version() -> str:
+    try:
+        from sqlmesh import __version__
+
+        return __version__
+    except ImportError:
+        return "0.0.0"
+
+
+@click.group(cls=_SQLMeshGroup, no_args_is_help=True)
+@click.version_option(version=_sqlmesh_version(), message="%(version)s")
+@opt.paths
+@opt.config
+@click.option(
+    "--gateway",
+    type=str,
+    help="The name of the gateway.",
+    envvar="SQLMESH_GATEWAY",
+)
+@click.option(
+    "--ignore-warnings",
+    is_flag=True,
+    help="Ignore warnings.",
+    envvar="SQLMESH_IGNORE_WARNINGS",
+)
+@click.option(
+    "--debug",
+    is_flag=True,
+    help="Enable debug mode.",
+)
+@click.option(
+    "--log-to-stdout",
+    is_flag=True,
+    help="Display logs in stdout.",
+)
+@click.option(
+    "--log-file-dir",
+    type=str,
+    help="The directory to write log files to.",
+)
+@click.option(
+    "--dotenv",
+    type=click.Path(exists=True, path_type=Path),
+    help="Path to a custom .env file to load environment variables.",
+    envvar="SQLMESH_DOTENV_PATH",
+)
+@click.pass_context
+@error_handler
+def cli(
+    ctx: click.Context,
+    paths: t.List[str],
+    config: t.Optional[str] = None,
+    gateway: t.Optional[str] = None,
+    ignore_warnings: bool = False,
+    debug: bool = False,
+    log_to_stdout: bool = False,
+    log_file_dir: t.Optional[str] = None,
+    dotenv: t.Optional[Path] = None,
+) -> None:
+    """SQLMesh command line tool."""
+    if "--help" in sys.argv:
+        return
+
+    configure_logging(
+        debug,
+        log_to_stdout,
+        log_file_dir=log_file_dir,
+        ignore_warnings=ignore_warnings,
+    )
+    configure_console(ignore_warnings=ignore_warnings)
+
+    load = True
+    # Local-only gating must hold for any number of --paths, so it stays outside the block below.
+    load_state = ctx.invoked_subcommand not in LOCAL_ONLY_COMMANDS
+    # The parent callback constructs Context before Click invokes the subcommand, so inspect its
+    # parsed args here.
+    if (
+        ctx.invoked_subcommand in OPTIONAL_LOCAL_COMMANDS
+        and "--local" in ctx.meta["subcommand_args"]
+    ):
+        load_state = False
+
+    if len(paths) == 1:
+        path = os.path.abspath(paths[0])
+        if ctx.invoked_subcommand in SKIP_CONTEXT_COMMANDS:
+            ctx.obj = path
+            return
+        if ctx.invoked_subcommand in SKIP_LOAD_COMMANDS:
+            load = False
+
+    # Unlike the other commands above, lint can scope its own load for multi-project contexts.
+    if ctx.invoked_subcommand == "lint":
+        load = False
+
+    configs = load_configs(config, Context.CONFIG_TYPE, paths, dotenv_path=dotenv)
+    log_limit = list(configs.values())[0].log_limit
+
+    remove_excess_logs(log_file_dir, log_limit)
+
+    try:
+        context = Context(
+            paths=paths,
+            config=configs,
+            gateway=gateway,
+            load=load,
+            load_state=load_state,
+        )
+    except Exception:
+        if debug:
+            logger.exception("Failed to initialize SQLMesh context")
+        raise
+
+    if load and not context.models:
+        raise click.ClickException(
+            f"`{paths}` doesn't seem to have any models... cd into the proper directory or specify the path(s) with -p."
+        )
+@click.option(
+    "--write",
+    type=str,
+    help="The output dialect of the sql string.",
+)
+@click.pass_obj
+@error_handler
+@cli_analytics
+def rewrite(obj: Context, sql: str, read: str = "", write: str = "") -> None:
+    """Rewrite a SQL expression with semantic references into an executable query.
+
+    https://sqlmesh.readthedocs.io/en/latest/concepts/metrics/overview/
+    """
+    obj.console.show_sql(
+        obj.rewrite(sql, dialect=read).sql(pretty=True, dialect=write or obj.config.dialect),
+    )
+
+
+@cli.command("clean")
+@click.pass_obj
+@error_handler
+@cli_analytics
+def clean(obj: Context) -> None:
+    """Clears the SQLMesh cache and any build artifacts."""
+    obj.clear_caches()
+
+
+@cli.command("table_name")
+@click.argument("model_name", required=True)
+@click.option(
+    "--environment",
+    "--env",
+    help="The environment to source the model version from.",
+)
+@click.option(
+    "--prod",
+/usr/local/bin/python
+[?2004hroot@021975d2fa1c:/app# sed -n '1260,1306p;1684,1726p;1858,1904p;3019,3045p' sqlmesh/core/snapshot/evaluator.py; sed -n '488,515p;3007,3021p' sqlmesh/core/context.py; head -45 sqlmesh/cli/main.py; tail -20 sqlmesh/cli/main.py; ls /opt; python -c 'import sqlmesh; print(sqlmesh.__version__)'; grep -nE 'gateways:|migration:' sqlmesh/core/config/root.py
+[?2004l        deployability_index: DeployabilityIndex,
+        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]],
+        start: t.Optional[TimeLike] = None,
+        end: t.Optional[TimeLike] = None,
+        execution_time: t.Optional[TimeLike] = None,
+        snapshots: t.Optional[t.Dict[str, Snapshot]] = None,
+        table_mapping: t.Optional[t.Dict[str, str]] = None,
+    ) -> None:
+        if not snapshot.is_model:
+            return
+
+        adapter = (
+            self.get_adapter(snapshot.model_gateway)
+            if environment_naming_info.gateway_managed
+            else self.adapter
+        )
+        table_name = snapshot.table_name(deployability_index.is_representative(snapshot))
+        view_name = snapshot.qualified_view_name.for_environment(
+            environment_naming_info, dialect=adapter.dialect
+        )
+        render_kwargs: t.Dict[str, t.Any] = dict(
+            start=start,
+            end=end,
+            execution_time=execution_time,
+            engine_adapter=adapter,
+            deployability_index=deployability_index,
+            table_mapping=table_mapping,
+            runtime_stage=RuntimeStage.PROMOTING,
+        )
+
+        with (
+            adapter.transaction(),
+            adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
+        ):
+            _evaluation_strategy(snapshot, adapter).promote(
+                table_name=table_name,
+                view_name=view_name,
+                model=snapshot.model,
+                environment=environment_naming_info.name,
+                snapshots=snapshots,
+                snapshot=snapshot,
+                **render_kwargs,
+            )
+
+            adapter.execute(
+                snapshot.model.render_on_virtual_update(snapshots=snapshots, **render_kwargs)
+            )
+        klass = ViewStrategy
+    elif snapshot.is_scd_type_2:
+        klass = SCDType2Strategy
+    elif snapshot.is_dbt_custom:
+        if hasattr(snapshot, "model") and isinstance(
+            (model_kind := snapshot.model.kind), DbtCustomKind
+        ):
+            return DbtCustomMaterializationStrategy(
+                adapter=adapter,
+                materialization_name=model_kind.materialization,
+                materialization_template=model_kind.definition,
+            )
+
+        raise SQLMeshError(
+            f"Expected DbtCustomKind for dbt custom materialization in model '{snapshot.name}'"
+        )
+    elif snapshot.is_custom:
+        if snapshot.custom_materialization is None:
+            raise SQLMeshError(
+                f"Missing the name of a custom evaluation strategy in model '{snapshot.name}'."
+            )
+        _, klass = get_custom_materialization_type_or_raise(snapshot.custom_materialization)
+        return klass(adapter)
+    elif snapshot.is_managed:
+        klass = EngineManagedStrategy
+    else:
+        raise SQLMeshError(f"Unexpected snapshot: {snapshot}")
+
+    return klass(adapter)
+
+
+class EvaluationStrategy(abc.ABC):
+    def __init__(self, adapter: EngineAdapter):
+        self.adapter = adapter
+
+    @abc.abstractmethod
+    def insert(
+        self,
+        table_name: str,
+        query_or_df: QueryOrDF,
+        model: Model,
+        is_first_insert: bool,
+        render_kwargs: t.Dict[str, t.Any],
+    def _apply_grants(
+        self,
+        model: Model,
+        table_name: str,
+        target_layer: GrantsTargetLayer,
+        is_snapshot_deployable: bool = False,
+    ) -> None:
+        """Apply grants for a model if grants are configured.
+
+        This method provides consistent grants application across all evaluation strategies.
+        It ensures that whenever a physical database object (table, view, materialized view)
+        is created or modified, the appropriate grants are applied.
+
+        Args:
+            model: The SQLMesh model containing grants configuration
+            table_name: The target table/view name to apply grants to
+            target_layer: The grants application layer (physical or virtual)
+            is_snapshot_deployable: Whether the snapshot is deployable (targeting production)
+        """
+        grants_config = model.grants
+        if grants_config is None:
+            return
+
+        if not self.adapter.SUPPORTS_GRANTS:
+            logger.warning(
+                f"Engine {self.adapter.__class__.__name__} does not support grants. "
+                f"Skipping grants application for model {model.name}"
+            )
+            return
+
+        model_grants_target_layer = model.grants_target_layer
+        deployable_vde_dev_only = (
+            is_snapshot_deployable and model.virtual_environment_mode.is_dev_only
+        )
+
+        # table_type is always a VIEW in the virtual layer unless model is deployable and VDE is dev_only
+        # in which case we fall back to the model's model_grants_table_type
+        if target_layer == GrantsTargetLayer.VIRTUAL and not deployable_vde_dev_only:
+            model_grants_table_type = DataObjectType.VIEW
+        else:
+            model_grants_table_type = model.grants_table_type
+
+        if (
+            model_grants_target_layer.is_all
+            or model_grants_target_layer == target_layer
+            # Always apply grants in production when VDE is dev_only regardless of target_layer
+            # since only physical tables are created in production
+) -> t.Tuple[t.Type[CustomKind], t.Type[CustomMaterialization]]:
+    types = get_custom_materialization_type(name, raise_errors=True)
+    if types is not None:
+        return types[0], types[1]
+
+    # Shouldnt get here as get_custom_materialization_type() has raise_errors=True, but just in case...
+    raise SQLMeshError(f"Custom materialization '{name}' not present in the Python environment")
+
+
+class DbtCustomMaterializationStrategy(MaterializableStrategy):
+    def __init__(
+        self,
+        adapter: EngineAdapter,
+        materialization_name: str,
+        materialization_template: str,
+    ):
+        super().__init__(adapter)
+        self.materialization_name = materialization_name
+        self.materialization_template = materialization_template
+
+    def create(
+        self,
+        table_name: str,
+        model: Model,
+        is_table_deployable: bool,
+        render_kwargs: t.Dict[str, t.Any],
+        skip_grants: bool,
+
+    @property
+    def engine_adapter(self) -> EngineAdapter:
+        """Returns the default engine adapter."""
+        if self._engine_adapter is None:
+            self._engine_adapter = self.connection_config.create_engine_adapter()
+        return self._engine_adapter
+
+    @property
+    def snapshot_evaluator(self) -> SnapshotEvaluator:
+        if not self._snapshot_evaluator:
+            self._ensure_virtual_catalog_injection()
+            self._snapshot_evaluator = SnapshotEvaluator(
+                {
+                    gateway: adapter.with_settings(execute_log_level=logging.INFO)
+                    for gateway, adapter in self.engine_adapters.items()
+                },
+                ddl_concurrent_tasks=self.concurrent_tasks,
+                selected_gateway=self.selected_gateway,
+            )
+        return self._snapshot_evaluator
+
+    def _ensure_virtual_catalog_injection(self) -> None:
+        """Ensure virtual catalog injection has run before adapters are cloned for SnapshotEvaluator.
+
+        Injection is a side effect of get_default_catalog_per_gateway. In normal usage it fires
+        earlier (default_catalog is accessed during model loading), but this guard covers the edge
+        case where snapshot_evaluator is accessed directly on a fresh context before any model ops.
+
+    @cached_property
+    def cache_dir(self) -> Path:
+        if self.config.cache_dir:
+            cache_path = Path(self.config.cache_dir)
+            if cache_path.is_absolute():
+                return cache_path
+            return self.path / cache_path
+
+        # Default to .cache directory in the project path
+        return self.path / c.CACHE
+
+    @cached_property
+    def engine_adapters(self) -> t.Dict[str, EngineAdapter]:
+        """Returns all the engine adapters for the gateways defined in the configurations."""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import typing as t
+from pathlib import Path
+
+import click
+
+from sqlmesh import configure_logging, remove_excess_logs
+from sqlmesh.cli import error_handler
+from sqlmesh.cli import options as opt
+from sqlmesh.cli.project_init import (
+    InitCliMode,
+    ProjectTemplate,
+    init_example_project,
+    interactive_init,
+)
+from sqlmesh.core.analytics import cli_analytics
+from sqlmesh.core.config import load_configs
+from sqlmesh.core.console import configure_console, get_console
+from sqlmesh.core.context import Context
+from sqlmesh.utils import Verbosity
+from sqlmesh.utils.date import TimeLike
+from sqlmesh.utils.errors import MissingDependencyError, SQLMeshError
+
+logger = logging.getLogger(__name__)
+
+
+SKIP_LOAD_COMMANDS = (
+    "clean",
+    "create_external_models",
+    "destroy",
+    "environments",
+    "invalidate",
+    "janitor",
+    "migrate",
+    "rollback",
+    "run",
+    "table_name",
+)
+SKIP_CONTEXT_COMMANDS = ("init", "ui")
+LOCAL_ONLY_COMMANDS = ("format",)
+# Commands that are local-only when they're passed --local.
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path),
+)
+@click.option(
+    "--replace",
+    is_flag=True,
+    help="Clear the remote state before loading the file. If omitted, a merge is performed instead",
+)
+@click.option(
+    "--no-confirm",
+    is_flag=True,
+    help="Do not prompt for confirmation before updating existing state",
+)
+@click.pass_obj
+@error_handler
+@cli_analytics
+def state_import(obj: Context, input_file: Path, replace: bool, no_confirm: bool) -> None:
+    """Import a state export file back into the state database"""
+    confirm = not no_confirm
+    obj.import_state(input_file=input_file, clear=replace, confirm=confirm)
+0.236.4
+113:        gateways: Supported gateways and their configurations. Key represents a unique name of a gateway.
+144:        migration: The migration configuration.
+152:    gateways: GatewayDict = {"": GatewayConfig()}
+186:    migration: MigrationConfig = MigrationConfig()
+324:                    if default_key not in self.gateways:
+328:                if "" in self.gateways:
+335:            if lookup_key not in self.gateways:
+375:        if "" in self.gateways:
+[?2004hroot@021975d2fa1c:/app# cat > sqlmesh/core/snapshot/grant_ledger.py <<'PY'
+[?2004l[?2004h> """Deterministic scheduling and durable state for grant reconciliation."""
+[?2004l[?2004h> from __future__ import annotations
+[?2004l[?2004h> 
+[?2004l[?2004h> import hashlib
+[?2004l[?2004h> import json
+[?2004l[?2004h> import os
+[?2004l[?2004h> import time
+[?2004l[?2004h> import typing as t
+[?2004lself) -> bool:
+        return [?2004h> from collections.abc import Mapping, Sequence
+[?2004l[?2004h> from copy import deepcopy
+[?2004l[?2004h> from dataclasses import dataclass, replace
+[?2004l[?2004h> from enum import Enum
+[?2004l[?2004h> from fnmatch import fnmatchcase
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> from tempfile import NamedTemporaryFile
+[?2004l[?2004h> from threading import RLock
+[?2004l[?2004h> 
+[?2004l[?2004h> if t.TYPE_CHECKING:
+[?2004l[?2004h>     from sqlmesh.core.config.grant_sync import GrantSyncConfig
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004lf[?2004h> def _integer(value: int, minimum: t.Optional[int] = None) -> None:
+[?2004l[?2004h>     if not isinstance(value, int) or isinstance(value, bool) or (minimum is not None and value < minimum):
+[?2004l[?2004h>         raise ValueError(f"Invalid integer: {value!r}")
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _name(value: str) -> None:
+[?2004l[?2004h>     if not isinstance(value, str) or not value:
+[?2004l[?2004h>         raise ValueError(f"Expected a non-empty name, got {value!r}")
+[?2004l[?2004h> 
+[?2004lt[?2004h> 
+[?2004l[?2004h> class GrantStage(Enum):
+[?2004l[?2004h>     CURRENT = 'current'
+[?2004l[?2004h>     PENDING = 'pending'
+[?2004l[?2004h>     SYNCING = 'syncing'
+[?2004l[?2004h>     ABANDONED = 'abandoned'
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def is_open(self) -> bool:
+[?2004l[?2004h>         return self is not GrantStage.ABANDONED
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class GrantOutcome(Enum):
+[?2004l[?2004h>     APPLIED = 'applied'
+[?2004l[?2004h>     FAILED = 'failed'
+[?2004l[?2004h>     SKIPPED = 'skipped'
+[?2004l[?2004h> 
+[?2004l [?2004h> 
+[?2004l [?2004h> @dataclass(frozen=True)
+[?2004l[?2004h> class GrantLane:
+[?2004l[?2004h>     name: str
+[?2004l[?2004h>     tries: int = 3
+[?2004l[?2004h>     retry_after: int = 300000
+[?2004l[?2004h>     recheck_after: int = 86400000
+[?2004l[?2004h>     allowance: int = 100
+[?2004l[?2004h>     window: int = 3600000
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __post_init__(self) -> None:
+[?2004l[?2004h>         _name(self.name)
+[?2004l[?2004h>         for value in (self.tries, self.allowance, self.window):
+[?2004l[?2004h>             _integer(value, 1)
+[?2004l[?2004h>         for value in (self.retry_after, self.recheck_after):
+[?2004l[?2004h>             _integer(value, 0)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def delay(self, used: int) -> int:
+[?2004l[?2004h>         _integer(used, 1)
+[?2004l[?2004h>         return min(self.recheck_after, self.retry_after << min(used - 1, self.recheck_after.bit_length()))
+[?2004l[?2004h> 
+[?2004lr[?2004h> 
+[?2004ly[?2004h> class GrantRules:
+[?2004l[?2004h>     def __init__(self, lanes: t.Iterable[GrantLane] = (), routes: t.Iterable[t.Sequence[str]] = ()):
+[?2004l[?2004h>         self._by_name: t.Dict[str, GrantLane] = {}
+[?2004l[?2004h>         for lane in lanes:
+[?2004lh[?2004h>             if not isinstance(lane, GrantLane) or lane.name in self._by_name:
+[?2004l[?2004h>                 raise ValueError(f'Invalid or duplicate lane: {lane!r}')
+[?2004l[?2004h>             self._by_name[lane.name] = lane
+[?2004l[?2004h>         pairs = []
+[?2004l[?2004h>         for route in routes:
+[?2004l[?2004h>             if isinstance(route, str) or not isinstance(route, Sequence) or len(route) != 2:
+[?2004l[?2004h>                 raise ValueError(f'Invalid route: {route!r}')
+[?2004l[?2004h>             pattern, name = route
+[?2004l[?2004h>             _name(pattern)
+[?2004l[?2004h>             _name(name)
+[?2004l[?2004h>             if name not in self._by_name:
+[?2004l[?2004h>                 raise ValueError(f'Unknown lane: {name}')
+[?2004l[?2004h>             pairs.append((pattern, name))
+[?2004l[?2004h>         self._routes = tuple(pairs)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def lanes(self) -> t.Tuple[GrantLane, ...]:
+[?2004ly = self[?2004h>         return tuple(self._by_name.values())
+[?2004l[?2004h> 
+[?2004lk[?2004h>     @property
+[?2004l[?2004h>     def routes(self) -> t.Tuple[t.Tuple[str, str], ...]:
+[?2004l[?2004h>         return self._routes
+[?2004l[?2004h> 
+[?2004l[?2004h>     def lane(self, name: str) -> GrantLane:
+[?2004l[?2004h>         return self._by_name[name]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def lane_for(self, model: str) -> t.Optional[GrantLane]:
+[?2004l[?2004h>         return next((self.lane(name) for pattern, name in self.routes if fnmatchcase(model, pattern)), None)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __eq__(self, other: object) -> bool:
+[?2004l[?2004h>         return isinstance(other, GrantRules) and self.lanes == other.lanes and self.routes == other.routes
+[?2004l[?2004h> 
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def _default(cls) -> GrantRules:
+[?2004l[?2004h>         return cls((GrantLane('default'),), (('*', 'default'),))
+[?2004l[?2004h> 
+[?2004ll[?2004h>     @classmethod
+[?2004l[?2004h>     def from_config(cls, config: GrantSyncConfig) -> GrantRules:
+[?2004l[?2004h>         from sqlmesh.core.config.grant_sync import GrantSyncConfig
+[?2004l[?2004h> 
+[?2004l[?2004h>         if not isinstance(config, GrantSyncConfig):
+[?2004l[?2004h>             raise ValueError('Expected GrantSyncConfig')
+[?2004l[?2004h>         if not config.lanes and not config.routes:
+[?2004l[?2004h>             return cls._default()
+[?2004l[?2004h>         return cls((GrantLane(name, **limits.dict()) for name, limits in config.lanes.items()), config.routes.items())
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> @dataclass(frozen=True)
+[?2004l[?2004h> class GrantView:
+[?2004l[?2004h>     target: str
+[?2004l[?2004h>     model: str
+[?2004l[?2004h>     lane: str
+[?2004l[?2004h>     stage: GrantStage
+[?2004l[?2004h>     used: int
+[?2004l:[?2004h>     weight: int
+[?2004l[?2004h>     eligible_at: t.Optional[int]
+[?2004l[?2004h>     started_at: t.Optional[int]
+[?2004l[?2004h>     recheck_at: t.Optional[int]
+[?2004l[?2004h>     grants: t.Dict[str, t.List[str]]
+[?2004l[?2004h>     kind: str
+[?2004l[?2004h>     gateway: t.Optional[str]
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def is_open(self) -> bool:
+[?2004l[?2004h>         return self.stage.is_open
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def is_closed(self) -> bool:
+[?2004l[?2004h>         return not self.is_open
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class GrantLedger:
+[?2004l[?2004h>     def __init__(self, rules: t.Optional[GrantRules] = None):
+[?2004l[?2004h>         if rules is not None and not isinstance(rules, GrantRules):
+[?2004l[?2004h>             raise ValueError('Expected GrantRules')
+[?2004l[?2004h>         self._rules = GrantRules._default() if rules is None else rules
+[?2004l[?2004h>         self._entries: t.Dict[str, GrantView] = {}
+[?2004l[?2004h>         self._charges: t.Dict[t.Tuple[str, int], int] = {}
+[?2004l[?2004h>         self._counts = dict.fromkeys(('enlisted', 'requested', 'started', 'deferred', 'applied', 'failed', 'skipped', 'abandoned', 'revived'), 0)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def rules(self) -> GrantRules:
+[?2004l[?2004h>         return self._rules
+[?2004l[?2004h> 
+[?2004l[?2004h>     def enlist(self, target: str, model: str, grants: t.Mapping[str, t.Sequence[str]], now: int, kind: str = 'table', gateway: t.Optional[str] = None) -> t.Optional[GrantView]:
+[?2004l[?2004h>         _integer(now)
+[?2004l[?2004h>         for name in (target, model, kind):
+[?2004l[?2004h>             _name(name)
+[?2004l[?2004h>         if gateway is not None and not isinstance(gateway, str):
+[?2004l[?2004h>             raise ValueError('Invalid gateway')
+[?2004l[?2004h>         if not isinstance(grants, Mapping):
+[?2004l[?2004h>             raise ValueError('Expected a grants mapping')
+[?2004l[?2004h>         copied = {}
+[?2004lde[?2004h>         for privilege, grantees in grants.items():
+[?2004l[?2004h>             _name(privilege)
+[?2004l[?2004h>             if isinstance(grantees, str) or not isinstance(grantees, Sequence):
+[?2004l[?2004h>                 raise ValueError('Expected a sequence of grantees')
+[?2004l[?2004h>             for grantee in grantees:
+[?2004l[?2004h>                 _name(grantee)
+[?2004l[?2004h>             copied[privilege] = list(grantees)
+[?2004l[?2004h>         weight = sum(map(len, copied.values())) or 1
+[?2004l[?2004h>         entry = self._entries.get(target)
+[?2004l[?2004h>         if entry is None:
+[?2004l[?2004h>             lane = self.rules.lane_for(model)
+[?2004l[?2004h>             if lane is None:
+[?2004l[?2004h>                 return None
+[?2004l[?2004h>             entry = GrantView(target, model, lane.name, GrantStage.PENDING, 0, weight, now, None, None, copied, kind, gateway)
+[?2004l[?2004h>             self._counts['enlisted'] += 1
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             entry = replace(entry, grants=copied, weight=weight, kind=kind, gateway=gateway)
+[?2004l[?2004h>             if entry.stage is GrantStage.CURRENT:
+[?2004l[?2004h>                 entry = replace(entry, stage=GrantStage.PENDING, eligible_at=now, recheck_at=None)
+[?2004l[?2004h>                 self._counts['requested'] += 1
+[?2004l[?2004h>         self._entries[target] = entry
+[?2004l[?2004h>         return self.view(target)
+[?2004l[?2004h> 
+[?2004l[[?2004h>     def select(self, now: int, limit: t.Optional[int] = None) -> t.List[str]:
+[?2004l[?2004h>         _integer(now)
+[?2004l[?2004h>         if limit is not None:
+[?2004l[?2004h>             _integer(limit, 0)
+[?2004l[?2004h>         started: t.List[str] = []
+[?2004l[?2004h>         for target in sorted(self._entries):
+[?2004l[?2004h>             entry = self._entries[target]
+[?2004l[?2004h>             if entry.recheck_at is not None and entry.recheck_at <= now:
+[?2004l[?2004h>                 entry = self._entries[target] = replace(entry, stage=GrantStage.PENDING, eligible_at=entry.recheck_at, recheck_at=None)
+[?2004l[?2004h>             if entry.eligible_at is None or entry.eligible_at > now:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             lane = self.rules.lane(entry.lane)
+[?2004l[?2004h>             key = (lane.name, now - now % lane.window)
+[?2004l[?2004h>             spent = self._charges.get(key, 0)
+[?2004l[?2004h>             if (limit is not None and len(started) >= limit) or (spent and spent + entry.weight > lane.allowance):
+[?2004l[?2004h>                 self._counts['deferred'] += 1
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             self._entries[target] = replace(entry, stage=GrantStage.SYNCING, eligible_at=None, started_at=now, used=entry.used + 1)
+[?2004l[?2004h>             self._charges[key] = spent + entry.weight
+[?2004l[?2004h>             self._counts['started'] += 1
+[?2004l[?2004h>             started.append(target)
+[?2004l[?2004h>         return started
+[?2004l[?2004h> 
+[?2004lN[?2004h>     def settle(self, target: str, outcome: GrantOutcome, now: int) -> GrantView:
+[?2004l[?2004h>         _integer(now)
+[?2004l[?2004h>         _name(target)
+[?2004l[?2004h>         if not isinstance(outcome, GrantOutcome):
+[?2004l[?2004h>             raise ValueError('Invalid grant outcome')
+[?2004l[?2004h>         entry = self._entries[target]
+[?2004l[?2004h>         if entry.stage is not GrantStage.SYNCING:
+[?2004l[?2004h>             raise ValueError(f'{target} is not syncing')
+[?2004l[?2004h>         lane = self.rules.lane(entry.lane)
+[?2004l[?2004h>         entry = replace(entry, started_at=None)
+[?2004l[?2004h>         self._counts[outcome.value] += 1
+[?2004l[?2004h>         if outcome is GrantOutcome.APPLIED:
+[?2004l[?2004h>             entry = replace(entry, stage=GrantStage.CURRENT, used=0, recheck_at=now + lane.recheck_after)
+[?2004l[?2004h>         elif outcome is GrantOutcome.SKIPPED:
+[?2004l[?2004h>             entry = replace(entry, stage=GrantStage.PENDING, used=entry.used - 1, eligible_at=now)
+[?2004l[?2004h>         elif entry.used >= lane.tries:
+[?2004l[?2004h>             entry = replace(entry, stage=GrantStage.ABANDONED)
+[?2004l[?2004h>             self._counts['abandoned'] += 1
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             entry = replace(entry, stage=GrantStage.PENDING, eligible_at=now + lane.delay(entry.used))
+[?2004l[?2004h>         self._entries[target] = entry
+[?2004l[?2004h>         return self.view(target)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def revive(self, target: str, now: int) -> bool:
+[?2004l[?2004h>         _integer(now)
+[?2004l[?2004h>         if not isinstance(target, str):
+[?2004l[?2004h>             raise ValueError('Expected a target string')
+[?2004l[?2004h>         entry = self._entries.get(target)
+[?2004l[?2004h>         if entry is None or entry.is_open:
+[?2004l[?2004h>             return False
+[?2004l[?2004h>         self._entries[target] = replace(entry, used=0, stage=GrantStage.PENDING, eligible_at=now)
+[?2004l[?2004h>         self._counts['revived'] += 1
+[?2004l[?2004h>         return True
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forget(self, target: str) -> bool:
+[?2004l[?2004h>         if not isinstance(target, str):
+[?2004l[?2004h>             raise ValueError('Expected a target string')
+[?2004l[?2004h>         return self._entries.pop(target, None) is not None
+[?2004l[?2004h> 
+[?2004l[?2004h>     def view(self, target: str) -> GrantView:
+[?2004l[?2004h>         entry = self._entries[target]
+[?2004l[?2004h>         return replace(entry, grants=deepcopy(entry.grants))
+[?2004l[?2004h> 
+[?2004lr[?2004h>     def views(self) -> t.List[GrantView]:
+[?2004l[?2004h>         return [self.view(target) for target in sorted(self._entries)]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def abandoned(self) -> t.List[GrantView]:
+[?2004l[?2004h>         return [entry for entry in self.views() if entry.is_closed]
+[?2004l[?2004h> 
+[?2004le[?2004h>     def tries_left(self, target: str) -> int:
+[?2004l[?2004h>         entry = self._entries[target]
+[?2004l[?2004h>         return self.rules.lane(entry.lane).tries - entry.used if entry.is_open else 0
+[?2004l[?2004h> 
+[?2004l[?2004h>     def allowance_left(self, lane: str, now: int) -> int:
+[?2004l[?2004h>         _integer(now)
+[?2004l[?2004h>         limits = self.rules.lane(lane)
+[?2004l[?2004h>         return max(0, limits.allowance - self._charges.get((lane, now - now % limits.window), 0))
+[?2004l[?2004h> 
+[?2004l[?2004h>     def next_due(self) -> t.Optional[int]:
+[?2004l[?2004h>         return min((due for entry in self._entries.values() for due in (entry.eligible_at, entry.recheck_at) if due is not None), default=None)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def summary(self) -> t.Dict[str, int]:
+[?2004l[?2004h>         counts = {stage.value: 0 for stage in GrantStage}
+[?2004l[?2004h>         for entry in self._entries.values():
+[?2004l[?2004h>             counts[entry.stage.value] += 1
+[?2004l[?2004h>         return counts
+[?2004l[?2004h> 
+[?2004l[?2004h>     def tallies(self) -> t.Dict[str, int]:
+[?2004l[?2004h>         return self._counts.copy()
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __len__(self) -> int:
+[?2004l[?2004h>         return len(self._entries)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __contains__(self, target: object) -> bool:
+[?2004l[?2004h>         return isinstance(target, str) and target in self._entries
+[?2004l[?2004h> 
+[?2004l[?2004h>     def write(self) -> bytes:
+[?2004l[?2004h>         rows = [[e.target, e.model, e.grants, e.kind, e.gateway, e.stage.value, e.used, e.eligible_at, e.recheck_at] for e in self.views()]
+[?2004l[?2004h>         payload = json.dumps(rows, separators=(',', ':')).encode()
+[?2004l[?2004h>         return b'SMGL1' + hashlib.sha256(payload).digest() + payload
+[?2004l[?2004h> 
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def read(cls, data: bytes, rules: GrantRules, now: int) -> GrantLedger:
+[?2004l[?2004h>         _integer(now)
+[?2004l[?2004h>         if not isinstance(rules, GrantRules):
+[?2004l[?2004h>             raise ValueError('Expected GrantRules')
+[?2004l[?2004h>         if not isinstance(data, bytes) or data[:5] != b'SMGL1' or data[5:37] != hashlib.sha256(data[37:]).digest():
+[?2004l[?2004h>             raise ValueError('Invalid grant ledger')
+[?2004l[?2004h>         ledger = cls(rules)
+[?2004l[?2004h>         for target, model, grants, kind, gateway, stage_name, used, eligible, recheck in json.loads(data[37:]):
+[?2004l[?2004h>             lane = rules.lane_for(model)
+[?2004l[?2004h>             if lane is None:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             stage = GrantStage(stage_name)
+[?2004l[?2004h>             if stage is GrantStage.SYNCING:
+[?2004l[?2004h>                 stage, eligible = GrantStage.PENDING, now
+[?2004l[?2004h>             if stage is GrantStage.PENDING and used >= lane.tries:
+[?2004l[?2004h>                 stage, eligible = GrantStage.ABANDONED, None
+[?2004l[?2004h>             ledger._entries[target] = GrantView(target, model, lane.name, stage, used, sum(map(len, grants.values())) or 1, eligible, None, recheck, grants, kind, gateway)
+[?2004l[?2004h>         return ledger
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def clock() -> int:
+[?2004l[?2004h>     return time.time_ns() // 1000000
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class GrantStore:
+[?2004l[?2004h>     def __init__(self, rules: GrantRules, path: t.Optional[t.Union[str, os.PathLike]] = None, clock: t.Callable[[], int] = clock):
+[?2004l[?2004h>         if not isinstance(rules, GrantRules):
+[?2004l[?2004h>             raise ValueError('Expected GrantRules')
+[?2004l[?2004h>         self.rules = rules
+[?2004l[?2004h>         self.path = Path(path) if path is not None else None
+[?2004l[?2004h>         self.clock = clock
+[?2004l[?2004h>         self._ledger: t.Optional[GrantLedger] = None
+[?2004l[?2004h>         self.lock = RLock()
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def ledger(self) -> GrantLedger:
+[?2004l[?2004h>         with self.lock:
+[?2004l[?2004h>             if self._ledger is None:
+[?2004l[?2004h>                 if self.path is not None:
+[?2004l[?2004h>                     now = self.clock()
+[?2004l[?2004h>                     try:
+[?2004l[?2004h>                         self._ledger = GrantLedger.read(self.path.read_bytes(), self.rules, now)
+[?2004l[?2004h>                     except (FileNotFoundError, ValueError):
+[?2004l[?2004h>                         pass
+[?2004l[?2004h>                 if self._ledger is None:
+[?2004l[?2004h>                     self._ledger = GrantLedger(self.rules)
+[?2004l[?2004h>             return self._ledger
+[?2004l[?2004h> 
+[?2004l[?2004h>     def save(self) -> None:
+[?2004l[?2004h>         with self.lock:
+[?2004l[?2004h>             if self.path is not None:
+[?2004l[?2004h>                 self.path.parent.mkdir(parents=True, exist_ok=True)
+[?2004l[?2004h>                 with NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
+[?2004l[?2004h>                     try:
+[?2004l[?2004h>                         f.write(self.ledger.write())
+[?2004l[?2004h>                         f.close()
+[?2004l[?2004h>                         os.replace(f.name, self.path)
+[?2004l[?2004h>                     finally:
+[?2004l[?2004h>                         Path(f.name).unlink(missing_ok=True)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def views(self) -> t.List[GrantView]:
+[?2004l[?2004h>         with self.lock:
+[?2004l[?2004h>             return self.ledger.views()
+[?2004l[?2004h> 
+[?2004l[?2004h>     def revive(self, target: str) -> bool:
+[?2004l[?2004h>         with self.lock:
+[?2004l[?2004h>             if self.ledger.revive(target, self.clock()):
+[?2004l[?2004h>                 self.save()
+[?2004l[?2004h>                 return True
+[?2004l[?2004h>             return False
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forget(self, target: str) -> bool:
+[?2004l[?2004h>         with self.lock:
+[?2004l[?2004h>             if self.ledger.forget(target):
+[?2004l[?2004h>                 self.save()
+[?2004l[?2004h>                 return True
+[?2004l[?2004h>             return False
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@021975d2fa1c:/app# ls /opt; which pytest; python -c 'import pydantic;print(pydantic.__version__)'; cat sqlmesh/core/config/base.py | head -90; grep -n 'def grants\|GrantsConfig' sqlmesh/core/model/definition.py; grep -n 'gateways: Gateway' sqlmesh/core/config/root.py
+[?2004l/usr/local/bin/pytest
+2.14.1
+from __future__ import annotations
+
+import typing as t
+from enum import Enum, auto
+
+from sqlmesh.utils.errors import ConfigError
+from sqlmesh.utils.pydantic import PydanticModel
+
+T = t.TypeVar("T", bound="BaseConfig")
+
+
+class UpdateStrategy(Enum):
+    """Supported strategies for adding new config to existing config"""
+
+    REPLACE = auto()  # Replace with new value
+    EXTEND = auto()  # Extend list to existing list
+    KEY_UPDATE = auto()  # Update dict key value with new dict key value
+    KEY_EXTEND = auto()  # Extend dict key value to existing dict key value
+    IMMUTABLE = auto()  # Raise if a key tries to change this value
+    NESTED_UPDATE = auto()  # Recursively updates the nested config
+
+
+def update_field(
+    old: t.Optional[t.Any],
+    new: t.Any,
+    update_strategy: t.Optional[UpdateStrategy] = None,
+) -> t.Any:
+    """
+    Update config field with new config value
+
+    Args:
+        old: The existing config value
+        new: The new config value
+        update_strategy: The strategy to use when updating the field
+
+
+        The updated field
+    """
+
+    def _update_pydantic_config(old: BaseConfig, new: BaseConfig) -> PydanticModel:
+        if type(new) != type(old):
+            raise ConfigError(
+                "NESTED_UPDATE behavior requires both values to have the same type. "
+                f"{type(old)} and {type(new)} were given instead."
+            )
+        return old.update_with(new)
+
+    if not old:
+        return new
+
+    update_strategy = update_strategy or UpdateStrategy.REPLACE
+
+    if update_strategy == UpdateStrategy.IMMUTABLE:
+        raise ConfigError(f"Cannot modify property: {old}.")
+
+    if update_strategy == UpdateStrategy.REPLACE:
+        return new
+    if update_strategy == UpdateStrategy.EXTEND:
+        if not isinstance(old, list) or not isinstance(new, list):
+            raise ConfigError("EXTEND behavior requires list field.")
+
+        return old + new
+    if update_strategy == UpdateStrategy.KEY_UPDATE:
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            raise ConfigError("KEY_UPDATE behavior requires dictionary field.")
+
+        combined = old.copy()
+        combined.update(new)
+        return combined
+    if update_strategy == UpdateStrategy.KEY_EXTEND:
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            raise ConfigError("KEY_EXTEND behavior requires dictionary field.")
+
+        combined = old.copy()
+        for key, value in new.items():
+            if not isinstance(value, list):
+                raise ConfigError("KEY_EXTEND behavior requires list values in dictionary.")
+
+            old_value = combined.get(key)
+            if old_value:
+                if not isinstance(old_value, list):
+                    raise ConfigError("KEY_EXTEND behavior requires list values in dictionary.")
+
+                combined[key] = old_value + value
+            else:
+                combined[key] = value
+
+        return combined
+    if update_strategy == UpdateStrategy.NESTED_UPDATE:
+        if not isinstance(old, BaseConfig) and not isinstance(old, dict):
+1265:    def grants_table_type(self) -> DataObjectType:
+152:    gateways: GatewayDict = {"": GatewayConfig()}
+[?2004hroot@021975d2fa1c:/app# grep -n 'adapter =\|with_settings(' sqlmesh/core/snapshot/evaluator.py | head -75; grep -n 'grants:' sqlmesh/core/model/*.py; grep -A18 'class DataObjectType' sqlmesh/core/engine_adapter/shared.py; head -65 sqlmesh/core/config/base.py; grep -n 'snapshot.evaluator' sqlmesh/core/context.py; ls /usr/local/bin | grep -E 'black|ruff|pytest'; ls -d /tmp/*venv*; grep -A18 'def dict(' sqlmesh/utils/pydantic.py
+[?2004l139:            gateway: adapter.with_settings(query_execution_tracker=self.execution_tracker)
+142:        self.adapter = (
+234:        adapter = self.get_adapter(snapshot.model.gateway)
+295:                adapter = self.get_adapter(gateway)
+593:        adapter = self.get_adapter(snapshot.model_gateway)
+691:                gateway: adapter.with_settings(correlation_id=correlation_id)
+734:        adapter = self.get_adapter(model.gateway)
+893:        adapter = self.get_adapter(snapshot.model.gateway)
+952:        adapter = self.get_adapter(snapshot.model_gateway)
+976:        adapter = self.get_adapter(model.gateway)
+1074:        adapter = self.get_adapter(model.gateway)
+1098:        adapter = self.get_adapter(snapshot.model.gateway)
+1216:        adapter = self.get_adapter(snapshot.model.gateway)
+1271:        adapter = (
+1322:        adapter = (
+1409:        adapter = self.get_adapter(snapshot.model_gateway)
+1450:        adapter = self.get_adapter(gateway)
+1472:            adapter = self.get_adapter(gateway)
+1502:        adapter = self.get_adapter(snapshot.model.gateway)
+1538:        adapter = self.get_adapter(snapshot.model.gateway)
+1592:            adapter = (
+1717:        self.adapter = adapter
+sqlmesh/core/model/meta.py:527:        if self.grants is not None and not kind.supports_grants:
+class DataObjectType(str, Enum):
+    UNKNOWN = "unknown"
+    TABLE = "table"
+    VIEW = "view"
+    MATERIALIZED_VIEW = "materialized_view"
+    MANAGED_TABLE = "managed_table"
+
+    @property
+    def is_unknown(self) -> bool:
+        return self == DataObjectType.UNKNOWN
+
+    @property
+    def is_table(self) -> bool:
+        return self == DataObjectType.TABLE
+
+    @property
+    def is_view(self) -> bool:
+        return self == DataObjectType.VIEW
+
+from __future__ import annotations
+
+import typing as t
+from enum import Enum, auto
+
+from sqlmesh.utils.errors import ConfigError
+from sqlmesh.utils.pydantic import PydanticModel
+
+T = t.TypeVar("T", bound="BaseConfig")
+
+
+class UpdateStrategy(Enum):
+    """Supported strategies for adding new config to existing config"""
+
+    REPLACE = auto()  # Replace with new value
+    EXTEND = auto()  # Extend list to existing list
+    KEY_UPDATE = auto()  # Update dict key value with new dict key value
+    KEY_EXTEND = auto()  # Extend dict key value to existing dict key value
+    IMMUTABLE = auto()  # Raise if a key tries to change this value
+    NESTED_UPDATE = auto()  # Recursively updates the nested config
+
+
+def update_field(
+    old: t.Optional[t.Any],
+    new: t.Any,
+    update_strategy: t.Optional[UpdateStrategy] = None,
+) -> t.Any:
+    """
+    Update config field with new config value
+
+    Args:
+        old: The existing config value
+        new: The new config value
+        update_strategy: The strategy to use when updating the field
+
+
+        The updated field
+    """
+
+    def _update_pydantic_config(old: BaseConfig, new: BaseConfig) -> PydanticModel:
+        if type(new) != type(old):
+            raise ConfigError(
+                "NESTED_UPDATE behavior requires both values to have the same type. "
+                f"{type(old)} and {type(new)} were given instead."
+            )
+        return old.update_with(new)
+
+    if not old:
+        return new
+
+    update_strategy = update_strategy or UpdateStrategy.REPLACE
+
+    if update_strategy == UpdateStrategy.IMMUTABLE:
+        raise ConfigError(f"Cannot modify property: {old}.")
+
+    if update_strategy == UpdateStrategy.REPLACE:
+        return new
+    if update_strategy == UpdateStrategy.EXTEND:
+        if not isinstance(old, list) or not isinstance(new, list):
+            raise ConfigError("EXTEND behavior requires list field.")
+
+        return old + new
+    if update_strategy == UpdateStrategy.KEY_UPDATE:
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            raise ConfigError("KEY_UPDATE behavior requires dictionary field.")
+468:        self._snapshot_evaluator: t.Optional[SnapshotEvaluator] = None
+497:    def snapshot_evaluator(self) -> SnapshotEvaluator:
+498:        if not self._snapshot_evaluator:
+500:            self._snapshot_evaluator = SnapshotEvaluator(
+508:        return self._snapshot_evaluator
+515:        case where snapshot_evaluator is accessed directly on a fresh context before any model ops.
+581:        snapshot_evaluator: t.Optional[SnapshotEvaluator] = None,
+604:        return self.create_scheduler(snapshots, snapshot_evaluator or self.snapshot_evaluator)
+607:        self, snapshots: t.Iterable[Snapshot], snapshot_evaluator: SnapshotEvaluator
+619:            snapshot_evaluator,
+882:            engine_type=self.snapshot_evaluator.adapter.dialect,
+885:        snapshot_evaluator = self.snapshot_evaluator.set_correlation_id(
+940:                    snapshot_evaluator=snapshot_evaluator,
+1302:        df = self.snapshot_evaluator.evaluate_and_fetch(
+2492:            for audit_result in self.snapshot_evaluator.audit(
+2525:                    f"{error.query.sql(dialect=self.snapshot_evaluator.adapter.dialect)}"
+2729:        if self._snapshot_evaluator:
+2730:            self._snapshot_evaluator.close()
+2746:        snapshot_evaluator: t.Optional[SnapshotEvaluator] = None,
+2748:        scheduler = self.scheduler(environment=environment, snapshot_evaluator=snapshot_evaluator)
+3178:                    self.snapshot_evaluator,
+pytest
+ls: cannot access '/tmp/*venv*': No such file or directory
+    def dict(self, **kwargs: t.Any) -> t.Dict[str, t.Any]:
+        kwargs = {**DEFAULT_ARGS, **kwargs}
+        return super().model_dump(**kwargs)  # type: ignore
+
+    def json(
+        self,
+        **kwargs: t.Any,
+    ) -> str:
+        kwargs = {**DEFAULT_ARGS, **kwargs}
+        # Pydantic v2 doesn't support arbitrary arguments for json.dump().
+        if kwargs.pop("sort_keys", False):
+            return json.dumps(super().model_dump(mode="json", **kwargs), sort_keys=True)
+
+        return super().model_dump_json(**kwargs)
+
+    def copy(self: "Model", **kwargs: t.Any) -> "Model":
+        return super().model_copy(**kwargs)
+
+    @property
+[?2004hroot@021975d2fa1c:/app# cat > sqlmesh/core/config/grant_sync.py <<'PY'
+[?2004l[?2004h> import typing as t
+[?2004l       [?2004h> 
+[?2004l[?2004h> from pydantic import Field, StrictInt, field_validator
+[?2004l[?2004h> 
+[?2004l[?2004h> from sqlmesh.core.config.base import BaseConfig
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class GrantLaneConfig(BaseConfig):
+[?2004l[?2004h>     tries: StrictInt = 3
+[?2004l[?2004h>     retry_after: StrictInt = 300000
+[?2004l[?2004h>     recheck_after: StrictInt = 86400000
+[?2004lntOutcome.[?2004h>     allowance: StrictInt = 100
+[?2004l[?2004h>     window: StrictInt = 3600000
+[?2004l[?2004h> 
+[?2004l [?2004h> 
+[?2004ls[?2004h> class GrantSyncConfig(BaseConfig):
+[?2004l[?2004h>     path: t.Optional[str] = None
+[?2004l[?2004h>     lanes: t.Dict[str, GrantLaneConfig] = {}
+[?2004l[?2004h>     routes: t.Dict[str, str] = {}
+[?2004l[?2004h>     max_syncs: t.Optional[StrictInt] = Field(default=None, ge=0)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @field_validator('lanes', mode='before')
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def _default_limits(cls, value: t.Any) -> t.Any:
+[?2004l[?2004h>         if isinstance(value, dict):
+[?2004l[?2004h>             return {name: {} if limits is None else limits for name, limits in value.items()}
+[?2004l[?2004h>         return value
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@021975d2fa1c:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p=Path('sqlmesh/core/config/root.py');s=p.read_text().replace('from sqlmesh.core.config.janitor', 'from sqlmesh.core.config.grant_sync import GrantSyncConfig\nfrom sqlmesh.core.config.janitor').replace('    gateways: GatewayDict =','    grant_sync: t.Optional[GrantSyncConfig] = None\n    gateways: GatewayDict =');p.write_text(s)
+[?2004l[?2004h> p=Path('sqlmesh/core/config/__init__.py');p.write_text(p.read_text()+'''from sqlmesh.core.config.grant_sync import (
+[?2004l[?2004h>     GrantLaneConfig as GrantLaneConfig,
+[?2004l[?2004h>     GrantSyncConfig as GrantSyncConfig,
+[?2004l[?2004h> )
+[?2004l[?2004h> ''')
+[?2004l[?2004h> p=Path('sqlmesh/core/snapshot/evaluator.py');s=p.read_text().replace('from sqlmesh.utils.jinja', 'from sqlmesh.core.snapshot.grant_ledger import GrantOutcome, GrantStore\nfrom sqlmesh.utils.jinja');s=s.replace('        selected_gateway: t.Optional[str] = None,\n    ):','''        selected_gateway: t.Optional[str] = None,
+[?2004l[?2004h>         grant_store: t.Optional[GrantStore] = None,
+[?2004l[?2004h>         max_syncs: t.Optional[int] = None,
+[?2004l[?2004h>     ):
+[?2004l[?2004h>         if grant_store is not None and not isinstance(grant_store, GrantStore):
+[?2004l[?2004h>             raise ValueError("Expected a GrantStore")
+[?2004l[?2004h>         if max_syncs is not None and (
+[?2004l[?2004h>             not isinstance(max_syncs, int) or isinstance(max_syncs, bool) or max_syncs < 0
+[?2004l[?2004h>         ):
+[?2004lc[?2004h>             raise ValueError("max_syncs must be a non-negative integer")
+[?2004l[?2004h>         self.grant_store = grant_store
+[?2004l[?2004h>         self.max_syncs = max_syncs''');s=s.replace('            self.selected_gateway,\n        )','            self.selected_gateway,\n            grant_store=self.grant_store,\n            max_syncs=self.max_syncs,\n        )',1);s=s.replace('_evaluation_strategy(snapshot, adapter)', 'self._evaluation_strategy(snapshot, adapter)');s=s.replace('    def evaluate(\n','''    def _evaluation_strategy(self, snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> EvaluationStrategy:
+[?2004l[?2004h>         strategy = _evaluation_strategy(snapshot, adapter)
+[?2004l[?2004h>         if self.grant_store is not None:
+[?2004l[?2004h>             strategy.enlist_grants = self._enlist_grants
+[?2004l[?2004h>         return strategy
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _enlist_grants(self, adapter: EngineAdapter, target: str, model: Model, kind: DataObjectType) -> bool:
+[?2004l[?2004h>         store = self.grant_store
+[?2004l[?2004h>         assert store is not None and model.grants is not None
+[?2004l[?2004h>         gateway = next(name for name, candidate in self.adapters.items() if candidate is adapter)
+[?2004l[?2004h>         with store.lock:
+[?2004l[?2004h>             if store.ledger.enlist(target, model.name, model.grants, store.clock(), kind.value, gateway) is None:
+[?2004l[?2004h>                 return False
+[?2004l[?2004h>             self.sync_grants()
+[?2004l[?2004h>             return True
+[?2004l[?2004h> 
+[?2004lc[?2004h>     def sync_grants(self) -> t.List[str]:
+[?2004l[?2004h>         from sqlmesh.core.console import get_console
+[?2004l[?2004h> 
+[?2004lC[?2004h>         store = self.grant_store
+[?2004l[?2004h>         if store is None:
+[?2004l[?2004h>             return []
+[?2004l[?2004h>         with store.lock:
+[?2004l[?2004h>             store.save()
+[?2004l[?2004h>             ledger = store.ledger
+[?2004l[?2004h>             targets = ledger.select(store.clock(), limit=self.max_syncs)
+[?2004l[?2004h>             store.save()
+[?2004l[?2004h>             abandoned = []
+[?2004l[?2004h>             for target in targets:
+[?2004l[?2004h>                 entry = ledger.view(target)
+[?2004l[?2004h>                 try:
+[?2004l[?2004h>                     adapter = self.get_adapter(entry.gateway)
+[?2004l[?2004h>                     adapter.sync_grants_config(
+[?2004l[?2004h>                         exp.to_table(target, dialect=adapter.dialect), entry.grants, DataObjectType(entry.kind)
+[?2004l[?2004h>                     )
+[?2004l[?2004h>                 except Exception:
+[?2004l[?2004h>                     logger.warning("Failed to sync grants on %s", target, exc_info=True)
+[?2004l[?2004h>                     outcome = GrantOutcome.FAILED
+[?2004l[?2004h>                 else:
+[?2004l[?2004h>                     outcome = GrantOutcome.APPLIED
+[?2004le[?2004h>                 result = ledger.settle(target, outcome, store.clock())
+[?2004l[?2004h>                 if result.is_closed:
+[?2004l[?2004h>                     abandoned.append(result)
+[?2004l[?2004h>             store.save()
+[?2004l[?2004h>             for result in abandoned:
+[?2004l[?2004h>                 get_console().log_warning(f"Grants on '{result.target}' were abandoned after {result.used} tries.")
+[?2004l[?2004h>             return targets
+[?2004l[?2004h> 
+[?2004l[?2004h>     def evaluate(
+[?2004l[?2004h> ''',1);s=s.replace('class EvaluationStrategy(abc.ABC):','''class EvaluationStrategy(abc.ABC):
+[?2004l[?2004h>     enlist_grants: t.Optional[t.Callable[[EngineAdapter, str, Model, DataObjectType], bool]] = None
+[?2004l[?2004h> ''');s=s.replace('            self.adapter.sync_grants_config(','''            if self.enlist_grants and self.enlist_grants(self.adapter, table_name, model, model_grants_table_type):
+[?2004l[?2004h>                 return
+[?2004l[?2004h>             self.adapter.sync_grants_config(''');p.write_text(s)
+[?2004l[?2004h> p=Path('sqlmesh/core/context.py');s=p.read_text().replace('from sqlmesh.utils.date import', 'from sqlmesh.core.snapshot.grant_ledger import GrantRules, GrantStore, GrantView\nfrom sqlmesh.utils.date import',1);s=s.replace('    @property\n    def snapshot_evaluator', '''    @property
+[?2004l[?2004h>     def grant_store(self) -> t.Optional[GrantStore]:
+[?2004l[?2004h>         if not hasattr(self, "_grant_store"):
+[?2004l[?2004h>             config = self.config.grant_sync
+[?2004l[?2004h>             self._grant_store = (
+[?2004l[?2004h>                 GrantStore(
+[?2004l[?2004h>                     GrantRules.from_config(config),
+[?2004l[?2004h>                     self.path / config.path if config.path is not None else self.cache_dir / "grant_ledger",
+[?2004l[?2004h>                 )
+[?2004l[?2004h>                 if config is not None
+[?2004l[?2004h>                 else None
+[?2004l[?2004h>             )
+[?2004l[?2004h>         return self._grant_store
+[?2004l[?2004h> 
+[?2004l[?2004h>     @grant_store.setter
+[?2004l[?2004h>     def grant_store(self, store: t.Optional[GrantStore]) -> None:
+[?2004l[?2004h>         if store is not None and not isinstance(store, GrantStore):
+[?2004l[?2004h>             raise ValueError("Expected a GrantStore")
+[?2004l[?2004h>         self._grant_store = store
+[?2004l[?2004h> 
+[?2004l[?2004h>     def grant_views(self) -> t.List[GrantView]:
+[?2004l[?2004h>         return self.grant_store.views() if self.grant_store is not None else []
+[?2004l[?2004h> 
+[?2004l[?2004h>     def revive_grants(self, target: str) -> bool:
+[?2004l[?2004h>         return self.grant_store.revive(target) if self.grant_store is not None else False
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forget_grants(self, target: str) -> bool:
+[?2004l[?2004h>         return self.grant_store.forget(target) if self.grant_store is not None else False
+[?2004l[?2004h> 
+[?2004l[?2004h>     def sync_grants(self) -> t.List[str]:
+[?2004l[?2004h>         return self.snapshot_evaluator.sync_grants() if self.grant_store is not None else []
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def snapshot_evaluator''');s=s.replace('                ddl_concurrent_tasks=self.concurrent_tasks,','                grant_store=self.grant_store,\n                max_syncs=self.config.grant_sync.max_syncs if self.config.grant_sync else None,\n                ddl_concurrent_tasks=self.concurrent_tasks,',1);p.write_text(s)
+[?2004l[?2004h> p=Path('sqlmesh/cli/main.py');s=p.read_text().replace('LOCAL_ONLY_COMMANDS = ("format",)','LOCAL_ONLY_COMMANDS = ("format", "grants")').replace('if ctx.invoked_subcommand == "lint":','if ctx.invoked_subcommand in ("lint", "grants"):');s+='''
+[?2004l[?2004h> 
+[?2004l[?2004h> @cli.command("grants")
+[?2004l[?2004h> @click.option("--revive", metavar="TARGET")
+[?2004l[?2004h> @click.option("--forget", metavar="TARGET")
+[?2004l[?2004h> @click.option("--sync", is_flag=True)
+[?2004l[?2004h> @click.pass_obj
+[?2004l[?2004h> @error_handler
+[?2004l[?2004h> @cli_analytics
+[?2004l[?2004h> def grants(obj: Context, revive: t.Optional[str], forget: t.Optional[str], sync: bool) -> None:
+[?2004l[?2004h>     """Inspect or operate on the project's grant ledger."""
+[?2004l[?2004h>     store = obj.grant_store
+[?2004l[?2004h>     if store is None:
+[?2004l[?2004h>         click.echo("The project has no grant ledger.")
+[?2004l[?2004h>     elif revive is not None:
+[?2004l[?2004h>         click.echo(f"Grant syncs of '{revive}' will resume." if obj.revive_grants(revive) else f"'{revive}' is not abandoned.")
+[?2004l[?2004h>     elif forget is not None:
+[?2004l[?2004h>         click.echo(f"Forgot '{forget}'." if obj.forget_grants(forget) else f"'{forget}' has no grant ledger entry.")
+[?2004l[?2004h>     elif sync:
+[?2004l[?2004h>         click.echo(f"Started {len(obj.sync_grants())} grant syncs.")
+[?2004l[?2004h>     else:
+[?2004l[?2004h>         entries = obj.grant_views()
+[?2004l[?2004h>         if not entries:
+[?2004l[?2004h>             click.echo("No grant ledger entries.")
+[?2004l[?2004h>         for entry in entries:
+[?2004l[?2004h>             tries = store.rules.lane(entry.lane).tries
+[?2004l[?2004h>             click.echo(f"{entry.target}: {entry.stage.value} ({entry.used} of {tries} tries used, lane {entry.lane})")
+[?2004l[?2004h> ''';p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@021975d2fa1c:/app# python - <<'PY'
+[?2004l[?2004h> from sqlmesh.core.config import Config, GrantSyncConfig
+[?2004l[?2004h> from sqlmesh.core.snapshot.grant_ledger import *
+[?2004l[?2004h> c = Config(grant_sync={'lanes': {'big': None}, 'routes': {'*': 'big'}})
+[?2004l[?2004h> r = GrantRules.from_config(c.grant_sync)
+[?2004l[?2004h> s = GrantStore(r)
+[?2004l[?2004h> l = s.ledger
+[?2004l[?2004h> print(r.lanes,l.enlist('a','B',{'USAGE':['u','b']},10),l.select(10),l.settle('a',GrantOutcome.FAILED,11))
+[?2004l[?2004h> print(l.read(l.write(),r,22).views())
+[?2004l[?2004h> PY
+[?2004l(GrantLane(name='big', tries=3, retry_after=300000, recheck_after=86400000, allowance=100, window=3600000),) GrantView(target='a', model='B', lane='big', stage=<GrantStage.PENDING: 'pending'>, used=0, weight=2, eligible_at=10, started_at=None, recheck_at=None, grants={'USAGE': ['u', 'b']}, kind='table', gateway=None) ['a'] GrantView(target='a', model='B', lane='big', stage=<GrantStage.PENDING: 'pending'>, used=1, weight=2, eligible_at=300011, started_at=None, recheck_at=None, grants={'USAGE': ['u', 'b']}, kind='table', gateway=None)
+[GrantView(target='a', model='B', lane='big', stage=<GrantStage.PENDING: 'pending'>, used=1, weight=2, eligible_at=300011, started_at=None, recheck_at=None, grants={'USAGE': ['u', 'b']}, kind='table', gateway=None)]
+[?2004hroot@021975d2fa1c:/app# git diff --stat; git status --short; grep -rn 'def test_.*grants' tests/core/test_snapshot_evaluator.py tests/core/snapshot tests/cli 2>/dev/null | head -60; find tests -iname '*evaluator*' -o -iname '*grant*'; find / -type f \( -name ruff -o -name black -o -name 'black*.whl' -o -name 'ruff*.whl' \) 2>/dev/null | head -20; grep -n 'grant_ledger' sqlmesh/core/{context.py,snapshot/evaluator.py}; grep -n 'grants' sqlmesh/core/model/meta.py | head -30
+[?2004l sqlmesh/cli/main.py                | 31 [32m+++++++++++++++++++++++++++++[m[31m--[m
+ sqlmesh/core/config/__init__.py    |  4 [32m++++[m
+ sqlmesh/core/config/root.py        |  2 [32m++[m
+ sqlmesh/core/context.py            | 35 [32m+++++++++++++++++++++++++++++++++++[m
+ sqlmesh/core/snapshot/evaluator.py | 83 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[31m---------[m
+ 5 files changed, 144 insertions(+), 11 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K [31mM[m sqlmesh/cli/main.py
+ [31mM[m sqlmesh/core/config/__init__.py
+ [31mM[m sqlmesh/core/config/root.py
+ [31mM[m sqlmesh/core/context.py
+ [31mM[m sqlmesh/core/snapshot/evaluator.py
+[31m??[m sqlmesh/core/config/grant_sync.py
+[31m??[m sqlmesh/core/snapshot/grant_ledger.py
+tests/core/test_snapshot_evaluator.py:5225:def test_apply_grants_target_layer(
+tests/core/test_snapshot_evaluator.py:5259:def test_grants_create_model_kind(
+tests/core/test_snapshot_evaluator.py:5291:def test_grants_target_layer(
+tests/core/test_snapshot_evaluator.py:5331:def test_grants_update(
+tests/core/test_snapshot_evaluator.py:5385:def test_grants_create_and_evaluate(
+tests/core/test_snapshot_evaluator.py:5441:def test_grants_materializable_strategy_migrate(
+tests/core/test_snapshot_evaluator.py:5469:def test_grants_clone_snapshot_in_dev(
+tests/core/test_snapshot_evaluator.py:5500:def test_grants_evaluator_insert_without_replace_query_for_model(
+tests/core/test_snapshot_evaluator.py:5556:def test_grants_evaluator_insert_with_replace_query_for_model(
+tests/core/test_snapshot_evaluator.py:5621:def test_grants_in_production_with_dev_only_vde(
+tests/core/test_snapshot_evaluator.py
+tests/core/test_plan_evaluator.py
+sqlmesh/core/context.py:127:from sqlmesh.core.snapshot.grant_ledger import GrantRules, GrantStore, GrantView
+sqlmesh/core/context.py:504:                    self.path / config.path if config.path is not None else self.cache_dir / "grant_ledger",
+sqlmesh/core/snapshot/evaluator.py:87:from sqlmesh.core.snapshot.grant_ledger import GrantOutcome, GrantStore
+59:    """Target layer(s) where grants should be applied."""
+123:    grants_: t.Optional[exp.Tuple] = Field(default=None, alias="grants")
+124:    grants_target_layer: GrantsTargetLayer = GrantsTargetLayer.default
+379:    @field_validator("grants_target_layer", mode="before")
+380:    def _grants_target_layer_validator(cls, v: t.Any) -> t.Any:
+526:        # Validate grants configuration for model kind support
+527:        if self.grants is not None and not kind.supports_grants:
+528:            raise ValueError(f"grants cannot be set for {kind.name} models")
+602:    def grants(self) -> t.Optional[GrantsConfig]:
+603:        """A dictionary of grants mapping permission names to lists of grantees."""
+605:        if self.grants_ is None:
+608:        if not self.grants_.expressions:
+611:        grants_dict = {}
+612:        for eq_expr in self.grants_.expressions:
+616:                grants_dict[permission_name] = grantee_list
+621:                raise ConfigError(f"Invalid grants configuration for '{permission_name}': {e}")
+623:        return grants_dict if grants_dict else None
+[?2004hroot@021975d2fa1c:/app# export GIT_PAGER=cat SQLMESH__DISABLE_ANONYMIZED_ANALYTICS=true; find tests -iname '*evaluator*' -o -iname '*grant*'; ls tests/core | grep config; git status --short
+[?2004ltests/core/test_snapshot_evaluator.py
+tests/core/test_plan_evaluator.py
+test_config.py
+test_connection_config.py
+ [31mM[m sqlmesh/cli/main.py
+ [31mM[m sqlmesh/core/config/__init__.py
+ [31mM[m sqlmesh/core/config/root.py
+ [31mM[m sqlmesh/core/context.py
+ [31mM[m sqlmesh/core/snapshot/evaluator.py
+[31m??[m sqlmesh/core/config/grant_sync.py
+[31m??[m sqlmesh/core/snapshot/grant_ledger.py
+[?2004hroot@021975d2fa1c:/app# pytest -q tests/core/test_config.py tests/core/test_snapshot_evaluator.py -k 'grants or config' >/tmp/grant-tests.log 2>&1 &
+[?2004l[1] 508
+[?2004hroot@021975d2fa1c:/app# sed -n '600,626p' sqlmesh/core/model/meta.py; grep -R -n 'GrantsConfig =' sqlmesh | head; grep -n 'load_state' sqlmesh/core/context.py; cat /tmp/grant-tests.log | tail -40; grep -n 'ANONYMIZED_ANALYTICS' sqlmesh/core/analytics/__init__.py; command -v sqlmesh; python - <<'PY'
+[?2004l[?2004h> from sqlmesh.core.config import Config
+[?2004l[?2004h> from sqlmesh.core.snapshot.grant_ledger import GrantRules
+[?2004l[?2004h> c=Config(grant_sync={'lanes':{'big':None},'routes':{'*':'big'}})
+[?2004l[?2004h> print(GrantRules.from_config(c.grant_sync).lanes)
+[?2004l[?2004h> PY
+[?2004l
+    @cached_property
+    def grants(self) -> t.Optional[GrantsConfig]:
+        """A dictionary of grants mapping permission names to lists of grantees."""
+
+        if self.grants_ is None:
+            return None
+
+        if not self.grants_.expressions:
+            return {}
+
+        grants_dict = {}
+        for eq_expr in self.grants_.expressions:
+            try:
+                permission_name = self._validate_config_expression(eq_expr.left)
+                grantee_list = self._validate_nested_config_values(eq_expr.expression)
+                grants_dict[permission_name] = grantee_list
+            except ConfigError as e:
+                permission_name = (
+                    eq_expr.left.name if hasattr(eq_expr.left, "name") else str(eq_expr.left)
+                )
+                raise ConfigError(f"Invalid grants configuration for '{permission_name}': {e}")
+
+        return grants_dict if grants_dict else None
+
+    @property
+    def all_references(self) -> t.List[Reference]:
+sqlmesh/core/engine_adapter/_typing.py:33:    GrantsConfig = t.Dict[str, t.List[str]]
+sqlmesh/core/engine_adapter/base.py:3182:            diffs: GrantsConfig = {}
+sqlmesh/core/engine_adapter/mixins.py:674:        grants_dict: GrantsConfig = {}
+370:        load_state: Whether to merge remote state into the local project during load (default True).
+396:        load_state: bool = True,
+424:        self._load_state: bool = load_state
+772:        if self._load_state and any(self._projects):
+782:        if self._load_state and any(self._projects):
+27:        if str_to_bool(os.getenv("SQLMESH__DISABLE_ANONYMIZED_ANALYTICS", "false"))
+/usr/local/bin/sqlmesh
+(GrantLane(name='big', tries=3, retry_after=300000, recheck_after=86400000, allowance=100, window=3600000),)
+[?2004hroot@021975d2fa1c:/app# tail -50 /tmp/grant-tests.log; tdir=$(mktemp -d); cat > "$tdir/config.yaml" <<'YAML'
+[?2004l[?2004h> gateways:
+[?2004l[?2004h>   local:
+[?2004l[?2004h>     connection:
+[?2004l[?2004h>       type: duckdb
+[?2004l[?2004h> model_defaults:
+[?2004l[?2004h>   dialect: duckdb
+[?2004l[?2004h> grant_sync:
+[?2004l[?2004h>   path: state/grants.bin
+[?2004l[?2004h>   max_syncs: 5
+[?2004l[?2004h> YAML
+[?2004l
+==================================== ERRORS ====================================
+__________________ ERROR collecting tests/core/test_config.py __________________
+ImportError while importing test module '/app/tests/core/test_config.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/core/test_config.py:38: in <module>
+    from sqlmesh.dbt.loader import DbtLoader
+sqlmesh/dbt/__init__.py:1: in <module>
+    from sqlmesh.dbt.builtin import (
+sqlmesh/dbt/builtin.py:10: in <module>
+    import agate
+E   ModuleNotFoundError: No module named 'agate'
+=============================== warnings summary ===============================
+../usr/local/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:300: 108 warnings
+  /usr/local/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:300: PydanticDeprecatedSince20: `json_encoders` is deprecated. See https://pydantic.dev/docs/validation/2.14/concepts/serialization/#custom-serializers for alternatives. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+ERROR tests/core/test_config.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+119 deselected, 108 warnings, 1 error in 0.56s
+[1]+  Exit 2                  pytest -q tests/core/test_config.py tests/core/test_snapshot_evaluator.py -k 'grants or config' > /tmp/grant-tests.log 2>&1
+[?2004hroot@021975d2fa1c:/app# sqlmesh -p "$tdir" grants && sqlmesh -p "$tdir" grants --sync && ls -l "$tdir/state"; sed -n '5150,5245p' tests/core/test_snapshot_evaluator.py
+[?2004lNo grant ledger entries.
+Started 0 grant syncs.
+total 4
+-rw------- 1 root root 39 Nov 28 11:38 grants.bin
+        temp_csv = tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False)
+        temp_csv.write("id,name\n1,test\n2,test2\n")
+        temp_csv.flush()
+        temp_csv.close()
+
+        seed_kind_config = {"name": "SEED", "path": temp_csv.name}
+        seed_kind = SeedKind(**seed_kind_config)
+
+        kwargs = {}
+        if grants is not None:
+            kwargs["grants"] = grants
+        if grants_target_layer is not None:
+            kwargs["grants_target_layer"] = grants_target_layer
+
+        model = create_seed_model("test_model", seed_kind, **kwargs)
+
+        # Clean up the temporary file
+        os.unlink(temp_csv.name)
+
+        return model
+
+    # Handle regular SQL models
+    kwargs = {
+        "kind": kind,
+    }
+    if grants is not None:
+        kwargs["grants"] = grants
+    if grants_target_layer is not None:
+        kwargs["grants_target_layer"] = grants_target_layer
+    if virtual_environment_mode is not None:
+        kwargs["virtual_environment_mode"] = virtual_environment_mode
+
+    # Add column annotations for non-SEED models to ensure table creation
+    if kind != "SEED":
+        kwargs["columns"] = {
+            "id": "INT",
+            "ds": "DATE",
+            "updated_at": "TIMESTAMP",
+        }
+
+    # Add required fields for specific model kinds
+    if kind == "INCREMENTAL_BY_TIME_RANGE":
+        kwargs["kind"] = {"name": "INCREMENTAL_BY_TIME_RANGE", "time_column": "ds"}
+    elif kind == "INCREMENTAL_BY_PARTITION":
+        kwargs["kind"] = {"name": "INCREMENTAL_BY_PARTITION"}
+        kwargs["partitioned_by"] = ["ds"]  # This goes on the model, not the kind
+    elif kind == "INCREMENTAL_BY_UNIQUE_KEY":
+        kwargs["kind"] = {"name": "INCREMENTAL_BY_UNIQUE_KEY", "unique_key": ["id"]}
+    elif kind == "INCREMENTAL_UNMANAGED":
+        kwargs["kind"] = {"name": "INCREMENTAL_UNMANAGED"}
+    elif kind == "SCD_TYPE_2":
+        kwargs["kind"] = {
+            "name": "SCD_TYPE_2",
+            "unique_key": ["id"],
+            "updated_at_name": "updated_at",
+        }
+
+    return create_sql_model(
+        "test_model",
+        parse_one("SELECT 1 as id, CURRENT_DATE as ds, CURRENT_TIMESTAMP as updated_at"),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "target_layer,apply_layer,expected_call_count",
+    [
+        (GrantsTargetLayer.ALL, GrantsTargetLayer.PHYSICAL, 1),
+        (GrantsTargetLayer.ALL, GrantsTargetLayer.VIRTUAL, 1),
+        (GrantsTargetLayer.PHYSICAL, GrantsTargetLayer.PHYSICAL, 1),
+        (GrantsTargetLayer.PHYSICAL, GrantsTargetLayer.VIRTUAL, 0),
+        (GrantsTargetLayer.VIRTUAL, GrantsTargetLayer.PHYSICAL, 0),
+        (GrantsTargetLayer.VIRTUAL, GrantsTargetLayer.VIRTUAL, 1),
+    ],
+)
+def test_apply_grants_target_layer(
+    target_layer: GrantsTargetLayer,
+    apply_layer: GrantsTargetLayer,
+    expected_call_count: int,
+    adapter_mock: Mock,
+    mocker: MockerFixture,
+):
+    adapter_mock.SUPPORTS_GRANTS = True
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+    strategy = ViewStrategy(adapter_mock)
+
+    model = _create_grants_test_model(
+        grants={"select": ["user1"]}, grants_target_layer=target_layer
+    )
+
+    strategy._apply_grants(model, "test_table", apply_layer)
+
+    if expected_call_count > 0:
+        assert sync_grants_mock.call_count == expected_call_count
+    else:
+        sync_grants_mock.assert_not_called()
+[?2004hroot@021975d2fa1c:/app# pytest -q tests/core/test_snapshot_evaluator.py >/tmp/eval-tests.log 2>&1 &
+[?2004l[1] 579
+[?2004hroot@021975d2fa1c:/app# grep -nE 'def test_.*grants|evaluator = SnapshotEvaluator' tests/core/test_snapshot_evaluator.py | tail -45; git diff --check; ls -l "$tdir/state"; command -v autopep8 yapf uv; ls -a /root/.cache; sed -n '174,190p' sqlmesh/cli/main.py
+[?2004l3831:    evaluator = SnapshotEvaluator(adapter_mock)
+3919:    evaluator = SnapshotEvaluator(adapter_mock)
+3958:    evaluator = SnapshotEvaluator(adapter_mock)
+3999:    evaluator = SnapshotEvaluator(adapter_mock)
+4075:    evaluator = SnapshotEvaluator(adapter_mock)
+4112:    evaluator = SnapshotEvaluator(adapter_mock)
+4166:    evaluator = SnapshotEvaluator(adapter_mock)
+4245:    evaluator = SnapshotEvaluator(adapter_mock)
+4300:    evaluator = SnapshotEvaluator(adapter_mock)
+4362:    evaluator = SnapshotEvaluator(engine_adapters)
+4456:    evaluator = SnapshotEvaluator(engine_adapters)
+4559:    evaluator = SnapshotEvaluator(engine_adapters)
+4582:    evaluator = SnapshotEvaluator(engine_adapters)
+4627:    evaluator = SnapshotEvaluator(engine_adapters)
+4662:    evaluator = SnapshotEvaluator(engine_adapters)
+4753:    evaluator = SnapshotEvaluator(engine_adapters)
+4816:    evaluator = SnapshotEvaluator(adapter_mock)
+4864:    evaluator = SnapshotEvaluator(adapter_mock)
+4909:    evaluator = SnapshotEvaluator(adapter_mock)
+4937:    evaluator = SnapshotEvaluator(adapter_mock)
+4958:    evaluator = SnapshotEvaluator(adapter_mock)
+4978:    evaluator = SnapshotEvaluator(adapter_mock)
+5012:    evaluator = SnapshotEvaluator(adapter_mock)
+5039:    evaluator = SnapshotEvaluator(adapter_mock)
+5097:    evaluator = SnapshotEvaluator(adapter_mock)
+5225:def test_apply_grants_target_layer(
+5259:def test_grants_create_model_kind(
+5274:    evaluator = SnapshotEvaluator(adapter_mock)
+5291:def test_grants_target_layer(
+5299:    evaluator = SnapshotEvaluator(adapter_mock)
+5331:def test_grants_update(
+5337:    evaluator = SnapshotEvaluator(adapter_mock)
+5385:def test_grants_create_and_evaluate(
+5391:    evaluator = SnapshotEvaluator(adapter_mock)
+5441:def test_grants_materializable_strategy_migrate(
+5469:def test_grants_clone_snapshot_in_dev(
+5475:    evaluator = SnapshotEvaluator(adapter_mock)
+5500:def test_grants_evaluator_insert_without_replace_query_for_model(
+5510:    evaluator = SnapshotEvaluator(adapter_mock)
+5556:def test_grants_evaluator_insert_with_replace_query_for_model(
+5570:    evaluator = SnapshotEvaluator(adapter_mock)
+5621:def test_grants_in_production_with_dev_only_vde(
+5641:    evaluator = SnapshotEvaluator(adapter_mock)
+5680:    evaluator = SnapshotEvaluator(adapter_mock)
+5733:    evaluator = SnapshotEvaluator(adapter_mock)
+total 4
+-rw------- 1 root root 39 Nov 28 11:38 grants.bin
+.  ..  pip
+            f"`{paths}` doesn't seem to have any models... cd into the proper directory or specify the path(s) with -p."
+        )
+
+    ctx.obj = context
+
+
+@cli.command("init")
+@click.argument("engine", required=False)
+@click.option(
+    "-t",
+    "--template",
+    type=str,
+    help="Project template. Supported values: dbt, dlt, default, empty.",
+)
+@click.option(
+    "--dlt-pipeline",
+    type=str,
+[?2004hroot@021975d2fa1c:/app# tail -55 /tmp/eval-tests.log; sed -n '5250,5335p' tests/core/test_snapshot_evaluator.py; head -80 sqlmesh/core/snapshot/evaluator.py; head -155 sqlmesh/core/context.py | tail -65; ls /root/.cache/pip; find / -iname '*autopep*' -o -iname 'black*.py' -o -iname '*yapf*' 2>/dev/null | head -40
+[?2004l........................................................................ [ 46%]
+........................................................................ [ 93%]
+..........                                                               [100%]    [
+        "FULL",
+        "INCREMENTAL_BY_TIME_RANGE",
+        "SEED",
+        "MANAGED",
+        "SCD_TYPE_2",
+        "VIEW",
+    ],
+)
+def test_grants_create_model_kind(
+    model_kind_name: str,
+    adapter_mock: Mock,
+    mocker: MockerFixture,
+    make_snapshot: t.Callable[..., Snapshot],
+):
+    adapter_mock.SUPPORTS_GRANTS = True
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+
+    grants = {"select": ["user1"]}
+    model = _create_grants_test_model(
+        grants=grants, kind=model_kind_name, grants_target_layer=GrantsTargetLayer.ALL
+    )
+    snapshot = make_snapshot(model)
+
+    evaluator = SnapshotEvaluator(adapter_mock)
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    evaluator.create([snapshot], {})
+
+    sync_grants_mock.assert_called_once()
+    assert sync_grants_mock.call_args[0][1] == grants
+
+
+@pytest.mark.parametrize(
+    "target_layer",
+    [
+        GrantsTargetLayer.PHYSICAL,
+        GrantsTargetLayer.VIRTUAL,
+        GrantsTargetLayer.ALL,
+    ],
+)
+def test_grants_target_layer(
+    target_layer: GrantsTargetLayer,
+    adapter_mock: Mock,
+    mocker: MockerFixture,
+    make_snapshot: t.Callable[..., Snapshot],
+):
+    adapter_mock.SUPPORTS_GRANTS = True
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    grants = {"select": ["user1"]}
+    model = create_sql_model(
+        "test_schema.test_model",
+        parse_one("SELECT 1 as id"),
+        kind="FULL",
+        grants=grants,
+        grants_target_layer=target_layer,
+    )
+
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    evaluator.create([snapshot], {})
+    if target_layer == GrantsTargetLayer.VIRTUAL:
+        assert sync_grants_mock.call_count == 0
+    else:
+        assert sync_grants_mock.call_count == 1
+        assert sync_grants_mock.call_args[0][1] == grants
+    sync_grants_mock.reset_mock()
+    evaluator.promote([snapshot], EnvironmentNamingInfo(name="prod"))
+    if target_layer == GrantsTargetLayer.VIRTUAL:
+        assert sync_grants_mock.call_count == 1
+    elif target_layer == GrantsTargetLayer.PHYSICAL:
+        # Physical layer: no grants applied during promotion (already applied during create)
+        assert sync_grants_mock.call_count == 0
+    else:  # target_layer == GrantsTargetLayer.ALL
+        # All layers: only virtual grants applied during promotion (physical already done in create)
+        assert sync_grants_mock.call_count == 1
+
+
+def test_grants_update(
+    adapter_mock: Mock, mocker: MockerFixture, make_snapshot: t.Callable[..., Snapshot]
+):
+    adapter_mock.SUPPORTS_GRANTS = True
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+"""
+# SnapshotEvaluator
+
+A snapshot evaluator is responsible for evaluating a snapshot given some runtime arguments, e.g. start
+and end timestamps.
+
+# Evaluation
+
+Snapshot evaluation involves determining the queries necessary to evaluate a snapshot and using
+`sqlmesh.core.engine_adapter` to execute the queries. Schemas, tables, and views are created if
+they don't exist and data is inserted when applicable.
+
+A snapshot evaluator also promotes and demotes snapshots to a given environment.
+
+# Audits
+
+A snapshot evaluator can also run the audits for a snapshot's node. This is often done after a snapshot
+has been evaluated to check for data quality issues.
+
+For more information about audits, see `sqlmesh.core.audit`.
+"""
+
+from __future__ import annotations
+
+import abc
+import logging
+import typing as t
+import sys
+from collections import defaultdict
+from contextlib import contextmanager
+from functools import reduce
+
+from sqlglot import exp, select
+from sqlglot.executor import execute
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_not_exception_type
+
+from sqlmesh.core import constants as c
+from sqlmesh.core import dialect as d
+from sqlmesh.core.audit import Audit, StandaloneAudit
+from sqlmesh.core.dialect import schema_
+from sqlmesh.core.engine_adapter.shared import InsertOverwriteStrategy, DataObjectType, DataObject
+from sqlmesh.core.model.meta import GrantsTargetLayer
+from sqlmesh.core.macros import RuntimeStage
+from sqlmesh.core.model import (
+    AuditResult,
+    IncrementalUnmanagedKind,
+    Model,
+    SeedModel,
+    SCDType2ByColumnKind,
+    SCDType2ByTimeKind,
+    ViewKind,
+    CustomKind,
+)
+from sqlmesh.core.model.kind import _Incremental, DbtCustomKind
+from sqlmesh.utils import CompletionStatus, columns_to_types_all_known
+from sqlmesh.core.schema_diff import (
+    has_drop_alteration,
+    TableAlterOperation,
+    has_additive_alteration,
+)
+from sqlmesh.core.snapshot import (
+    DeployabilityIndex,
+    Intervals,
+    Snapshot,
+    SnapshotId,
+    SnapshotIdBatch,
+    SnapshotInfoLike,
+    SnapshotTableCleanupTask,
+)
+from sqlmesh.core.snapshot.execution_tracker import QueryExecutionTracker
+from sqlmesh.utils import random_id, CorrelationId, AttributeDict
+from sqlmesh.utils.concurrency import (
+    concurrent_apply_to_snapshots,
+    concurrent_apply_to_values,
+    NodeExecutionFailedError,
+)
+from sqlmesh.utils.date import TimeLike, now, time_like_to_str
+from sqlmesh.utils.errors import (
+    ConfigError,
+    DestructiveChangeError,
+)
+from sqlmesh.core.plan import Plan, PlanBuilder, SnapshotIntervals, PlanExplainer
+from sqlmesh.core.plan.definition import UserProvidedFlags
+from sqlmesh.core.reference import ReferenceGraph
+from sqlmesh.core.scheduler import Scheduler, CompletionStatus
+from sqlmesh.core.schema_loader import create_external_models_file
+from sqlmesh.core.selector import Selector, NativeSelector
+from sqlmesh.core.snapshot import (
+    DeployabilityIndex,
+    Snapshot,
+    SnapshotEvaluator,
+    SnapshotFingerprint,
+    missing_intervals,
+    to_table_mapping,
+)
+from sqlmesh.core.snapshot.definition import get_next_model_interval_start
+from sqlmesh.core.state_sync import (
+    CachingStateSync,
+    StateReader,
+    StateSync,
+    Versions,
+)
+from sqlmesh.core.janitor import cleanup_expired_views, delete_expired_snapshots
+from sqlmesh.core.table_diff import TableDiff
+from sqlmesh.core.test import (
+    ModelTextTestResult,
+    ModelTestMetadata,
+    generate_test,
+    run_tests,
+    filter_tests_by_model_names,
+    filter_tests_by_patterns,
+)
+from sqlmesh.core.user import User
+from sqlmesh.utils import CorrelationId, UniqueKeyDict, Verbosity, unique
+from sqlmesh.utils.concurrency import concurrent_apply_to_values
+from sqlmesh.utils.dag import DAG
+from sqlmesh.core.snapshot.grant_ledger import GrantRules, GrantStore, GrantView
+from sqlmesh.utils.date import (
+    TimeLike,
+    to_timestamp,
+    format_tz_datetime,
+    now_timestamp,
+    now,
+    to_datetime,
+    make_exclusive,
+)
+from sqlmesh.utils.errors import (
+    CircuitBreakerError,
+    ConfigError,
+    PlanError,
+    SQLMeshError,
+    UncategorizedPlanError,
+    LinterError,
+)
+from sqlmesh.utils.config import print_config
+from sqlmesh.utils.jinja import JinjaMacroRegistry
+from sqlmesh.utils.windows import IS_WINDOWS, fix_windows_path
+
+if t.TYPE_CHECKING:
+    import pandas as pd
+    from typing_extensions import Literal
+
+    from sqlmesh.core.engine_adapter._typing import (
+        BigframeSession,
+        DF,
+http-v2
+/usr/lib/python3/dist-packages/hgext/blackbox.py
+[1]+  Done                    pytest -q tests/core/test_snapshot_evaluator.py > /tmp/eval-tests.log 2>&1
+[?2004hroot@021975d2fa1c:/app# tail -6 /tmp/eval-tests.log; sed -n '5250,5334p' tests/core/test_snapshot_evaluator.py; grep -n 'def adapter_mock\|def make_snapshot\|def make_model' tests/{core/test_snapshot_evaluator.py,conftest.py}; grep -n 'def for_environment' sqlmesh/core/snapshot/definition.py; python - <<'PY'
+[?2004l[?2004h> import zipfile,pathlib
+[?2004l[?2004h> for f in pathlib.Path('/root/.cache/pip').rglob('*.body'):
+[?2004l[?2004h>  if zipfile.is_zipfile(f):
+[?2004l[?2004h>   names=zipfile.ZipFile(f).namelist()
+[?2004l[?2004h>   if any(n.startswith(('black/','ruff/','autopep8','yapf/')) for n in names): print(f,names[:2])
+[?2004l[?2004h> PY
+[?2004ltests/core/test_snapshot_evaluator.py: 2 warnings
+  /usr/local/lib/python3.12/site-packages/pydantic/_internal/_generate_schema.py:300: PydanticDeprecatedSince20: `json_encoders` is deprecated. See https://pydantic.dev/docs/validation/2.14/concepts/serialization/#custom-serializers for alternatives. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.14/migration/
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+154 passed, 110 warnings in 2.52s
+    [
+        "FULL",
+        "INCREMENTAL_BY_TIME_RANGE",
+        "SEED",
+        "MANAGED",
+        "SCD_TYPE_2",
+        "VIEW",
+    ],
+)
+def test_grants_create_model_kind(
+    model_kind_name: str,
+    adapter_mock: Mock,
+    mocker: MockerFixture,
+    make_snapshot: t.Callable[..., Snapshot],
+):
+    adapter_mock.SUPPORTS_GRANTS = True
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+
+    grants = {"select": ["user1"]}
+    model = _create_grants_test_model(
+        grants=grants, kind=model_kind_name, grants_target_layer=GrantsTargetLayer.ALL
+    )
+    snapshot = make_snapshot(model)
+
+    evaluator = SnapshotEvaluator(adapter_mock)
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    evaluator.create([snapshot], {})
+
+    sync_grants_mock.assert_called_once()
+    assert sync_grants_mock.call_args[0][1] == grants
+
+
+@pytest.mark.parametrize(
+    "target_layer",
+    [
+        GrantsTargetLayer.PHYSICAL,
+        GrantsTargetLayer.VIRTUAL,
+        GrantsTargetLayer.ALL,
+    ],
+)
+def test_grants_target_layer(
+    target_layer: GrantsTargetLayer,
+    adapter_mock: Mock,
+    mocker: MockerFixture,
+    make_snapshot: t.Callable[..., Snapshot],
+):
+    adapter_mock.SUPPORTS_GRANTS = True
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    grants = {"select": ["user1"]}
+    model = create_sql_model(
+        "test_schema.test_model",
+        parse_one("SELECT 1 as id"),
+        kind="FULL",
+        grants=grants,
+        grants_target_layer=target_layer,
+    )
+
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    evaluator.create([snapshot], {})
+    if target_layer == GrantsTargetLayer.VIRTUAL:
+        assert sync_grants_mock.call_count == 0
+    else:
+        assert sync_grants_mock.call_count == 1
+        assert sync_grants_mock.call_args[0][1] == grants
+    sync_grants_mock.reset_mock()
+    evaluator.promote([snapshot], EnvironmentNamingInfo(name="prod"))
+    if target_layer == GrantsTargetLayer.VIRTUAL:
+        assert sync_grants_mock.call_count == 1
+    elif target_layer == GrantsTargetLayer.PHYSICAL:
+        # Physical layer: no grants applied during promotion (already applied during create)
+        assert sync_grants_mock.call_count == 0
+    else:  # target_layer == GrantsTargetLayer.ALL
+        # All layers: only virtual grants applied during promotion (physical already done in create)
+        assert sync_grants_mock.call_count == 1
+
+
+def test_grants_update(
+    adapter_mock: Mock, mocker: MockerFixture, make_snapshot: t.Callable[..., Snapshot]
+):
+    adapter_mock.SUPPORTS_GRANTS = True
+tests/core/test_snapshot_evaluator.py:115:def adapter_mock(mocker: MockerFixture):
+tests/conftest.py:406:def make_snapshot() -> t.Callable:
+tests/conftest.py:422:def make_snapshot_on_destructive_change(make_snapshot: t.Callable) -> t.Callable:
+tests/conftest.py:468:def make_snapshot_on_additive_change(make_snapshot: t.Callable) -> t.Callable:
+287:    def for_environment(
+[?2004hroot@021975d2fa1c:/app# sed -n '104,147p' tests/core/test_snapshot_evaluator.py; sed -n '404,422p' tests/conftest.py; sed -n '284,309p' sqlmesh/core/snapshot/definition.py; tail -4 /tmp/eval-tests.log; sed -n '70,100p' sqlmesh/core/context.py; cat sqlmesh/core/snapshot/grant_ledger.py | awk 'length>100 {print NR": " $0}'
+[?2004l
+@pytest.fixture
+def date_kwargs() -> t.Dict[str, str]:
+    return {
+        "start": "2020-01-01",
+        "end": "2020-01-01",
+        "execution_time": "2020-01-01",
+    }
+
+
+@pytest.fixture
+def adapter_mock(mocker: MockerFixture):
+    def mock_exit(self, exc_type, exc_value, traceback):
+        pass
+
+    transaction_mock = mocker.Mock()
+    transaction_mock.__enter__ = mocker.Mock()
+    transaction_mock.__exit__ = mock_exit
+
+    session_mock = mocker.Mock()
+    session_mock.__enter__ = mocker.Mock()
+    session_mock.__exit__ = mock_exit
+
+    adapter_mock = mocker.Mock()
+    adapter_mock.transaction.return_value = transaction_mock
+    adapter_mock.session.return_value = session_mock
+    adapter_mock.dialect = "duckdb"
+    adapter_mock.HAS_VIEW_BINDING = False
+    adapter_mock.RESOLVE_TABLE_REFS_IN_PHYSICAL_PROPERTIES = frozenset()
+    adapter_mock.wap_supported.return_value = False
+    adapter_mock.get_data_objects.return_value = []
+    adapter_mock.with_settings.return_value = adapter_mock
+    adapter_mock.adjust_physical_properties_for_incremental.side_effect = (
+        lambda physical_properties, **kwargs: physical_properties
+    )
+    return adapter_mock
+
+
+@pytest.fixture
+def adapters(mocker: MockerFixture):
+    adapters = []
+    for i in range(3):
+        transaction_mock = mocker.Mock()
+        transaction_mock.__enter__ = mocker.Mock()
+
+@pytest.fixture
+def make_snapshot() -> t.Callable:
+    def _make_function(node: Node, version: t.Optional[str] = None, **kwargs) -> Snapshot:
+        return Snapshot.from_node(
+            node,
+            **{  # type: ignore
+                "nodes": {},
+                "ttl": "in 1 week",
+                **kwargs,
+            },
+            version=version,
+        )
+
+    return _make_function
+
+
+@pytest.fixture
+def make_snapshot_on_destructive_change(make_snapshot: t.Callable) -> t.Callable:
+    schema_name: t.Optional[str] = None
+    table: str
+
+    def for_environment(
+        self, environment_naming_info: EnvironmentNamingInfo, dialect: DialectType = None
+    ) -> str:
+        return exp.table_name(self.table_for_environment(environment_naming_info, dialect=dialect))
+
+    def table_for_environment(
+        self, environment_naming_info: EnvironmentNamingInfo, dialect: DialectType = None
+    ) -> exp.Table:
+        return exp.table_(
+            self.table_name_for_environment(environment_naming_info, dialect=dialect),
+            db=self.schema_for_environment(environment_naming_info, dialect=dialect),
+            catalog=self.catalog_for_environment(environment_naming_info, dialect=dialect),
+        )
+
+    def catalog_for_environment(
+        self, environment_naming_info: EnvironmentNamingInfo, dialect: DialectType = None
+    ) -> t.Optional[str]:
+        catalog_name: t.Optional[str] = None
+        if environment_naming_info.is_dev and environment_naming_info.suffix_target.is_catalog:
+            catalog_name = f"{self.catalog}__{environment_naming_info.name}"
+        elif environment_naming_info.catalog_name_override:
+            catalog_name = environment_naming_info.catalog_name_override
+
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+154 passed, 110 warnings in 2.52s
+from sqlmesh.core.dialect import (
+    format_model_expressions,
+    is_meta_expression,
+    normalize_model_name,
+    pandas_to_sql,
+    parse,
+    parse_one,
+)
+from sqlmesh.core.engine_adapter import EngineAdapter
+from sqlmesh.core.environment import Environment, EnvironmentNamingInfo, EnvironmentStatements
+from sqlmesh.core.loader import Loader
+from sqlmesh.core.linter.definition import AnnotatedRuleViolation, Linter
+from sqlmesh.core.linter.rules import BUILTIN_RULES
+from sqlmesh.core.macros import ExecutableOrMacro, macro
+from sqlmesh.core.metric import Metric, rewrite
+from sqlmesh.core.model import Model, update_model_schemas
+from sqlmesh.core.config.model import ModelDefaultsConfig
+from sqlmesh.core.notification_target import (
+    NotificationEvent,
+    NotificationTarget,
+    NotificationTargetManager,
+)
+from sqlmesh.core.plan import Plan, PlanBuilder, SnapshotIntervals, PlanExplainer
+from sqlmesh.core.plan.definition import UserProvidedFlags
+from sqlmesh.core.reference import ReferenceGraph
+from sqlmesh.core.scheduler import Scheduler, CompletionStatus
+from sqlmesh.core.schema_loader import create_external_models_file
+from sqlmesh.core.selector import Selector, NativeSelector
+from sqlmesh.core.snapshot import (
+    DeployabilityIndex,
+    Snapshot,
+23:     if not isinstance(value, int) or isinstance(value, bool) or (minimum is not None and value < minimum):
+67:         return min(self.recheck_after, self.retry_after << min(used - 1, self.recheck_after.bit_length()))
+101:         return next((self.lane(name) for pattern, name in self.routes if fnmatchcase(model, pattern)), None)
+104:         return isinstance(other, GrantRules) and self.lanes == other.lanes and self.routes == other.routes
+118:         return cls((GrantLane(name, **limits.dict()) for name, limits in config.lanes.items()), config.routes.items())
+152:         self._counts = dict.fromkeys(('enlisted', 'requested', 'started', 'deferred', 'applied', 'failed', 'skipped', 'abandoned', 'revived'), 0)
+158:     def enlist(self, target: str, model: str, grants: t.Mapping[str, t.Sequence[str]], now: int, kind: str = 'table', gateway: t.Optional[str] = None) -> t.Optional[GrantView]:
+180:             entry = GrantView(target, model, lane.name, GrantStage.PENDING, 0, weight, now, None, None, copied, kind, gateway)
+198:                 entry = self._entries[target] = replace(entry, stage=GrantStage.PENDING, eligible_at=entry.recheck_at, recheck_at=None)
+204:             if (limit is not None and len(started) >= limit) or (spent and spent + entry.weight > lane.allowance):
+207:             self._entries[target] = replace(entry, stage=GrantStage.SYNCING, eligible_at=None, started_at=now, used=entry.used + 1)
+225:             entry = replace(entry, stage=GrantStage.CURRENT, used=0, recheck_at=now + lane.recheck_after)
+232:             entry = replace(entry, stage=GrantStage.PENDING, eligible_at=now + lane.delay(entry.used))
+272:         return min((due for entry in self._entries.values() for due in (entry.eligible_at, entry.recheck_at) if due is not None), default=None)
+290:         rows = [[e.target, e.model, e.grants, e.kind, e.gateway, e.stage.value, e.used, e.eligible_at, e.recheck_at] for e in self.views()]
+299:         if not isinstance(data, bytes) or data[:5] != b'SMGL1' or data[5:37] != hashlib.sha256(data[37:]).digest():
+302:         for target, model, grants, kind, gateway, stage_name, used, eligible, recheck in json.loads(data[37:]):
+311:             ledger._entries[target] = GrantView(target, model, lane.name, stage, used, sum(map(len, grants.values())) or 1, eligible, None, recheck, grants, kind, gateway)
+320:     def __init__(self, rules: GrantRules, path: t.Optional[t.Union[str, os.PathLike]] = None, clock: t.Callable[[], int] = clock):
+[?2004hroot@021975d2fa1c:/app# sed -n '115,141p' tests/core/test_snapshot_evaluator.py; sed -n '406,421p' tests/conftest.py; tail -4 /tmp/eval-tests.log; sed -n '284,304p' sqlmesh/core/snapshot/definition.py; grep -n 'SnapshotInfoLike\|from sqlmesh.core.snapshot.' sqlmesh/core/snapshot/evaluator.py | head -20
+[?2004ldef adapter_mock(mocker: MockerFixture):
+    def mock_exit(self, exc_type, exc_value, traceback):
+        pass
+
+    transaction_mock = mocker.Mock()
+    transaction_mock.__enter__ = mocker.Mock()
+    transaction_mock.__exit__ = mock_exit
+
+    session_mock = mocker.Mock()
+    session_mock.__enter__ = mocker.Mock()
+    session_mock.__exit__ = mock_exit
+
+    adapter_mock = mocker.Mock()
+    adapter_mock.transaction.return_value = transaction_mock
+    adapter_mock.session.return_value = session_mock
+    adapter_mock.dialect = "duckdb"
+    adapter_mock.HAS_VIEW_BINDING = False
+    adapter_mock.RESOLVE_TABLE_REFS_IN_PHYSICAL_PROPERTIES = frozenset()
+    adapter_mock.wap_supported.return_value = False
+    adapter_mock.get_data_objects.return_value = []
+    adapter_mock.with_settings.return_value = adapter_mock
+    adapter_mock.adjust_physical_properties_for_incremental.side_effect = (
+        lambda physical_properties, **kwargs: physical_properties
+    )
+    return adapter_mock
+
+
+def make_snapshot() -> t.Callable:
+    def _make_function(node: Node, version: t.Optional[str] = None, **kwargs) -> Snapshot:
+        return Snapshot.from_node(
+            node,
+            **{  # type: ignore
+                "nodes": {},
+                "ttl": "in 1 week",
+                **kwargs,
+            },
+            version=version,
+        )
+
+    return _make_function
+
+
+@pytest.fixture
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+154 passed, 110 warnings in 2.52s
+    schema_name: t.Optional[str] = None
+    table: str
+
+    def for_environment(
+        self, environment_naming_info: EnvironmentNamingInfo, dialect: DialectType = None
+    ) -> str:
+        return exp.table_name(self.table_for_environment(environment_naming_info, dialect=dialect))
+
+    def table_for_environment(
+        self, environment_naming_info: EnvironmentNamingInfo, dialect: DialectType = None
+    ) -> exp.Table:
+        return exp.table_(
+            self.table_name_for_environment(environment_naming_info, dialect=dialect),
+            db=self.schema_for_environment(environment_naming_info, dialect=dialect),
+            catalog=self.catalog_for_environment(environment_naming_info, dialect=dialect),
+        )
+
+    def catalog_for_environment(
+        self, environment_naming_info: EnvironmentNamingInfo, dialect: DialectType = None
+    ) -> t.Optional[str]:
+        catalog_name: t.Optional[str] = None
+61:from sqlmesh.core.snapshot import (
+67:    SnapshotInfoLike,
+70:from sqlmesh.core.snapshot.execution_tracker import QueryExecutionTracker
+87:from sqlmesh.core.snapshot.grant_ledger import GrantOutcome, GrantStore
+161:    def _evaluation_strategy(self, snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> EvaluationStrategy:
+336:        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]] = None,
+399:        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]] = None,
+427:        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]] = None,
+512:        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]],
+937:        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]] = None,
+1322:        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]],
+1377:        on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]],
+1409:        snapshot: SnapshotInfoLike,
+1726:def _evaluation_strategy(snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> EvaluationStrategy:
+[?2004hroot@021975d2fa1c:/app# cat > /tmp/clean-ledger.py <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p=Path('sqlmesh/core/snapshot/grant_ledger.py');s=p.read_text();a=s.index('        for name in (target, model, kind):');b=s.index('        weight = ',a);validate=s[a:b];s=s[:a]+'''        copied = _copy_grants(target, model, grants, kind, gateway)
+[?2004l[?2004h> '''+s[b:];from textwrap import dedent,indent
+[?2004l[?2004h> s=s.replace('class GrantStage(Enum):','''def _copy_grants(
+[?2004l[?2004h>     target: str,
+[?2004l[?2004h>     model: str,
+[?2004l[?2004h>     grants: t.Mapping[str, t.Sequence[str]],
+[?2004l[?2004h>     kind: str,
+[?2004l[?2004h>     gateway: t.Optional[str],
+[?2004l[?2004h> ) -> t.Dict[str, t.List[str]]:
+[?2004l[?2004h> '''+indent(dedent(validate),'    ')+'''    return copied
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class GrantStage(Enum):''');s=s.replace('    if not isinstance(value, int) or isinstance(value, bool) or (minimum is not None and value < minimum):','''    if (
+[?2004l[?2004h>         not isinstance(value, int)
+[?2004l[?2004h>         or isinstance(value, bool)
+[?2004l[?2004h>         or (minimum is not None and value < minimum)
+[?2004l[?2004h>     ):''');s=s.replace('        return min(self.recheck_after, self.retry_after << min(used - 1, self.recheck_after.bit_length()))','''        # Shifting any further cannot increase the capped delay.
+[?2004l[?2004h>         shift = min(used - 1, self.recheck_after.bit_length())
+[?2004l[?2004h>         return min(self.recheck_after, self.retry_after << shift)''');s=s.replace('        return next((self.lane(name) for pattern, name in self.routes if fnmatchcase(model, pattern)), None)','''        for pattern, name in self.routes:
+[?2004l[?2004h>             if fnmatchcase(model, pattern):
+[?2004l[?2004h>                 return self.lane(name)
+[?2004l[?2004h>         return None''');s=s.replace('        return isinstance(other, GrantRules) and self.lanes == other.lanes and self.routes == other.routes','''        if not isinstance(other, GrantRules):
+[?2004l[?2004h>             return NotImplemented
+[?2004l[?2004h>         return self.lanes == other.lanes and self.routes == other.routes''');s=s.replace('        return cls((GrantLane(name, **limits.dict()) for name, limits in config.lanes.items()), config.routes.items())','''        lanes = (GrantLane(name, **limits.dict()) for name, limits in config.lanes.items())
+[?2004l[?2004h>         return cls(lanes, config.routes.items())''');s=s.replace("        self._counts = dict.fromkeys(('enlisted', 'requested', 'started', 'deferred', 'applied', 'failed', 'skipped', 'abandoned', 'revived'), 0)",'''        self._counts = dict.fromkeys(
+[?2004l[?2004h>             ("enlisted", "requested", "started", "deferred", "applied",
+[?2004ls[?2004h>              "failed", "skipped", "abandoned", "revived"),
+[?2004l[?2004h>             0,
+[?2004l (Gra[?2004h>         )''');s=s.replace("    def enlist(self, target: str, model: str, grants: t.Mapping[str, t.Sequence[str]], now: int, kind: str = 'table', gateway: t.Optional[str] = None) -> t.Optional[GrantView]:",'''    def enlist(
+[?2004l
+       [?2004h>         self,
+[?2004l[?2004h>         target: str,
+[?2004l[?2004h>         model: str,
+[?2004l[?2004h>         grants: t.Mapping[str, t.Sequence[str]],
+[?2004l[?2004h>         now: int,
+[?2004l[?2004h>         kind: str = "table",
+[?2004l[?2004h>         gateway: t.Optional[str] = None,
+[?2004l[?2004h>     ) -> t.Optional[GrantView]:''');s=s.replace('entry = GrantView(target, model, lane.name, GrantStage.PENDING, 0, weight, now, None, None, copied, kind, gateway)','''entry = GrantView(
+[?2004l[?2004h>                 target=target, model=model, lane=lane.name, stage=GrantStage.PENDING, used=0,
+[?2004l[?2004h>                 weight=weight, eligible_at=now, started_at=None, recheck_at=None,
+[?2004l[?2004h>                 grants=copied, kind=kind, gateway=gateway,
+[?2004l[?2004h>             )''');s=s.replace('entry = self._entries[target] = replace(entry, stage=GrantStage.PENDING, eligible_at=entry.recheck_at, recheck_at=None)','''entry = self._entries[target] = replace(
+[?2004l[?2004h>                     entry, stage=GrantStage.PENDING, eligible_at=entry.recheck_at, recheck_at=None
+[?2004l[?2004h>                 )''');s=s.replace('            if (limit is not None and len(started) >= limit) or (spent and spent + entry.weight > lane.allowance):','''            window_full = spent > 0 and spent + entry.weight > lane.allowance
+[?2004l[?2004h>             if window_full or (limit is not None and len(started) >= limit):''');s=s.replace('replace(entry, stage=GrantStage.SYNCING, eligible_at=None, started_at=now, used=entry.used + 1)','''replace(
+[?2004l[?2004h>                 entry, stage=GrantStage.SYNCING, eligible_at=None, started_at=now, used=entry.used + 1
+[?2004l[?2004h>             )''');s=s.replace('replace(entry, stage=GrantStage.CURRENT, used=0, recheck_at=now + lane.recheck_after)','''replace(
+[?2004l[?2004h>                 entry, stage=GrantStage.CURRENT, used=0, recheck_at=now + lane.recheck_after
+[?2004l[?2004h>             )''');s=s.replace('replace(entry, stage=GrantStage.PENDING, eligible_at=now + lane.delay(entry.used))','''replace(
+[?2004l[?2004h>                 entry, stage=GrantStage.PENDING, eligible_at=now + lane.delay(entry.used)
+[?2004l[?2004h>             )''');s=s.replace('        return min((due for entry in self._entries.values() for due in (entry.eligible_at, entry.recheck_at) if due is not None), default=None)','''        instants = (
+[?2004l[?2004h>             due
+[?2004l[?2004h>             for entry in self._entries.values()
+[?2004l[?2004h>             for due in (entry.eligible_at, entry.recheck_at)
+[?2004l[?2004h>             if due is not None
+[?2004l[?2004h>         )
+[?2004l[?2004h>         return min(instants, default=None)''');s=s.replace('        rows = [[e.target, e.model, e.grants, e.kind, e.gateway, e.stage.value, e.used, e.eligible_at, e.recheck_at] for e in self.views()]','''        # Only entry state survives pickup. In particular, lane names and window
+[?2004l[?2004h>         # usage belong to the running configuration, not to the file.
+[?2004l[?2004h>         rows = [
+[?2004l[?2004h>             [e.target, e.model, e.grants, e.kind, e.gateway, e.stage.value,
+[?2004l[?2004h>              e.used, e.eligible_at, e.recheck_at]
+[?2004l[?2004h>             for _, e in sorted(self._entries.items())
+[?2004l[?2004h>         ]''');a=s.index('        if not isinstance(data, bytes)');b=s.index('            if stage is GrantStage.SYNCING:',a);s=s[:a]+'''        if not isinstance(data, bytes) or not data.startswith(b"SMGL1"):
+[?2004l[?2004h>             raise ValueError("Invalid grant ledger header")
+[?2004l[?2004h>         payload = data[37:]
+[?2004l[?2004h>         if hashlib.sha256(payload).digest() != data[5:37]:
+[?2004l[?2004h>             raise ValueError("Invalid grant ledger checksum")
+[?2004l[?2004h>         rows = json.loads(payload)
+[?2004l[?2004h>         if not isinstance(rows, list) or json.dumps(rows, separators=(",", ":")).encode() != payload:
+[?2004l[?2004h>             raise ValueError("Invalid grant ledger encoding")
+[?2004l[?2004h>         ledger = cls(rules)
+[?2004l[?2004h>         previous = ""
+[?2004l[?2004h>         for row in rows:
+[?2004l[?2004h>             if not isinstance(row, list) or len(row) != 9:
+[?2004l[?2004h>                 raise ValueError("Invalid grant ledger record")
+[?2004l[?2004h>             target, model, grants, kind, gateway, stage_name, used, eligible, recheck = row
+[?2004l[?2004h>             grants = _copy_grants(target, model, grants, kind, gateway)
+[?2004l[?2004h>             stage = GrantStage(stage_name)
+[?2004l[?2004h>             _integer(used, int(stage in (GrantStage.SYNCING, GrantStage.ABANDONED)))
+[?2004l[?2004h>             if target <= previous or (stage is GrantStage.CURRENT and used != 0):
+[?2004l[?2004h>                 raise ValueError("Invalid grant ledger record")
+[?2004l[?2004h>             previous = target
+[?2004l[?2004h>             for instant, expected_stage in ((eligible, GrantStage.PENDING), (recheck, GrantStage.CURRENT)):
+[?2004l[?2004h>                 if stage is expected_stage:
+[?2004l[?2004h>                     _integer(instant)
+[?2004l[?2004h>                 elif instant is not None:
+[?2004l[?2004h>                     raise ValueError("Unexpected grant ledger timestamp")
+[?2004l[?2004h> 
+[?2004l[?2004h>             lane = rules.lane_for(model)
+[?2004l[?2004h>             if lane is None:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h> '''+s[b:];s=s.replace('ledger._entries[target] = GrantView(target, model, lane.name, stage, used, sum(map(len, grants.values())) or 1, eligible, None, recheck, grants, kind, gateway)','''ledger._entries[target] = GrantView(
+[?2004l[?2004h>                 target=target, model=model, lane=lane.name, stage=stage, used=used,
+[?2004l[?2004h>                 weight=sum(map(len, grants.values())) or 1, eligible_at=eligible,
+[?2004l[?2004h>                 started_at=None, recheck_at=recheck, grants=grants, kind=kind, gateway=gateway,
+[?2004l[?2004h>             )''');s=s.replace('    def __init__(self, rules: GrantRules, path: t.Optional[t.Union[str, os.PathLike]] = None, clock: t.Callable[[], int] = clock):','''    def __init__(
+[?2004l[?2004h>         self,
+[?2004l[?2004h>         rules: GrantRules,
+[?2004l[?2004h>         path: t.Optional[t.Union[str, os.PathLike]] = None,
+[?2004l[?2004h>         clock: t.Callable[[], int] = clock,
+[?2004l[?2004h>     ):''');a=s.index('                with NamedTemporaryFile(');b=s.index('\n\n',a);s=s[:a]+'''                f = NamedTemporaryFile(dir=self.path.parent, delete=False)
+[?2004l[?2004h>                 try:
+[?2004l[?2004h>                     with f:
+[?2004l[?2004h>                         f.write(self.ledger.write())
+[?2004l[?2004h>                     os.replace(f.name, self.path)
+[?2004l[?2004h>                 finally:
+[?2004l[?2004h>                     Path(f.name).unlink(missing_ok=True)'''+s[b:];s=s.replace("'",'"');p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@021975d2fa1c:/app# python /tmp/clean-ledger.py
+[?2004l[?2004hroot@021975d2fa1c:/app# python -m py_compile sqlmesh/core/snapshot/grant_ledger.py; grep -n 'grant_ledger import\|^from sqlmesh.core.snapshot.' sqlmesh/core/context.py; grep -n 'read_bytes\|read.*checksum' sqlmesh/core/snapshot/grant_ledger.py; git diff --check
+[?2004l98:from sqlmesh.core.snapshot import (
+106:from sqlmesh.core.snapshot.definition import get_next_model_interval_start
+127:from sqlmesh.core.snapshot.grant_ledger import GrantRules, GrantStore, GrantView
+426:                        self._ledger = GrantLedger.read(self.path.read_bytes(), self.rules, now)
+[?2004hroot@021975d2fa1c:/app# cat > /tmp/grant-smoke.py <<'PY'
+[?2004l[?2004h> from tempfile import TemporaryDirectory
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> from unittest import mock
+[?2004l[?2004h> from tests.core.test_snapshot_evaluator import adapter_mock, create_sql_model, parse_one, SnapshotChangeCategory, SnapshotEvaluator, EnvironmentNamingInfo
+[?2004l[?2004h> from tests.conftest import make_snapshot
+[?2004l[?2004h> from sqlmesh.core.snapshot.grant_ledger import *
+[?2004l[?2004h> 
+[?2004l[?2004h> adapter = adapter_mock.__wrapped__(mock)
+[?2004l[?2004h> adapter.SUPPORTS_GRANTS = True
+[?2004l[?2004h> rules = GrantRules([GrantLane('one', tries=1)], [('*','one')])
+[?2004l[?2004h> with TemporaryDirectory() as tmp:
+[?2004l[?2004h>     store = GrantStore(rules, Path(tmp) / 'ledger', lambda: 100)
+[?2004l[?2004h>     ev = SnapshotEvaluator({'test': adapter}, grant_store=store)
+[?2004l[?2004h>     adapter.sync_grants_config.side_effect = RuntimeError('role missing')
+[?2004l[?2004h>     model = create_sql_model('test_schema.test_model', parse_one('SELECT 1 as id'), kind='FULL', grants={'select':['role']}, grants_target_layer='all')
+[?2004l[?2004h>     snapshot = make_snapshot.__wrapped__()(model)
+[?2004l[?2004h>     snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+[?2004l[?2004h>     with mock.patch('sqlmesh.core.console.get_console') as console:
+[?2004l[?2004h>         ev.create([snapshot], {})
+[?2004l[?2004h>         ev.promote([snapshot], EnvironmentNamingInfo(name='prod'))
+[?2004l[?2004h>         assert console.return_value.log_warning.call_count == 2
+[?2004l[?2004h>     entries = store.views()
+[?2004l[?2004h>     assert len(entries) == 2 and all(e.is_closed and e.used == 1 and e.gateway == 'test' for e in entries)
+[?2004l[?2004h>     other = GrantStore(rules, store.path, lambda:110)
+[?2004l[?2004h>     assert entries == other.views()
+[?2004l[?2004h>     for e in entries:
+[?2004l[?2004h>         assert other.revive(e.target)
+[?2004l[?2004h>     adapter.sync_grants_config.side_effect = None
+[?2004l[?2004h>     targets = SnapshotEvaluator({'test':adapter}, grant_store=other, max_syncs=1).sync_grants()
+[?2004l[?2004h>     assert targets == [entries[0].target] and other.ledger.tries_left(targets[0]) == 1
+[?2004l[?2004h> l=GrantLedger(GrantRules([GrantLane('l', allowance=2, window=10)], [('*','l')]))
+[?2004l[?2004h> for n,grants in [('Z',{}), ('A',{'p':['1','2','3']})]: l.enlist(n,'m',grants,-5)
+[?2004l[?2004h> assert l.select(-1)==['A'] and l.allowance_left('l',-5)==0
+[?2004l[?2004h> l.forget('A')
+[?2004l[?2004h> assert l.select(-1)==[] and l.select(0)==['Z']
+[?2004l[?2004h> b=l.write()
+[?2004l[?2004h> for i in range(len(b)):
+[?2004l[?2004h>     try: GrantLedger.read(b[:i]+bytes([b[i]^1])+b[i+1:],rules,0)
+[?2004l[?2004h>     except ValueError: pass
+[?2004l[?2004h>     else: raise AssertionError(i)
+[?2004l[?2004h> print('smoke checks passed')
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@021975d2fa1c:/app# PYTHONPATH=/app python /tmp/grant-smoke.py >/tmp/grant-smoke.log 2>&1; tail -16 /tmp/grant-smoke.log
+[?2004l    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1198, in _execute_mock_call
+    raise effect
+  File "/app/sqlmesh/core/snapshot/evaluator.py", line 193, in sync_grants
+    adapter.sync_grants_config(
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1139, in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1143, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1198, in _execute_mock_call
+    raise effect
+RuntimeError: role missing
+smoke checks passed
+[?2004hroot@021975d2fa1c:/app# tail -18 /tmp/grant-smoke.log; git diff -U1 sqlmesh/core/snapshot/evaluator.py | tail -105; grep -n 'analytics\|def cli_analytics' sqlmesh/core/analytics/__init__.py; git status --short
+[?2004l           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1143, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1198, in _execute_mock_call
+    raise effect
+  File "/app/sqlmesh/core/snapshot/evaluator.py", line 193, in sync_grants
+    adapter.sync_grants_config(
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1139, in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1143, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1198, in _execute_mock_call
+    raise effect
+RuntimeError: role missing
+smoke checks passed
++        return strategy
++
++    def _enlist_grants(self, adapter: EngineAdapter, target: str, model: Model, kind: DataObjectType) -> bool:
++        store = self.grant_store
++        assert store is not None and model.grants is not None
++        gateway = next(name for name, candidate in self.adapters.items() if candidate is adapter)
++        with store.lock:
++            if store.ledger.enlist(target, model.name, model.grants, store.clock(), kind.value, gateway) is None:
++                return False
++            self.sync_grants()
++            return True
++
++    def sync_grants(self) -> t.List[str]:
++        from sqlmesh.core.console import get_console
++
++        store = self.grant_store
++        if store is None:
++            return []
++        with store.lock:
++            store.save()
++            ledger = store.ledger
++            targets = ledger.select(store.clock(), limit=self.max_syncs)
++            store.save()
++            abandoned = []
++            for target in targets:
++                entry = ledger.view(target)
++                try:
++                    adapter = self.get_adapter(entry.gateway)
++                    adapter.sync_grants_config(
++                        exp.to_table(target, dialect=adapter.dialect), entry.grants, DataObjectType(entry.kind)
++                    )
++                except Exception:
++                    logger.warning("Failed to sync grants on %s", target, exc_info=True)
++                    outcome = GrantOutcome.FAILED
++                else:
++                    outcome = GrantOutcome.APPLIED
++                result = ledger.settle(target, outcome, store.clock())
++                if result.is_closed:
++                    abandoned.append(result)
++            store.save()
++            for result in abandoned:
++                get_console().log_warning(f"Grants on '{result.target}' were abandoned after {result.used} tries.")
++            return targets
++
+     def evaluate(
+@@ -695,2 +754,4 @@ class SnapshotEvaluator:
+             self.selected_gateway,
++            grant_store=self.grant_store,
++            max_syncs=self.max_syncs,
+         )
+@@ -773,3 +834,3 @@ class SnapshotEvaluator:
+ 
+-        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
++        evaluation_strategy = self._evaluation_strategy(snapshot, adapter)
+         evaluation_strategy.run_pre_statements(
+@@ -900,3 +961,3 @@ class SnapshotEvaluator:
+ 
+-        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
++        evaluation_strategy = self._evaluation_strategy(snapshot, adapter)
+         evaluation_strategy.run_pre_statements(
+@@ -976,3 +1037,3 @@ class SnapshotEvaluator:
+         adapter = self.get_adapter(model.gateway)
+-        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
++        evaluation_strategy = self._evaluation_strategy(snapshot, adapter)
+         is_snapshot_deployable = deployability_index.is_deployable(snapshot)
+@@ -1148,3 +1209,3 @@ class SnapshotEvaluator:
+ 
+-        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
++        evaluation_strategy = self._evaluation_strategy(snapshot, adapter)
+         evaluation_strategy.run_pre_statements(
+@@ -1234,3 +1295,3 @@ class SnapshotEvaluator:
+         try:
+-            evaluation_strategy = _evaluation_strategy(snapshot, adapter)
++            evaluation_strategy = self._evaluation_strategy(snapshot, adapter)
+             logger.info(
+@@ -1293,3 +1354,3 @@ class SnapshotEvaluator:
+         ):
+-            _evaluation_strategy(snapshot, adapter).promote(
++            self._evaluation_strategy(snapshot, adapter).promote(
+                 table_name=table_name,
+@@ -1340,3 +1401,3 @@ class SnapshotEvaluator:
+         ):
+-            _evaluation_strategy(snapshot, adapter).demote(view_name)
++            self._evaluation_strategy(snapshot, adapter).demote(view_name)
+ 
+@@ -1358,3 +1419,3 @@ class SnapshotEvaluator:
+ 
+-        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
++        evaluation_strategy = self._evaluation_strategy(snapshot, adapter)
+         for is_table_deployable, table_name in table_names:
+@@ -1502,3 +1563,3 @@ class SnapshotEvaluator:
+         adapter = self.get_adapter(snapshot.model.gateway)
+-        evaluation_strategy = _evaluation_strategy(snapshot, adapter)
++        evaluation_strategy = self._evaluation_strategy(snapshot, adapter)
+ 
+@@ -1715,2 +1776,4 @@ def _evaluation_strategy(snapshot: SnapshotInfoLike, adapter: EngineAdapter) ->
+ class EvaluationStrategy(abc.ABC):
++    enlist_grants: t.Optional[t.Callable[[EngineAdapter, str, Model, DataObjectType], bool]] = None
++
+     def __init__(self, adapter: EngineAdapter):
+@@ -1907,2 +1970,4 @@ class EvaluationStrategy(abc.ABC):
+             logger.info(f"Applying grants for model {model.name} to table {table_name}")
++            if self.enlist_grants and self.enlist_grants(self.adapter, table_name, model, model_grants_table_type):
++                return
+             self.adapter.sync_grants_config(
+8:from sqlmesh.core.analytics.collector import AnalyticsCollector
+9:from sqlmesh.core.analytics.dispatcher import AsyncEventDispatcher, NoopEventDispatcher
+39:def disable_analytics() -> None:
+45:def cli_analytics(func: t.Callable[_P, _T]) -> t.Callable[_P, _T]:
+87:def python_api_analytics(func: t.Callable[_P, _T]) -> t.Callable[_P, _T]:
+ [31mM[m sqlmesh/cli/main.py
+ [31mM[m sqlmesh/core/config/__init__.py
+ [31mM[m sqlmesh/core/config/root.py
+ [31mM[m sqlmesh/core/context.py
+ [31mM[m sqlmesh/core/snapshot/evaluator.py
+[31m??[m sqlmesh/core/config/grant_sync.py
+[31m??[m sqlmesh/core/snapshot/grant_ledger.py
+[?2004hroot@021975d2fa1c:/app# tail -10 /tmp/grant-smoke.log; grep -R -n 'SnapshotEvaluator.*assert_called\|snapshot_evaluator.*assert_called_once_with' tests | head -15; cat sqlmesh/core/snapshot/grant_ledger.py | sed -n '330,405p'; grep -nE 'fingerprint|dict\(' sqlmesh/core/config/root.py | tail -20
+[?2004l  File "/usr/local/lib/python3.12/unittest/mock.py", line 1139, in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1143, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/unittest/mock.py", line 1198, in _execute_mock_call
+    raise effect
+RuntimeError: role missing
+smoke checks passed
+grep: tests/fixtures/dbt/sushi_test/dbt_packages/customers/customers: No such file or directory
+grep: tests/fixtures/dbt/sushi_test/packages/customers/customers: No such file or directory
+        for entry in self._entries.values():
+            counts[entry.stage.value] += 1
+        return counts
+
+    def tallies(self) -> t.Dict[str, int]:
+        return self._counts.copy()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, target: object) -> bool:
+        return isinstance(target, str) and target in self._entries
+
+    def write(self) -> bytes:
+        # Only entry state survives pickup. In particular, lane names and window
+        # usage belong to the running configuration, not to the file.
+        rows = [
+            [e.target, e.model, e.grants, e.kind, e.gateway, e.stage.value,
+             e.used, e.eligible_at, e.recheck_at]
+            for _, e in sorted(self._entries.items())
+        ]
+        payload = json.dumps(rows, separators=(",", ":")).encode()
+        return b"SMGL1" + hashlib.sha256(payload).digest() + payload
+
+    @classmethod
+    def read(cls, data: bytes, rules: GrantRules, now: int) -> GrantLedger:
+        _integer(now)
+        if not isinstance(rules, GrantRules):
+            raise ValueError("Expected GrantRules")
+        if not isinstance(data, bytes) or not data.startswith(b"SMGL1"):
+            raise ValueError("Invalid grant ledger header")
+        payload = data[37:]
+        if hashlib.sha256(payload).digest() != data[5:37]:
+            raise ValueError("Invalid grant ledger checksum")
+        rows = json.loads(payload)
+        if not isinstance(rows, list) or json.dumps(rows, separators=(",", ":")).encode() != payload:
+            raise ValueError("Invalid grant ledger encoding")
+        ledger = cls(rules)
+        previous = ""
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 9:
+                raise ValueError("Invalid grant ledger record")
+            target, model, grants, kind, gateway, stage_name, used, eligible, recheck = row
+            grants = _copy_grants(target, model, grants, kind, gateway)
+            stage = GrantStage(stage_name)
+            _integer(used, int(stage in (GrantStage.SYNCING, GrantStage.ABANDONED)))
+            if target <= previous or (stage is GrantStage.CURRENT and used != 0):
+                raise ValueError("Invalid grant ledger record")
+            previous = target
+            for instant, expected_stage in ((eligible, GrantStage.PENDING), (recheck, GrantStage.CURRENT)):
+                if stage is expected_stage:
+                    _integer(instant)
+                elif instant is not None:
+                    raise ValueError("Unexpected grant ledger timestamp")
+
+            lane = rules.lane_for(model)
+            if lane is None:
+                continue
+            if stage is GrantStage.SYNCING:
+                stage, eligible = GrantStage.PENDING, now
+            if stage is GrantStage.PENDING and used >= lane.tries:
+                stage, eligible = GrantStage.ABANDONED, None
+            ledger._entries[target] = GrantView(
+                target=target, model=model, lane=lane.name, stage=stage, used=used,
+                weight=sum(map(len, grants.values())) or 1, eligible_at=eligible,
+                started_at=None, recheck_at=recheck, grants=grants, kind=kind, gateway=gateway,
+            )
+        return ledger
+
+
+def clock() -> int:
+    return time.time_ns() // 1000000
+
+
+class GrantStore:
+    def __init__(
+64:def gateways_ensure_dict(value: t.Dict[str, t.Any]) -> t.Dict[str, t.Any]:
+76:def validate_regex_key_dict(value: t.Dict[str | re.Pattern, t.Any]) -> t.Dict[re.Pattern, t.Any]:
+85:    from the pickle (e.g. ``Config.fingerprint``) change run-to-run, which silently
+86:    invalidates on-disk caches keyed by the fingerprint. Sorting set members into a
+386:    def fingerprint(self) -> str:
+389:                pickle.dumps(_canonicalize(self.dict(exclude={"loader", "notification_targets"})))
+[?2004hroot@021975d2fa1c:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p=Path('sqlmesh/core/context.py');s=p.read_text();line='from sqlmesh.core.snapshot.grant_ledger import GrantRules, GrantStore, GrantView\n';s=s.replace(line,'').replace('from sqlmesh.core.snapshot.definition import get_next_model_interval_start\n','from sqlmesh.core.snapshot.definition import get_next_model_interval_start\n'+line);s=s.replace('                    self.path / config.path if config.path is not None else self.cache_dir / "grant_ledger",','''                    self.path / config.path
+[?2004l[?2004h>                     if config.path is not None
+[?2004l[?2004h>                     else self.cache_dir / "grant_ledger",''');p.write_text(s)
+[?2004l[?2004h> p=Path('sqlmesh/core/snapshot/evaluator.py');s=p.read_text();line='from sqlmesh.core.snapshot.grant_ledger import GrantOutcome, GrantStore\n';s=s.replace(line,'').replace('from sqlmesh.core.snapshot.execution_tracker import QueryExecutionTracker\n','from sqlmesh.core.snapshot.execution_tracker import QueryExecutionTracker\n'+line);s=s.replace('    def _evaluation_strategy(self, snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> EvaluationStrategy:', '''    def _evaluation_strategy(
+[?2004l[?2004h>         self, snapshot: SnapshotInfoLike, adapter: EngineAdapter
+[?2004l[?2004h>     ) -> EvaluationStrategy:''');s=s.replace('    def _enlist_grants(self, adapter: EngineAdapter, target: str, model: Model, kind: DataObjectType) -> bool:', '''    def _enlist_grants(
+[?2004l[?2004h>         self, adapter: EngineAdapter, target: str, model: Model, kind: DataObjectType
+[?2004l[?2004h>     ) -> bool:
+[?2004l[?2004h>         """Return False for uncovered targets so the strategy applies grants directly."""''');s=s.replace('            if store.ledger.enlist(target, model.name, model.grants, store.clock(), kind.value, gateway) is None:', '''            entry = store.ledger.enlist(
+[?2004l[?2004h>                 target, model.name, model.grants, store.clock(), kind=kind.value, gateway=gateway
+[?2004l[?2004h>             )
+[?2004l[?2004h>             if entry is None:''');s=s.replace('        from sqlmesh.core.console import get_console\n\n        store =', '''        """Start one bounded round and persist its outcomes before notifying operators."""
+[?2004l[?2004h>         from sqlmesh.core.console import get_console
+[?2004l[?2004h> 
+[?2004l[?2004h>         store =''');s=s.replace('                        exp.to_table(target, dialect=adapter.dialect), entry.grants, DataObjectType(entry.kind)','''                        exp.to_table(target, dialect=adapter.dialect),
+[?2004l[?2004h>                         entry.grants,
+[?2004l[?2004h>                         DataObjectType(entry.kind),''');s=s.replace('                get_console().log_warning(f"Grants on \'{result.target}\' were abandoned after {result.used} tries.")','''                get_console().log_warning(
+[?2004l[?2004h>                     f"Grants on '{result.target}' were abandoned after {result.used} tries."
+[?2004l[?2004h>                 )''');s=s.replace('            if self.enlist_grants and self.enlist_grants(self.adapter, table_name, model, model_grants_table_type):','''            if self.enlist_grants and self.enlist_grants(
+[?2004l[?2004h>                 self.adapter, table_name, model, model_grants_table_type
+[?2004l[?2004h>             ):''');p.write_text(s)
+[?2004l[?2004h> p=Path('sqlmesh/cli/main.py');s=p.read_text().replace('    # Unlike the other commands above, lint can scope its own load for multi-project contexts.', '    # Lint scopes its own load; the grants command needs only the configuration.');s=s.replace('        click.echo(f"Grant syncs of \'{revive}\' will resume." if obj.revive_grants(revive) else f"\'{revive}\' is not abandoned.")','''        click.echo(
+[?2004l[?2004h>             f"Grant syncs of '{revive}' will resume."
+[?2004l[?2004h>             if obj.revive_grants(revive)
+[?2004l[?2004h>             else f"'{revive}' is not abandoned."
+[?2004l[?2004h>         )''');s=s.replace('        click.echo(f"Forgot \'{forget}\'." if obj.forget_grants(forget) else f"\'{forget}\' has no grant ledger entry.")','''        click.echo(
+[?2004l[?2004h>             f"Forgot '{forget}'."
+[?2004l[?2004h>             if obj.forget_grants(forget)
+[?2004l[?2004h>             else f"'{forget}' has no grant ledger entry."
+[?2004l[?2004h>         )''');s=s.replace('            click.echo(f"{entry.target}: {entry.stage.value} ({entry.used} of {tries} tries used, lane {entry.lane})")','''            click.echo(
+[?2004l[?2004h>                 f"{entry.target}: {entry.stage.value} "
+[?2004l[?2004h>                 f"({entry.used} of {tries} tries used, lane {entry.lane})"
+[?2004l[?2004h>             )''');p.write_text(s)
+[?2004l[?2004h> p=Path('sqlmesh/core/snapshot/grant_ledger.py');s=p.read_text().replace('class GrantLedger:\n', '''_FILE_MAGIC = b"SMGL1"
+[?2004l[?2004h> _CHECKSUM_SIZE = hashlib.sha256().digest_size
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class GrantLedger:
+[?2004l[?2004h> ''').replace('return b"SMGL1" +','return _FILE_MAGIC +').replace('data.startswith(b"SMGL1")','data.startswith(_FILE_MAGIC)').replace('        payload = data[37:]\n        if hashlib.sha256(payload).digest() != data[5:37]:','''        offset = len(_FILE_MAGIC) + _CHECKSUM_SIZE
+[?2004l[?2004h>         payload = data[offset:]
+[?2004l[?2004h>         if hashlib.sha256(payload).digest() != data[len(_FILE_MAGIC):offset]:''').replace('        rows = json.loads(payload)','''        try:
+[?2004l[?2004h>             rows = json.loads(payload)
+[?2004l[?2004h>         except RecursionError as ex:
+[?2004l[?2004h>             raise ValueError("Invalid grant ledger nesting") from ex''');p.write_text(s)
+[?2004l[?2004h> p=Path('sqlmesh/core/config/grant_sync.py');p.write_text(p.read_text().replace("'lanes', mode='before'", '"lanes", mode="before"'))
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@021975d2fa1c:/app# git diff --check; pytest -q tests/core/test_snapshot_evaluator.py >/tmp/eval-final.log 2>&1 && PYTHONPATH=/app python /tmp/grant-smoke.py >/tmp/smoke-final.log 2>&1; tail -1 /tmp/eval-final.log; tail -1 /tmp/smoke-final.log
+[?2004l154 passed, 110 warnings in 2.47s
+smoke checks passed
+[?2004hroot@021975d2fa1c:/app# tail -2 /tmp/eval-final.log; tail -1 /tmp/smoke-final.log; git status --short; git diff --check
+[?2004l-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+154 passed, 110 warnings in 2.47s
+smoke checks passed
+ [31mM[m sqlmesh/cli/main.py
+ [31mM[m sqlmesh/core/config/__init__.py
+ [31mM[m sqlmesh/core/config/root.py
+ [31mM[m sqlmesh/core/context.py
+ [31mM[m sqlmesh/core/snapshot/evaluator.py
+[31m??[m sqlmesh/core/config/grant_sync.py
+[31m??[m sqlmesh/core/snapshot/grant_ledger.py
+[?2004hroot@021975d2fa1c:/app# 

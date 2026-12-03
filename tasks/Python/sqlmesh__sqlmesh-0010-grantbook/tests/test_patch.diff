@@ -1,0 +1,3039 @@
+diff --git a/tests/core/grant_ledger/__init__.py b/tests/core/grant_ledger/__init__.py
+new file mode 100644
+index 00000000..e69de29b
+diff --git a/tests/core/grant_ledger/support.py b/tests/core/grant_ledger/support.py
+new file mode 100644
+index 00000000..242ce7f8
+--- /dev/null
++++ b/tests/core/grant_ledger/support.py
+@@ -0,0 +1,90 @@
++"""Helpers shared by the grant ledger tests."""
++
++import textwrap
++from pathlib import Path
++
++from sqlmesh.core.snapshot.grant_ledger import GrantLane, GrantLedger, GrantOutcome, GrantRules
++
++APPLIED = GrantOutcome.APPLIED
++FAILED = GrantOutcome.FAILED
++SKIPPED = GrantOutcome.SKIPPED
++
++GRANTS = {"select": ["reader"]}
++
++
++def make_lane(
++    name="p",
++    tries=3,
++    retry_after=1000,
++    recheck_after=100000,
++    allowance=100,
++    window=10000,
++):
++    return GrantLane(
++        name,
++        tries=tries,
++        retry_after=retry_after,
++        recheck_after=recheck_after,
++        allowance=allowance,
++        window=window,
++    )
++
++
++def make_rules(pattern="*", **limits):
++    return GrantRules((make_lane(**limits),), ((pattern, "p"),))
++
++
++def make_ledger(**limits):
++    return GrantLedger(make_rules(**limits))
++
++
++def enlist(ledger, target, now=0, grants=None, model=None, **kwargs):
++    """Enlist `target` for the model of the same name unless another is given."""
++    return ledger.enlist(
++        target, model if model is not None else target, dict(grants or GRANTS), now, **kwargs
++    )
++
++
++def enlisted(*targets, now=0, **limits):
++    ledger = make_ledger(**limits)
++    for target in targets or ("t",):
++        enlist(ledger, target, now)
++    return ledger
++
++
++def fail_once(ledger, target, now):
++    assert target in ledger.select(now)
++    return ledger.settle(target, FAILED, now)
++
++
++def apply_once(ledger, target, now):
++    assert target in ledger.select(now)
++    return ledger.settle(target, APPLIED, now)
++
++
++def picked_up(ledger, rules=None, now=0):
++    return GrantLedger.read(ledger.write(), rules if rules is not None else make_rules(), now)
++
++
++def write_project(path: Path, grant_sync: str = "") -> Path:
++    """A small duckdb project with one model; `grant_sync` is the YAML body of `grant_sync`."""
++    (path / "models").mkdir(parents=True, exist_ok=True)
++    (path / "models" / "report.sql").write_text(
++        "MODEL (name mart.report, kind FULL);\nSELECT 1 AS id\n"
++    )
++    config = textwrap.dedent(
++        f"""\
++        gateways:
++          local:
++            connection:
++              type: duckdb
++              database: {path.as_posix()}/db.duckdb
++        default_gateway: local
++        model_defaults:
++          dialect: duckdb
++        """
++    )
++    if grant_sync:
++        config += "grant_sync:\n" + textwrap.indent(textwrap.dedent(grant_sync), "  ")
++    (path / "config.yaml").write_text(config)
++    return path
+diff --git a/tests/core/grant_ledger/test_allowance.py b/tests/core/grant_ledger/test_allowance.py
+new file mode 100644
+index 00000000..4a9e8b04
+--- /dev/null
++++ b/tests/core/grant_ledger/test_allowance.py
+@@ -0,0 +1,182 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantLedger, GrantLane, GrantRules, GrantStage
++
++from .support import FAILED, APPLIED, SKIPPED, enlist, enlisted, make_ledger
++
++
++def weighted(*pairs, **limits):
++    # (target, number of grantees) pairs, each enlisted with one privilege
++    ledger = make_ledger(**limits)
++    for target, grantees in pairs:
++        enlist(ledger, target, 0, grants={"select": [f"r{i}" for i in range(grantees)]})
++    return ledger
++
++
++def test_a_lane_starts_no_more_than_its_allowance_in_a_window():
++    ledger = enlisted("a", "b", "c", allowance=2, window=1000)
++    assert ledger.select(0) == ["a", "b"]
++    assert ledger.view("c").stage is GrantStage.PENDING
++
++
++def test_a_target_left_out_by_the_allowance_counts_one_deferred():
++    ledger = enlisted("a", "b", "c", allowance=2, window=1000)
++    ledger.select(0)
++    assert ledger.tallies()["deferred"] == 1
++
++
++def test_a_target_left_out_by_the_allowance_uses_no_try():
++    ledger = enlisted("a", "b", allowance=1, window=1000)
++    ledger.select(0)
++    assert ledger.view("b").used == 0
++    assert ledger.view("b").eligible_at == 0
++
++
++def test_the_allowance_is_shared_by_calls_in_one_window():
++    ledger = enlisted("a", "b", allowance=1, window=1000)
++    assert ledger.select(0) == ["a"]
++    assert len(ledger.select(999)) == 0
++
++
++def test_a_new_window_starts_with_nothing_counted():
++    ledger = enlisted("a", "b", allowance=1, window=1000)
++    ledger.select(0)
++    assert ledger.select(1000) == ["b"]
++
++
++def test_windows_start_at_multiples_of_the_window():
++    ledger = enlisted("a", "b", allowance=1, window=1000)
++    ledger.select(1500)
++    assert len(ledger.select(1999)) == 0
++    assert ledger.select(2000) == ["b"]
++
++
++def test_a_start_counts_its_weight_against_the_allowance():
++    ledger = weighted(("a", 3), allowance=10, window=1000)
++    ledger.select(0)
++    assert ledger.allowance_left("p", 0) == 7
++
++
++def test_a_sync_starts_when_its_weight_fits_exactly():
++    ledger = weighted(("a", 3), ("b", 2), allowance=5, window=1000)
++    assert ledger.select(0) == ["a", "b"]
++    assert ledger.allowance_left("p", 0) == 0
++
++
++def test_a_sync_heavier_than_what_is_left_does_not_start():
++    ledger = weighted(("a", 3), ("b", 3), allowance=5, window=1000)
++    assert ledger.select(0) == ["a"]
++    assert ledger.view("b").stage is GrantStage.PENDING
++    assert ledger.tallies()["deferred"] == 1
++
++
++def test_a_lighter_sync_after_a_heavy_one_may_still_start():
++    ledger = weighted(("a", 3), ("b", 4), ("c", 2), allowance=5, window=1000)
++    assert ledger.select(0) == ["a", "c"]
++    assert ledger.view("b").stage is GrantStage.PENDING
++
++
++def test_a_sync_heavier_than_the_allowance_starts_first_in_a_window():
++    ledger = weighted(("a", 8), allowance=5, window=1000)
++    assert ledger.select(0) == ["a"]
++    assert ledger.allowance_left("p", 0) == 0
++
++
++def test_a_sync_heavier_than_the_allowance_waits_for_an_unused_window():
++    ledger = weighted(("a", 1), ("b", 8), allowance=5, window=1000)
++    assert ledger.select(0) == ["a"]
++    assert len(ledger.select(500)) == 0
++    assert ledger.select(1000) == ["b"]
++
++
++def test_nothing_starts_after_a_heavy_sync_in_the_same_window():
++    ledger = weighted(("a", 8), ("b", 1), allowance=5, window=1000)
++    assert ledger.select(0) == ["a"]
++    assert ledger.view("b").stage is GrantStage.PENDING
++
++
++def test_a_sync_without_grantees_weighs_one():
++    ledger = make_ledger(allowance=2, window=1000)
++    for target in ("a", "b", "c"):
++        ledger.enlist(target, target, {}, 0)
++    assert ledger.select(0) == ["a", "b"]
++
++
++def test_allowance_left_reports_what_the_window_has_left():
++    ledger = enlisted("a", "b", allowance=5, window=1000)
++    ledger.select(10)
++    assert ledger.allowance_left("p", 10) == 3
++    assert ledger.allowance_left("p", 999) == 3
++    assert ledger.allowance_left("p", 1000) == 5
++
++
++def test_allowance_left_is_never_below_zero():
++    ledger = weighted(("a", 8), allowance=5, window=1000)
++    ledger.select(0)
++    assert ledger.allowance_left("p", 1) == 0
++
++
++def test_allowance_left_of_a_fresh_lane_is_its_allowance():
++    assert enlisted("a", allowance=4).allowance_left("p", 0) == 4
++
++
++def test_a_start_stays_counted_after_its_sync_is_settled():
++    ledger = enlisted("a", allowance=3, window=1000)
++    ledger.select(0)
++    ledger.settle("a", APPLIED, 1)
++    assert ledger.allowance_left("p", 2) == 2
++
++
++def test_a_start_stays_counted_after_its_entry_is_forgotten():
++    ledger = enlisted("a", allowance=3, window=1000)
++    ledger.select(0)
++    ledger.forget("a")
++    assert ledger.allowance_left("p", 2) == 2
++
++
++def test_a_skipped_sync_keeps_its_weight_counted():
++    ledger = weighted(("a", 2), allowance=3, window=1000)
++    ledger.select(0)
++    ledger.settle("a", SKIPPED, 1)
++    assert ledger.allowance_left("p", 2) == 1
++
++
++def test_a_failed_sync_keeps_its_start_counted():
++    ledger = enlisted("a", "b", allowance=1, window=1000, retry_after=0)
++    ledger.select(0)
++    ledger.settle("a", FAILED, 1)
++    assert len(ledger.select(2)) == 0
++
++
++def test_the_weight_counted_is_the_weight_when_the_sync_started():
++    ledger = weighted(("a", 2), allowance=10, window=1000)
++    ledger.select(0)
++    enlist(ledger, "a", 1, grants={"select": ["x", "y", "z", "w"]})
++    assert ledger.allowance_left("p", 1) == 8
++
++
++def test_lanes_count_their_allowance_separately():
++    rules = GrantRules(
++        (GrantLane("x", allowance=1), GrantLane("y", allowance=1)),
++        (("x.*", "x"), ("*", "y")),
++    )
++    ledger = GrantLedger(rules)
++    for target in ("x.a", "x.b", "y.a", "y.b"):
++        enlist(ledger, target, 0)
++    assert ledger.select(0) == ["x.a", "y.a"]
++
++
++def test_allowance_left_raises_key_error_for_an_unknown_lane():
++    with pytest.raises(KeyError):
++        enlisted("a").allowance_left("nope", 0)
++
++
++def test_allowance_left_refuses_a_float_instant():
++    with pytest.raises(ValueError):
++        enlisted("a").allowance_left("p", 0.0)
++
++
++def test_the_limit_and_the_allowance_both_apply():
++    ledger = enlisted("a", "b", "c", allowance=2, window=1000)
++    assert ledger.select(0, limit=5) == ["a", "b"]
++    assert len(ledger.select(0, limit=5)) == 0
+diff --git a/tests/core/grant_ledger/test_cli.py b/tests/core/grant_ledger/test_cli.py
+new file mode 100644
+index 00000000..dda0871f
+--- /dev/null
++++ b/tests/core/grant_ledger/test_cli.py
+@@ -0,0 +1,154 @@
++from unittest.mock import MagicMock
++
++import pytest
++from click.testing import CliRunner
++
++from sqlmesh import RuntimeEnv
++from sqlmesh.cli.main import cli
++from sqlmesh.core.snapshot.grant_ledger import GrantLedger, GrantLane, GrantRules
++
++from .support import APPLIED, FAILED, enlist, write_project
++
++pytestmark = pytest.mark.slow
++
++LEDGER = "path: ledger.bin\nlanes:\n  raw: {tries: 2, retry_after: 0}\nroutes:\n  '*': raw\n"
++RULES = GrantRules((GrantLane("raw", tries=2, retry_after=0),), (("*", "raw"),))
++
++
++@pytest.fixture(autouse=True)
++def terminal_runtime(monkeypatch):
++    monkeypatch.setattr("sqlmesh.RuntimeEnv.get", MagicMock(return_value=RuntimeEnv.TERMINAL))
++
++
++@pytest.fixture
++def runner():
++    return CliRunner(env={"COLUMNS": "120"})
++
++
++def invoke(runner, path, *args):
++    return runner.invoke(cli, ["--log-file-dir", str(path), "--paths", str(path), *args])
++
++
++def abandoned_file(path, *targets):
++    ledger = GrantLedger(RULES)
++    for target in targets:
++        enlist(ledger, target, 0)
++        for now in range(2):
++            ledger.select(now)
++            ledger.settle(target, FAILED, now)
++    (path / "ledger.bin").write_bytes(ledger.write())
++
++
++def pending_file(path, target):
++    ledger = GrantLedger(RULES)
++    enlist(ledger, target, 0)
++    ledger.select(0)
++    ledger.settle(target, FAILED, 0)
++    (path / "ledger.bin").write_bytes(ledger.write())
++
++
++def test_the_command_reports_a_project_without_a_ledger(runner, tmp_path):
++    write_project(tmp_path)
++    result = invoke(runner, tmp_path, "grants")
++    assert result.exit_code == 0
++    assert "The project has no grant ledger." in result.output
++
++
++def test_the_command_reports_an_empty_ledger(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    result = invoke(runner, tmp_path, "grants")
++    assert result.exit_code == 0
++    assert "No grant ledger entries." in result.output
++
++
++def test_the_command_lists_every_entry(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    abandoned_file(tmp_path, "db.raw.b")
++    result = invoke(runner, tmp_path, "grants")
++    assert result.exit_code == 0
++    assert "db.raw.b: abandoned (2 of 2 tries used, lane raw)" in result.output
++
++
++def test_the_command_lists_entries_in_order(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    abandoned_file(tmp_path, "db.raw.b", "db.raw.a")
++    output = invoke(runner, tmp_path, "grants").output
++    assert output.index("db.raw.a:") < output.index("db.raw.b:")
++
++
++def test_the_command_lists_a_pending_entry(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    pending_file(tmp_path, "db.raw.a")
++    output = invoke(runner, tmp_path, "grants").output
++    assert "db.raw.a: pending (1 of 2 tries used, lane raw)" in output
++
++
++def test_reviving_an_abandoned_target(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    abandoned_file(tmp_path, "db.raw.a")
++    result = invoke(runner, tmp_path, "grants", "--revive", "db.raw.a")
++    assert result.exit_code == 0
++    assert "Grant syncs of 'db.raw.a' will resume." in result.output
++    back = GrantLedger.read((tmp_path / "ledger.bin").read_bytes(), RULES, 0)
++    assert back.view("db.raw.a").is_open is True
++
++
++def test_reviving_a_target_that_is_not_abandoned(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    pending_file(tmp_path, "db.raw.a")
++    result = invoke(runner, tmp_path, "grants", "--revive", "db.raw.a")
++    assert result.exit_code == 0
++    assert "'db.raw.a' is not abandoned." in result.output
++
++
++def test_forgetting_a_target(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    abandoned_file(tmp_path, "db.raw.a")
++    result = invoke(runner, tmp_path, "grants", "--forget", "db.raw.a")
++    assert result.exit_code == 0
++    assert "Forgot 'db.raw.a'." in result.output
++    back = GrantLedger.read((tmp_path / "ledger.bin").read_bytes(), RULES, 0)
++    assert "db.raw.a" not in back
++
++
++def test_forgetting_a_target_without_an_entry(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    result = invoke(runner, tmp_path, "grants", "--forget", "db.raw.zz")
++    assert result.exit_code == 0
++    assert "'db.raw.zz' has no grant ledger entry." in result.output
++
++
++def test_the_command_does_not_load_models(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    (tmp_path / "models" / "broken.sql").write_text("MODEL (name s.broken; SELECT\n")
++    result = invoke(runner, tmp_path, "grants")
++    assert result.exit_code == 0
++    assert "No grant ledger entries." in result.output
++
++
++def test_syncing_from_the_command_reports_the_syncs_started(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    pending_file(tmp_path, "db.raw.a")
++    result = invoke(runner, tmp_path, "grants", "--sync")
++    assert result.exit_code == 0
++    assert "Started 1 grant syncs." in result.output
++    back = GrantLedger.read((tmp_path / "ledger.bin").read_bytes(), RULES, 0)
++    assert back.view("db.raw.a").used == 2
++
++
++def test_syncing_from_the_command_with_nothing_due(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    result = invoke(runner, tmp_path, "grants", "--sync")
++    assert result.exit_code == 0
++    assert "Started 0 grant syncs." in result.output
++
++
++def test_the_command_lists_a_current_entry(runner, tmp_path):
++    write_project(tmp_path, LEDGER)
++    ledger = GrantLedger(RULES)
++    enlist(ledger, "db.raw.a", 0)
++    ledger.select(0)
++    ledger.settle("db.raw.a", APPLIED, 0)
++    (tmp_path / "ledger.bin").write_bytes(ledger.write())
++    output = invoke(runner, tmp_path, "grants").output
++    assert "db.raw.a: current (0 of 2 tries used, lane raw)" in output
+diff --git a/tests/core/grant_ledger/test_config.py b/tests/core/grant_ledger/test_config.py
+new file mode 100644
+index 00000000..9f1d580e
+--- /dev/null
++++ b/tests/core/grant_ledger/test_config.py
+@@ -0,0 +1,90 @@
++import pytest
++
++from sqlmesh.core.config import Config, GrantSyncConfig, GrantLaneConfig
++from sqlmesh.core.snapshot.grant_ledger import GrantLane, GrantRules
++
++
++def test_the_project_config_has_no_grant_sync_by_default():
++    assert Config().grant_sync is None
++
++
++def test_a_ledger_config_has_the_documented_defaults():
++    config = GrantSyncConfig()
++    assert config.path is None
++    assert config.lanes == {}
++    assert config.routes == {}
++    assert config.max_syncs is None
++
++
++def test_a_lane_config_has_the_lane_defaults():
++    config = GrantLaneConfig()
++    assert config.tries == 3
++    assert config.retry_after == 300000
++    assert config.recheck_after == 86400000
++    assert config.allowance == 100
++    assert config.window == 3600000
++
++
++def test_a_lane_given_as_none_has_every_default():
++    config = GrantSyncConfig(lanes={"p": None})
++    assert config.lanes["p"].tries == 3
++
++
++def test_a_negative_max_syncs_is_refused():
++    with pytest.raises(Exception):
++        GrantSyncConfig(max_syncs=-1)
++
++
++def test_a_project_config_accepts_a_grant_sync():
++    config = Config(grant_sync=GrantSyncConfig(max_syncs=4))
++    assert config.grant_sync.max_syncs == 4
++
++
++def test_rules_from_an_empty_config_are_the_default_rules():
++    rules = GrantRules.from_config(GrantSyncConfig())
++    assert rules == GrantRules((GrantLane("default"),), (("*", "default"),))
++
++
++def test_rules_from_config_keep_lanes_and_routes_in_order():
++    config = GrantSyncConfig(
++        lanes={"b": {"tries": 2, "allowance": 4}, "a": {}},
++        routes={"db.raw.*": "b", "*": "a"},
++    )
++    rules = GrantRules.from_config(config)
++    assert [p.name for p in rules.lanes] == ["b", "a"]
++    assert rules.lane("b").tries == 2
++    assert rules.lane("b").allowance == 4
++    assert rules.lane("a").tries == 3
++    assert rules.routes == (("db.raw.*", "b"), ("*", "a"))
++
++
++def test_rules_from_config_carry_every_limit():
++    config = GrantSyncConfig(
++        lanes={"p": {"tries": 5, "retry_after": 1, "recheck_after": 2, "allowance": 3, "window": 4}},
++        routes={"*": "p"},
++    )
++    assert GrantRules.from_config(config).lane("p") == GrantLane(
++        "p", tries=5, retry_after=1, recheck_after=2, allowance=3, window=4
++    )
++
++
++def test_lanes_without_routes_cover_nothing():
++    rules = GrantRules.from_config(GrantSyncConfig(lanes={"p": {}}))
++    assert rules.lane_for("db.raw.x") is None
++
++
++def test_rules_from_config_refuse_something_else():
++    with pytest.raises(ValueError):
++        GrantRules.from_config({"lanes": {}})
++
++
++def test_rules_from_config_refuse_a_route_to_an_unknown_lane():
++    with pytest.raises(ValueError):
++        GrantRules.from_config(GrantSyncConfig(lanes={"p": {}}, routes={"*": "q"}))
++
++
++def test_rules_from_config_refuse_a_lane_without_tries():
++    with pytest.raises(ValueError):
++        GrantRules.from_config(
++            GrantSyncConfig(lanes={"p": {"tries": 0}}, routes={"*": "p"})
++        )
+diff --git a/tests/core/grant_ledger/test_context.py b/tests/core/grant_ledger/test_context.py
+new file mode 100644
+index 00000000..86d36f55
+--- /dev/null
++++ b/tests/core/grant_ledger/test_context.py
+@@ -0,0 +1,154 @@
++import pytest
++
++from sqlmesh.core.context import Context
++from sqlmesh.core.snapshot.grant_ledger import GrantLane, GrantRules, GrantStage, GrantStore, clock
++
++from .support import enlist, FAILED, write_project
++
++pytestmark = pytest.mark.slow
++
++
++def lane_rules(tries=2):
++    return GrantRules((GrantLane("p", tries=tries, retry_after=0),), (("*", "p"),))
++
++
++def test_a_project_without_a_ledger_config_has_no_store(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    assert context.grant_store is None
++    assert len(context.grant_views()) == 0
++
++
++def test_the_default_store_lives_in_the_cache_directory(tmp_path):
++    context = Context(paths=[write_project(tmp_path, "lanes: {}\n")])
++    store = context.grant_store
++    assert isinstance(store, GrantStore)
++    assert store.path == context.cache_dir / "grant_ledger"
++
++
++def test_an_empty_ledger_config_uses_the_default_rules(tmp_path):
++    context = Context(paths=[write_project(tmp_path, "lanes: {}\n")])
++    assert context.grant_store.rules == GrantRules(
++        (GrantLane("default"),), (("*", "default"),)
++    )
++
++
++def test_a_configured_relative_path_is_relative_to_the_project(tmp_path):
++    ledger = "path: state/ledger.bin\nlanes:\n  raw: {tries: 4}\nroutes:\n  'db.raw.*': raw\n"
++    context = Context(paths=[write_project(tmp_path, ledger)])
++    store = context.grant_store
++    assert store.path == context.path / "state" / "ledger.bin"
++    assert store.rules.lane("raw").tries == 4
++    assert store.rules.routes == (("db.raw.*", "raw"),)
++
++
++def test_a_configured_absolute_path_is_used_as_given(tmp_path):
++    target = tmp_path / "elsewhere" / "ledger.bin"
++    ledger = f"path: {target.as_posix()}\nlanes: {{}}\n"
++    context = Context(paths=[write_project(tmp_path / "project", ledger)])
++    assert context.grant_store.path == target
++
++
++def test_the_configured_store_uses_the_default_clock(tmp_path):
++    context = Context(paths=[write_project(tmp_path, "lanes: {}\n")])
++    assert context.grant_store.clock is clock
++
++
++def test_every_access_returns_the_same_store(tmp_path):
++    context = Context(paths=[write_project(tmp_path, "lanes: {}\n")])
++    assert context.grant_store is context.grant_store
++
++
++def test_the_store_can_be_replaced_or_removed(tmp_path):
++    context = Context(paths=[write_project(tmp_path, "lanes: {}\n")])
++    store = GrantStore(lane_rules())
++    context.grant_store = store
++    assert context.grant_store is store
++    context.grant_store = None
++    assert context.grant_store is None
++
++
++def test_a_store_can_be_given_to_a_project_without_a_ledger_config(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    store = GrantStore(lane_rules())
++    context.grant_store = store
++    assert context.grant_store is store
++
++
++def test_the_store_refuses_something_else(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    with pytest.raises(ValueError):
++        context.grant_store = "ledger"
++
++
++def test_grant_views_reports_the_store(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    store = GrantStore(lane_rules())
++    context.grant_store = store
++    enlist(store.ledger, "sqlmesh__db.db__raw_b", 0)
++    enlist(store.ledger, "sqlmesh__db.db__raw_a", 0)
++    assert [v.target for v in context.grant_views()] == ["sqlmesh__db.db__raw_a", "sqlmesh__db.db__raw_b"]
++
++
++def test_revive_grants_revives_an_abandoned_target(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    store = GrantStore(lane_rules(tries=1))
++    context.grant_store = store
++    enlist(store.ledger, "sqlmesh__db.db__raw_a", 0)
++    store.ledger.select(0)
++    store.ledger.settle("sqlmesh__db.db__raw_a", FAILED, 0)
++    assert context.revive_grants("sqlmesh__db.db__raw_a") is True
++    assert store.ledger.view("sqlmesh__db.db__raw_a").stage is GrantStage.PENDING
++    assert context.revive_grants("sqlmesh__db.db__raw_a") is False
++
++
++def test_forget_grants_removes_an_entry(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    store = GrantStore(lane_rules())
++    context.grant_store = store
++    enlist(store.ledger, "sqlmesh__db.db__raw_a", 0)
++    assert context.forget_grants("sqlmesh__db.db__raw_a") is True
++    assert context.forget_grants("sqlmesh__db.db__raw_a") is False
++    assert len(context.grant_views()) == 0
++
++
++def test_revive_and_forget_without_a_store_return_false(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    assert context.revive_grants("sqlmesh__db.db__raw_a") is False
++    assert context.forget_grants("sqlmesh__db.db__raw_a") is False
++
++
++def test_sync_grants_without_a_store_starts_nothing(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    assert len(context.sync_grants()) == 0
++
++
++def test_the_snapshot_evaluator_gets_the_store_and_max_syncs(tmp_path):
++    context = Context(paths=[write_project(tmp_path, "lanes: {}" + chr(10) + "max_syncs: 3" + chr(10))])
++    evaluator = context.snapshot_evaluator
++    assert evaluator.grant_store is context.grant_store
++    assert evaluator.max_syncs == 3
++
++
++def test_the_snapshot_evaluator_of_a_project_without_a_ledger_has_no_store(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    assert context.snapshot_evaluator.grant_store is None
++    assert context.snapshot_evaluator.max_syncs is None
++
++
++def test_the_snapshot_evaluator_gets_an_assigned_store(tmp_path):
++    context = Context(paths=[write_project(tmp_path)])
++    store = GrantStore(lane_rules())
++    context.grant_store = store
++    assert context.snapshot_evaluator.grant_store is store
++
++
++def test_sync_grants_on_duckdb_settles_what_it_started(tmp_path):
++    # DuckDB does not support grants, so every sync it starts fails.
++    context = Context(paths=[write_project(tmp_path)])
++    store = GrantStore(lane_rules(tries=2))
++    context.grant_store = store
++    enlist(store.ledger, "main.report", 0)
++    assert context.sync_grants() == ["main.report"]
++    view = store.ledger.view("main.report")
++    assert view.stage is GrantStage.PENDING
++    assert view.used == 1
+diff --git a/tests/core/grant_ledger/test_enlisting.py b/tests/core/grant_ledger/test_enlisting.py
+new file mode 100644
+index 00000000..b1bfae05
+--- /dev/null
++++ b/tests/core/grant_ledger/test_enlisting.py
+@@ -0,0 +1,230 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantLedger, GrantLane, GrantRules, GrantStage
++
++from .support import APPLIED, GRANTS, enlist, enlisted, fail_once, make_rules, make_ledger
++
++
++def test_enlisting_a_covered_target_creates_a_pending_entry():
++    view = make_ledger().enlist("db.t__1", "db.t", GRANTS, 50)
++    assert view.target == "db.t__1"
++    assert view.model == "db.t"
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 50
++
++
++def test_a_new_entry_has_no_try_used():
++    view = enlist(make_ledger(), "t", 0)
++    assert view.used == 0
++    assert view.started_at is None
++    assert view.recheck_at is None
++
++
++def test_a_new_entry_keeps_the_grants_it_was_given_in_order():
++    grants = {"update": ["w"], "select": ["b", "a"]}
++    view = make_ledger().enlist("t", "m", grants, 0)
++    assert view.grants == {"update": ["w"], "select": ["b", "a"]}
++    assert list(view.grants) == ["update", "select"]
++    assert view.grants["select"] == ["b", "a"]
++
++
++def test_a_new_entry_keeps_a_copy_of_the_grants():
++    grants = {"select": ["a"]}
++    ledger = make_ledger()
++    ledger.enlist("t", "m", grants, 0)
++    grants["select"].append("b")
++    grants["insert"] = ["c"]
++    assert ledger.view("t").grants == {"select": ["a"]}
++
++
++def test_grantees_may_be_given_as_a_tuple():
++    view = make_ledger().enlist("t", "m", {"select": ("a", "b")}, 0)
++    assert view.grants == {"select": ["a", "b"]}
++
++
++def test_empty_grants_are_accepted():
++    view = make_ledger().enlist("t", "m", {}, 0)
++    assert len(view.grants) == 0
++
++
++def test_a_new_entry_has_the_default_kind_and_no_gateway():
++    view = enlist(make_ledger(), "t", 0)
++    assert view.kind == "table"
++    assert view.gateway is None
++
++
++def test_a_new_entry_keeps_its_kind_and_gateway():
++    view = make_ledger().enlist("t", "m", GRANTS, 0, kind="view", gateway="wh")
++    assert view.kind == "view"
++    assert view.gateway == "wh"
++
++
++def test_an_empty_gateway_name_is_accepted():
++    assert make_ledger().enlist("t", "m", GRANTS, 0, gateway="").gateway == ""
++
++
++def test_a_new_entry_belongs_to_the_lane_of_its_model():
++    rules = GrantRules((GrantLane("a"), GrantLane("b")), (("x.*", "a"), ("*", "b")))
++    ledger = GrantLedger(rules)
++    assert ledger.enlist("t1", "x.m", GRANTS, 0).lane == "a"
++    assert ledger.enlist("t2", "y.m", GRANTS, 0).lane == "b"
++
++
++def test_the_lane_is_picked_by_the_model_not_the_target():
++    ledger = GrantLedger(make_rules(pattern="raw.*"))
++    assert ledger.enlist("raw.t", "mart.m", GRANTS, 0) is None
++    assert ledger.enlist("mart.t", "raw.m", GRANTS, 0).lane == "p"
++
++
++def test_enlisting_counts_one_enlisted():
++    ledger = make_ledger()
++    enlist(ledger, "a", 0)
++    enlist(ledger, "b", 0)
++    assert ledger.tallies()["enlisted"] == 2
++
++
++def test_a_target_whose_model_is_not_covered_gets_no_entry():
++    ledger = GrantLedger(make_rules(pattern="raw.*"))
++    assert ledger.enlist("t", "mart.m", GRANTS, 0) is None
++    assert "t" not in ledger
++    assert ledger.tallies()["enlisted"] == 0
++
++
++def test_enlisting_a_pending_target_again_keeps_its_series():
++    ledger = enlisted("t", retry_after=1000)
++    fail_once(ledger, "t", 0)
++    after = enlist(ledger, "t", 99)
++    assert after.stage is GrantStage.PENDING
++    assert after.used == 1
++    assert after.eligible_at == 1000
++    assert ledger.tallies()["enlisted"] == 1
++    assert ledger.tallies()["requested"] == 0
++
++
++def test_enlisting_again_replaces_the_grants_kind_and_gateway():
++    ledger = enlisted("t")
++    view = ledger.enlist("t", "t", {"insert": ["w"]}, 5, kind="view", gateway="g")
++    assert view.grants == {"insert": ["w"]}
++    assert view.kind == "view"
++    assert view.gateway == "g"
++
++
++def test_enlisting_again_keeps_the_model_it_was_enlisted_with():
++    ledger = make_ledger()
++    ledger.enlist("t", "first", GRANTS, 0)
++    assert ledger.enlist("t", "second", GRANTS, 1).model == "first"
++
++
++def test_enlisting_a_syncing_target_again_leaves_it_syncing():
++    ledger = enlisted("t")
++    ledger.select(0)
++    view = enlist(ledger, "t", 5, grants={"select": ["x"]})
++    assert view.stage is GrantStage.SYNCING
++    assert view.started_at == 0
++    assert view.grants == {"select": ["x"]}
++
++
++def test_enlisting_a_current_target_again_makes_it_pending_from_now():
++    ledger = enlisted("t", recheck_after=5000)
++    ledger.select(0)
++    ledger.settle("t", APPLIED, 10)
++    view = enlist(ledger, "t", 20)
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 20
++    assert view.recheck_at is None
++    assert view.used == 0
++
++
++def test_enlisting_a_current_target_again_counts_one_requested():
++    ledger = enlisted("t")
++    ledger.select(0)
++    ledger.settle("t", APPLIED, 10)
++    enlist(ledger, "t", 20)
++    assert ledger.tallies()["requested"] == 1
++    assert ledger.tallies()["enlisted"] == 1
++
++
++def test_enlisting_an_abandoned_target_again_leaves_it_abandoned():
++    ledger = enlisted("t", tries=1)
++    fail_once(ledger, "t", 0)
++    view = enlist(ledger, "t", 50, grants={"select": ["new"]})
++    assert view.stage is GrantStage.ABANDONED
++    assert view.grants == {"select": ["new"]}
++    assert ledger.tallies()["requested"] == 0
++
++
++def test_enlisting_refuses_an_empty_target_name():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("", "m", GRANTS, 0)
++
++
++def test_enlisting_refuses_a_target_name_that_is_not_a_string():
++    with pytest.raises(ValueError):
++        make_ledger().enlist(None, "m", GRANTS, 0)
++
++
++def test_enlisting_refuses_an_empty_model_name():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "", GRANTS, 0)
++
++
++def test_enlisting_refuses_grants_that_are_not_a_mapping():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", [("select", ["a"])], 0)
++
++
++def test_enlisting_refuses_an_empty_privilege():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", {"": ["a"]}, 0)
++
++
++def test_enlisting_refuses_grantees_given_as_one_string():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", {"select": "reader"}, 0)
++
++
++def test_enlisting_refuses_an_empty_grantee():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", {"select": ["a", ""]}, 0)
++
++
++def test_enlisting_refuses_an_empty_kind():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", GRANTS, 0, kind="")
++
++
++def test_enlisting_refuses_a_gateway_that_is_not_a_string():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", GRANTS, 0, gateway=3)
++
++
++def test_enlisting_refuses_a_float_instant():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", GRANTS, 0.5)
++
++
++def test_enlisting_refuses_a_boolean_instant():
++    with pytest.raises(ValueError):
++        make_ledger().enlist("t", "m", GRANTS, False)
++
++
++def test_a_refused_enlist_of_a_known_target_changes_nothing():
++    ledger = enlisted("t")
++    with pytest.raises(ValueError):
++        ledger.enlist("t", "t", {"select": "x"}, 5)
++    assert ledger.view("t").grants == GRANTS
++
++
++def test_the_tries_left_to_a_new_entry_are_the_lane_tries():
++    assert enlisted("t", tries=4).tries_left("t") == 4
++
++
++def test_the_weight_of_an_entry_counts_privilege_and_grantee_pairs():
++    view = make_ledger().enlist("t", "m", {"select": ["a", "b"], "insert": ["c"]}, 0)
++    assert view.weight == 3
++
++
++def test_the_weight_of_an_entry_without_grantees_is_one():
++    ledger = make_ledger()
++    assert ledger.enlist("a", "m", {}, 0).weight == 1
++    assert ledger.enlist("b", "m", {"select": []}, 0).weight == 1
+diff --git a/tests/core/grant_ledger/test_evaluator.py b/tests/core/grant_ledger/test_evaluator.py
+new file mode 100644
+index 00000000..87a66df9
+--- /dev/null
++++ b/tests/core/grant_ledger/test_evaluator.py
+@@ -0,0 +1,499 @@
++import typing as t
++
++import pytest
++from sqlglot import exp, parse_one
++
++from sqlmesh.core.engine_adapter.shared import DataObjectType
++from sqlmesh.core.environment import EnvironmentNamingInfo
++from sqlmesh.core.model import create_sql_model
++from sqlmesh.core.model.meta import GrantsTargetLayer
++from sqlmesh.core.snapshot import SnapshotChangeCategory
++from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
++from sqlmesh.core.snapshot.grant_ledger import (
++    GrantLane,
++    GrantLedger,
++    GrantRules,
++    GrantStage,
++    GrantStore,
++)
++
++from .support import FAILED, enlist
++
++
++class Ticker:
++    def __init__(self, now=0):
++        self.now = now
++
++    def __call__(self):
++        return self.now
++
++
++@pytest.fixture
++def adapter(mocker):
++    def mock_exit(self, exc_type, exc_value, traceback):
++        pass
++
++    transaction = mocker.Mock()
++    transaction.__enter__ = mocker.Mock()
++    transaction.__exit__ = mock_exit
++    session = mocker.Mock()
++    session.__enter__ = mocker.Mock()
++    session.__exit__ = mock_exit
++
++    adapter = mocker.Mock()
++    adapter.transaction.return_value = transaction
++    adapter.session.return_value = session
++    adapter.dialect = "duckdb"
++    adapter.HAS_VIEW_BINDING = False
++    adapter.RESOLVE_TABLE_REFS_IN_PHYSICAL_PROPERTIES = frozenset()
++    adapter.wap_supported.return_value = False
++    adapter.get_data_objects.return_value = []
++    adapter.with_settings.return_value = adapter
++    adapter.adjust_physical_properties_for_incremental.side_effect = (
++        lambda physical_properties, **kwargs: physical_properties
++    )
++    adapter.SUPPORTS_GRANTS = True
++    return adapter
++
++
++def rules(pattern="*", tries=2, retry_after=1000, allowance=100, window=10000):
++    return GrantRules(
++        (
++            GrantLane(
++                "p",
++                tries=tries,
++                retry_after=retry_after,
++                recheck_after=100000,
++                allowance=allowance,
++                window=window,
++            ),
++        ),
++        ((pattern, "p"),),
++    )
++
++
++def store_of(path=None, tick=None, **limits):
++    return GrantStore(rules(**limits), path, clock=tick or Ticker(0))
++
++
++def snapshot_of(make_snapshot, name="db.orders", kind="FULL", grants=None, layer="all"):
++    model = create_sql_model(
++        name,
++        parse_one("SELECT 1 AS id"),
++        kind=kind,
++        grants=grants if grants is not None else {"select": ["reader", "analyst"]},
++        grants_target_layer=GrantsTargetLayer(layer),
++    )
++    snapshot = make_snapshot(model)
++    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
++    return snapshot
++
++
++def physical(snapshot) -> str:
++    return snapshot.table_name()
++
++
++def calls_for(adapter) -> t.List[t.Tuple[str, t.Any, t.Any]]:
++    return [
++        (call.args[0].sql(dialect="duckdb"), call.args[1], call.args[2])
++        for call in adapter.sync_grants_config.call_args_list
++    ]
++
++
++# Without a store
++
++
++def test_without_a_store_grants_are_synced_as_today(adapter, make_snapshot):
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter).create([snapshot], {})
++    assert adapter.sync_grants_config.call_count == 1
++    assert adapter.sync_grants_config.call_args.args[1] == {"select": ["reader", "analyst"]}
++
++
++def test_without_a_store_a_failed_sync_still_fails_the_creation(adapter, make_snapshot):
++    adapter.sync_grants_config.side_effect = RuntimeError("no such role")
++    with pytest.raises(Exception):
++        SnapshotEvaluator(adapter).create([snapshot_of(make_snapshot)], {})
++
++
++def test_an_evaluator_has_no_store_and_no_max_syncs_by_default(adapter):
++    evaluator = SnapshotEvaluator(adapter)
++    assert evaluator.grant_store is None
++    assert evaluator.max_syncs is None
++
++
++def test_sync_grants_without_a_store_starts_nothing(adapter):
++    assert len(SnapshotEvaluator(adapter).sync_grants()) == 0
++    assert adapter.sync_grants_config.call_count == 0
++
++
++# Creating the evaluator
++
++
++def test_an_evaluator_keeps_its_store_and_max_syncs(adapter):
++    store = store_of()
++    evaluator = SnapshotEvaluator(adapter, grant_store=store, max_syncs=4)
++    assert evaluator.grant_store is store
++    assert evaluator.max_syncs == 4
++
++
++def test_an_evaluator_refuses_a_store_of_another_type(adapter):
++    with pytest.raises(ValueError):
++        SnapshotEvaluator(adapter, grant_store=GrantLedger())
++
++
++def test_an_evaluator_refuses_a_negative_max_syncs(adapter):
++    with pytest.raises(ValueError):
++        SnapshotEvaluator(adapter, grant_store=store_of(), max_syncs=-1)
++
++
++def test_an_evaluator_refuses_a_boolean_max_syncs(adapter):
++    with pytest.raises(ValueError):
++        SnapshotEvaluator(adapter, max_syncs=True)
++
++
++def test_an_evaluator_with_a_correlation_id_keeps_the_store(adapter):
++    store = store_of()
++    evaluator = SnapshotEvaluator(adapter, grant_store=store, max_syncs=2)
++    other = evaluator.set_correlation_id(evaluator_correlation_id())
++    assert other.grant_store is store
++    assert other.max_syncs == 2
++
++
++def evaluator_correlation_id():
++    from sqlmesh.utils import CorrelationId
++
++    return CorrelationId.from_plan_id("plan")
++
++
++# Creating tables with a store
++
++
++def test_a_covered_model_is_enlisted_and_synced(adapter, make_snapshot):
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    view = store.ledger.view(physical(snapshot))
++    assert view.model == "db.orders"
++    assert view.stage is GrantStage.CURRENT
++    assert adapter.sync_grants_config.call_count == 1
++
++
++def test_the_sync_applies_the_entry_grants_to_the_target(adapter, make_snapshot):
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    table, grants, kind = calls_for(adapter)[0]
++    assert table == exp.to_table(physical(snapshot), dialect="duckdb").sql(dialect="duckdb")
++    assert grants == {"select": ["reader", "analyst"]}
++    assert kind == DataObjectType.TABLE
++
++
++def test_the_entry_records_the_kind_and_gateway(adapter, make_snapshot):
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    view = store.ledger.view(physical(snapshot))
++    assert view.kind == "table"
++    assert view.gateway == ""
++    assert view.weight == 2
++
++
++def test_the_entry_records_the_gateway_the_adapter_is_held_under(adapter, make_snapshot):
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator({"wh": adapter}, grant_store=store).create([snapshot], {})
++    assert store.ledger.view(physical(snapshot)).gateway == "wh"
++
++
++def test_a_failed_sync_no_longer_fails_the_creation(adapter, make_snapshot):
++    adapter.sync_grants_config.side_effect = RuntimeError("no such role")
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    view = store.ledger.view(physical(snapshot))
++    assert view.stage is GrantStage.PENDING
++    assert view.used == 1
++    assert view.eligible_at == 1000
++
++
++def test_a_failed_sync_is_not_retried_before_its_delay(adapter, make_snapshot):
++    adapter.sync_grants_config.side_effect = RuntimeError("no such role")
++    tick = Ticker(0)
++    store = store_of(tick=tick)
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    snapshot = snapshot_of(make_snapshot)
++    evaluator.create([snapshot], {})
++    tick.now = 999
++    assert len(evaluator.sync_grants()) == 0
++    assert adapter.sync_grants_config.call_count == 1
++
++
++def test_a_failed_sync_is_retried_once_due(adapter, make_snapshot):
++    adapter.sync_grants_config.side_effect = [RuntimeError("no such role"), None]
++    tick = Ticker(0)
++    store = store_of(tick=tick)
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    snapshot = snapshot_of(make_snapshot)
++    evaluator.create([snapshot], {})
++    tick.now = 1000
++    assert evaluator.sync_grants() == [physical(snapshot)]
++    view = store.ledger.view(physical(snapshot))
++    assert view.stage is GrantStage.CURRENT
++    assert view.used == 0
++
++
++def test_the_last_failed_try_abandons_the_target_and_warns(adapter, make_snapshot, mocker):
++    console = mocker.patch("sqlmesh.core.console.get_console").return_value
++    adapter.sync_grants_config.side_effect = RuntimeError("no such role")
++    tick = Ticker(0)
++    store = store_of(tick=tick, tries=2)
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    snapshot = snapshot_of(make_snapshot)
++    evaluator.create([snapshot], {})
++    console.log_warning.assert_not_called()
++    tick.now = 1000
++    evaluator.sync_grants()
++    assert store.ledger.view(physical(snapshot)).stage is GrantStage.ABANDONED
++    console.log_warning.assert_called_once_with(
++        f"Grants on '{physical(snapshot)}' were abandoned after 2 tries."
++    )
++
++
++def test_an_abandoned_target_is_warned_about_once(adapter, make_snapshot, mocker):
++    console = mocker.patch("sqlmesh.core.console.get_console").return_value
++    adapter.sync_grants_config.side_effect = RuntimeError("no such role")
++    store = store_of(tries=1)
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    evaluator.create([snapshot_of(make_snapshot)], {})
++    evaluator.sync_grants()
++    assert console.log_warning.call_count == 1
++
++
++def test_an_abandoned_target_is_not_synced_by_a_new_creation(adapter, make_snapshot):
++    adapter.sync_grants_config.side_effect = RuntimeError("no such role")
++    store = store_of(tries=1)
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    snapshot = snapshot_of(make_snapshot)
++    evaluator.create([snapshot], {})
++    evaluator.create([snapshot], {})
++    assert adapter.sync_grants_config.call_count == 1
++    assert store.ledger.view(physical(snapshot)).stage is GrantStage.ABANDONED
++
++
++def test_creating_a_current_target_again_syncs_it_again(adapter, make_snapshot):
++    store = store_of()
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    snapshot = snapshot_of(make_snapshot)
++    evaluator.create([snapshot], {})
++    evaluator.create([snapshot], {})
++    assert adapter.sync_grants_config.call_count == 2
++    assert store.ledger.tallies()["requested"] == 1
++
++
++def test_a_model_the_rules_do_not_cover_is_synced_as_today(adapter, make_snapshot):
++    store = store_of(pattern="raw.*")
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    assert adapter.sync_grants_config.call_count == 1
++    assert len(store.ledger) == 0
++
++
++def test_an_uncovered_model_whose_sync_fails_still_fails_the_creation(adapter, make_snapshot):
++    adapter.sync_grants_config.side_effect = RuntimeError("no such role")
++    store = store_of(pattern="raw.*")
++    with pytest.raises(Exception):
++        SnapshotEvaluator(adapter, grant_store=store).create([snapshot_of(make_snapshot)], {})
++
++
++def test_a_model_without_grants_is_not_enlisted(adapter, make_snapshot):
++    store = store_of()
++    model = create_sql_model("db.orders", parse_one("SELECT 1 AS id"), kind="FULL")
++    snapshot = make_snapshot(model)
++    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    assert len(store.ledger) == 0
++
++
++def test_an_engine_without_grants_enlists_nothing(adapter, make_snapshot):
++    adapter.SUPPORTS_GRANTS = False
++    store = store_of()
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot_of(make_snapshot)], {})
++    assert len(store.ledger) == 0
++    assert adapter.sync_grants_config.call_count == 0
++
++
++def test_a_layer_the_model_does_not_grant_on_enlists_nothing(adapter, make_snapshot):
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot, layer="virtual")
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    assert len(store.ledger) == 0
++
++
++def test_empty_grants_are_enlisted_and_synced(adapter, make_snapshot):
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot, grants={})
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    view = store.ledger.view(physical(snapshot))
++    assert len(view.grants) == 0
++    assert view.stage is GrantStage.CURRENT
++    assert adapter.sync_grants_config.call_args.args[1] == {}
++
++
++# Promoting with a store
++
++
++def test_promoting_enlists_the_view_with_the_view_kind(adapter, make_snapshot):
++    store = store_of()
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    snapshot = snapshot_of(make_snapshot)
++    evaluator.create([snapshot], {})
++    evaluator.promote([snapshot], EnvironmentNamingInfo(name="prod"))
++    targets = [v.target for v in store.ledger.views()]
++    assert physical(snapshot) in targets
++    assert "db.orders" in targets
++    view = store.ledger.view("db.orders")
++    assert view.kind == "view"
++    assert view.stage is GrantStage.CURRENT
++    assert calls_for(adapter)[-1][2] == DataObjectType.VIEW
++
++
++# Pacing and limits
++
++
++def test_max_syncs_caps_one_round(adapter, make_snapshot):
++    store = store_of()
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter, grant_store=store, max_syncs=0).create([snapshot], {})
++    assert adapter.sync_grants_config.call_count == 0
++    view = store.ledger.view(physical(snapshot))
++    assert view.stage is GrantStage.PENDING
++    assert store.ledger.tallies()["deferred"] == 1
++
++
++def test_the_allowance_defers_syncs_to_a_later_window(adapter, make_snapshot):
++    tick = Ticker(0)
++    store = store_of(tick=tick, allowance=2, window=10000)
++    evaluator = SnapshotEvaluator(adapter, grant_store=store)
++    first = snapshot_of(make_snapshot, name="db.a")
++    second = snapshot_of(make_snapshot, name="db.b")
++    evaluator.create([first], {})
++    evaluator.create([second], {})
++    assert adapter.sync_grants_config.call_count == 1
++    assert store.ledger.view(physical(second)).stage is GrantStage.PENDING
++    tick.now = 10000
++    assert evaluator.sync_grants() == [physical(second)]
++
++
++def test_sync_grants_returns_the_targets_in_ledger_order(adapter):
++    store = store_of()
++    enlist(store.ledger, "b", 0)
++    enlist(store.ledger, "a", 0)
++    assert SnapshotEvaluator(adapter, grant_store=store).sync_grants() == ["a", "b"]
++
++
++def test_sync_grants_settles_every_target_it_started(adapter):
++    adapter.sync_grants_config.side_effect = [None, RuntimeError("boom")]
++    store = store_of()
++    enlist(store.ledger, "a", 0)
++    enlist(store.ledger, "b", 0)
++    SnapshotEvaluator(adapter, grant_store=store).sync_grants()
++    assert store.ledger.view("a").stage is GrantStage.CURRENT
++    assert store.ledger.view("b").stage is GrantStage.PENDING
++    assert store.ledger.summary()["syncing"] == 0
++
++
++def test_sync_grants_uses_the_adapter_of_the_entry_gateway(adapter, mocker):
++    other = mocker.Mock()
++    other.dialect = "duckdb"
++    other.with_settings.return_value = other
++    store = store_of()
++    store.ledger.enlist("t", "m", {"select": ["r"]}, 0, kind="view", gateway="second")
++    SnapshotEvaluator({"first": adapter, "second": other}, grant_store=store).sync_grants()
++    assert adapter.sync_grants_config.call_count == 0
++    assert other.sync_grants_config.call_count == 1
++    assert other.sync_grants_config.call_args.args[2] == DataObjectType.VIEW
++
++
++def test_an_unknown_gateway_fails_the_sync(adapter):
++    store = store_of()
++    store.ledger.enlist("t", "m", {"select": ["r"]}, 0, gateway="gone")
++    SnapshotEvaluator(adapter, grant_store=store).sync_grants()
++    view = store.ledger.view("t")
++    assert view.stage is GrantStage.PENDING
++    assert view.used == 1
++
++
++def test_an_unknown_kind_fails_the_sync(adapter):
++    store = store_of()
++    store.ledger.enlist("t", "m", {"select": ["r"]}, 0, kind="sculpture")
++    SnapshotEvaluator(adapter, grant_store=store).sync_grants()
++    assert store.ledger.view("t").used == 1
++    assert adapter.sync_grants_config.call_count == 0
++
++
++# Saving
++
++
++def test_the_store_is_saved_before_the_sync_runs(adapter, make_snapshot, tmp_path):
++    path = tmp_path / "ledger.bin"
++    store = store_of(path)
++    snapshot = snapshot_of(make_snapshot)
++    seen = []
++
++    def sync(table, grants, kind):
++        back = GrantLedger.read(path.read_bytes(), rules(), 0)
++        seen.append(back.view(physical(snapshot)).used)
++
++    adapter.sync_grants_config.side_effect = sync
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    assert seen == [1]
++
++
++def test_the_store_is_saved_after_the_syncs_are_settled(adapter, make_snapshot, tmp_path):
++    path = tmp_path / "ledger.bin"
++    store = store_of(path)
++    snapshot = snapshot_of(make_snapshot)
++    SnapshotEvaluator(adapter, grant_store=store).create([snapshot], {})
++    assert path.read_bytes() == store.ledger.write()
++    back = GrantLedger.read(path.read_bytes(), rules(), 0)
++    assert back.view(physical(snapshot)).stage is GrantStage.CURRENT
++
++
++# A new process picking up the file
++
++
++def died_mid_sync(path, tries=2):
++    # A process enlisted "t", failed every try but the last, and died while the
++    # last sync was running.
++    ledger = GrantLedger(rules(tries=tries, retry_after=0))
++    enlist(ledger, "t", 0)
++    for now in range(tries - 1):
++        ledger.select(now)
++        ledger.settle("t", FAILED, now)
++    ledger.select(50)
++    path.write_bytes(ledger.write())
++
++
++def test_a_target_caught_on_its_last_try_is_not_synced_by_the_next_process(adapter, tmp_path):
++    path = tmp_path / "ledger.bin"
++    died_mid_sync(path)
++    store = GrantStore(rules(tries=2, retry_after=0), path, clock=Ticker(500))
++    assert len(SnapshotEvaluator(adapter, grant_store=store).sync_grants()) == 0
++    assert adapter.sync_grants_config.call_count == 0
++
++
++def test_a_target_caught_on_its_last_try_is_abandoned_by_the_next_process(adapter, tmp_path):
++    path = tmp_path / "ledger.bin"
++    died_mid_sync(path, tries=3)
++    store = GrantStore(rules(tries=3, retry_after=0), path, clock=Ticker(500))
++    SnapshotEvaluator(adapter, grant_store=store).sync_grants()
++    assert store.ledger.view("t").stage is GrantStage.ABANDONED
++
++
++def test_a_target_caught_with_tries_left_is_synced_by_the_next_process(adapter, tmp_path):
++    path = tmp_path / "ledger.bin"
++    died_mid_sync(path, tries=2)
++    store = GrantStore(rules(tries=3, retry_after=0), path, clock=Ticker(500))
++    assert SnapshotEvaluator(adapter, grant_store=store).sync_grants() == ["t"]
++    assert store.ledger.view("t").stage is GrantStage.CURRENT
+diff --git a/tests/core/grant_ledger/test_inspection.py b/tests/core/grant_ledger/test_inspection.py
+new file mode 100644
+index 00000000..058d062a
+--- /dev/null
++++ b/tests/core/grant_ledger/test_inspection.py
+@@ -0,0 +1,185 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantStage
++
++from .support import FAILED, APPLIED, enlist, enlisted, fail_once, apply_once, make_ledger
++
++
++def test_a_view_is_immutable():
++    view = enlisted("t").view("t")
++    with pytest.raises(AttributeError):
++        view.used = 9
++
++
++def test_a_view_does_not_change_when_the_ledger_does():
++    ledger = enlisted("t")
++    view = ledger.view("t")
++    ledger.select(0)
++    assert view.stage is GrantStage.PENDING
++    assert view.used == 0
++
++
++def test_the_grants_of_a_view_do_not_change_when_the_ledger_does():
++    ledger = enlisted("t")
++    view = ledger.view("t")
++    enlist(ledger, "t", 1, grants={"insert": ["w"]})
++    assert view.grants == {"select": ["reader"]}
++
++
++def test_changing_the_grants_of_a_view_does_not_change_the_ledger():
++    ledger = enlisted("t")
++    ledger.view("t").grants["select"].append("intruder")
++    assert ledger.view("t").grants == {"select": ["reader"]}
++
++
++def test_a_view_reports_the_model_kind_gateway_and_weight():
++    ledger = make_ledger()
++    ledger.enlist("t", "db.m", {"select": ["a", "b"]}, 0, kind="view", gateway="g")
++    view = ledger.view("t")
++    assert view.model == "db.m"
++    assert view.kind == "view"
++    assert view.gateway == "g"
++    assert view.weight == 2
++
++
++def test_views_with_the_same_fields_are_equal():
++    ledger = enlisted("t")
++    assert ledger.view("t") == ledger.view("t")
++
++
++def test_a_pending_view_is_open():
++    view = enlisted("t").view("t")
++    assert view.is_open is True
++    assert view.is_closed is False
++
++
++def test_a_current_view_has_only_a_recheck_instant():
++    ledger = enlisted("t", recheck_after=100)
++    view = apply_once(ledger, "t", 5)
++    assert view.recheck_at == 105
++    assert view.eligible_at is None
++    assert view.started_at is None
++    assert view.is_open is True
++
++
++def test_an_abandoned_view_has_no_instant():
++    ledger = enlisted("t", tries=1)
++    view = fail_once(ledger, "t", 0)
++    assert view.eligible_at is None
++    assert view.started_at is None
++    assert view.recheck_at is None
++
++
++def test_the_view_reports_the_lane_name():
++    assert enlisted("t").view("t").lane == "p"
++
++
++def test_view_raises_key_error_for_an_uncurrent_target():
++    with pytest.raises(KeyError):
++        enlisted("t").view("other")
++
++
++def test_tries_left_raises_key_error_for_an_uncurrent_target():
++    with pytest.raises(KeyError):
++        enlisted("t").tries_left("other")
++
++
++def test_views_are_in_ascending_order_of_target():
++    ledger = enlisted("c", "a", "b")
++    assert [v.target for v in ledger.views()] == ["a", "b", "c"]
++
++
++def test_views_returns_a_new_list_each_time():
++    ledger = enlisted("a")
++    ledger.views().clear()
++    assert len(ledger.views()) == 1
++
++
++def test_abandoned_lists_only_abandoned_targets():
++    ledger = enlisted("a", "b", "c", tries=1)
++    ledger.select(0)
++    ledger.settle("a", APPLIED, 0)
++    ledger.settle("b", FAILED, 0)
++    assert [v.target for v in ledger.abandoned()] == ["b"]
++
++
++def test_the_tries_left_to_a_current_target_are_the_lane_tries():
++    ledger = enlisted("t", tries=4, retry_after=0)
++    fail_once(ledger, "t", 0)
++    apply_once(ledger, "t", 1)
++    assert ledger.tries_left("t") == 4
++
++
++def test_an_abandoned_target_has_no_tries_left():
++    ledger = enlisted("t", tries=1)
++    fail_once(ledger, "t", 0)
++    assert ledger.tries_left("t") == 0
++
++
++def test_the_next_due_instant_is_the_earliest_eligible_instant():
++    ledger = make_ledger()
++    enlist(ledger, "a", 300)
++    enlist(ledger, "b", 100)
++    assert ledger.next_due() == 100
++
++
++def test_the_next_due_instant_includes_recheck_instants():
++    ledger = enlisted("a", recheck_after=50)
++    apply_once(ledger, "a", 0)
++    enlist(ledger, "b", 80)
++    assert ledger.next_due() == 50
++
++
++def test_syncing_and_abandoned_targets_have_no_due_instant():
++    ledger = enlisted("a", "b", tries=1)
++    ledger.select(0)
++    ledger.settle("b", FAILED, 0)
++    assert ledger.next_due() is None
++
++
++def test_an_empty_ledger_has_no_next_due_instant():
++    assert make_ledger().next_due() is None
++
++
++def test_the_summary_counts_entries_by_stage():
++    ledger = enlisted("a", "b", "c", "d", tries=1)
++    ledger.select(0, limit=3)
++    ledger.settle("a", APPLIED, 0)
++    ledger.settle("b", FAILED, 0)
++    assert ledger.summary() == {"current": 1, "pending": 1, "syncing": 1, "abandoned": 1}
++
++
++def test_an_empty_summary_has_all_four_keys():
++    assert make_ledger().summary() == {"current": 0, "pending": 0, "syncing": 0, "abandoned": 0}
++
++
++def test_a_new_ledger_has_every_tally_at_zero():
++    tallies = make_ledger().tallies()
++    assert set(tallies) == {
++        "enlisted",
++        "requested",
++        "started",
++        "deferred",
++        "applied",
++        "failed",
++        "skipped",
++        "abandoned",
++        "revived",
++    }
++    assert set(tallies.values()) == {0}
++
++
++def test_the_tallies_returned_are_a_copy():
++    ledger = enlisted("t")
++    ledger.tallies()["enlisted"] = 50
++    assert ledger.tallies()["enlisted"] == 1
++
++
++def test_the_length_is_the_number_of_entries():
++    assert len(enlisted("a", "b")) == 2
++
++
++def test_something_that_is_not_a_target_name_is_not_in_the_ledger():
++    ledger = enlisted("a")
++    assert ["a"] not in ledger
++    assert 5 not in ledger
+diff --git a/tests/core/grant_ledger/test_lanes.py b/tests/core/grant_ledger/test_lanes.py
+new file mode 100644
+index 00000000..184ed777
+--- /dev/null
++++ b/tests/core/grant_ledger/test_lanes.py
+@@ -0,0 +1,132 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantLane
++
++
++def test_a_lane_has_the_documented_defaults():
++    lane = GrantLane("p")
++    assert lane.name == "p"
++    assert lane.tries == 3
++    assert lane.retry_after == 300000
++    assert lane.recheck_after == 86400000
++    assert lane.allowance == 100
++    assert lane.window == 3600000
++
++
++def test_a_lane_keeps_the_limits_it_was_given():
++    lane = GrantLane("p", tries=5, retry_after=10, recheck_after=20, allowance=7, window=30)
++    assert (lane.tries, lane.retry_after, lane.recheck_after) == (5, 10, 20)
++    assert (lane.allowance, lane.window) == (7, 30)
++
++
++def test_a_lane_refuses_an_empty_name():
++    with pytest.raises(ValueError):
++        GrantLane("")
++
++
++def test_a_lane_refuses_a_name_that_is_not_a_string():
++    with pytest.raises(ValueError):
++        GrantLane(3)
++
++
++def test_a_lane_refuses_a_limit_that_is_not_an_integer():
++    with pytest.raises(ValueError):
++        GrantLane("p", allowance=2.0)
++
++
++def test_a_lane_refuses_a_boolean_limit():
++    with pytest.raises(ValueError):
++        GrantLane("p", tries=True)
++
++
++def test_a_lane_refuses_no_tries():
++    with pytest.raises(ValueError):
++        GrantLane("p", tries=0)
++
++
++def test_a_lane_refuses_no_allowance():
++    with pytest.raises(ValueError):
++        GrantLane("p", allowance=0)
++
++
++def test_a_lane_refuses_an_empty_window():
++    with pytest.raises(ValueError):
++        GrantLane("p", window=0)
++
++
++def test_a_lane_refuses_a_negative_retry_wait():
++    with pytest.raises(ValueError):
++        GrantLane("p", retry_after=-1)
++
++
++def test_a_lane_refuses_a_negative_recheck_wait():
++    with pytest.raises(ValueError):
++        GrantLane("p", recheck_after=-1)
++
++
++def test_a_lane_accepts_zero_waits():
++    lane = GrantLane("p", retry_after=0, recheck_after=0)
++    assert lane.retry_after == 0
++    assert lane.recheck_after == 0
++
++
++def test_a_recheck_wait_shorter_than_the_retry_wait_is_accepted():
++    assert GrantLane("p", retry_after=500, recheck_after=100).recheck_after == 100
++
++
++def test_a_lane_is_immutarget():
++    lane = GrantLane("p")
++    with pytest.raises(AttributeError):
++        lane.allowance = 3
++    assert lane.allowance == 100
++
++
++def test_assigning_to_a_lane_raises_attribute_error():
++    lane = GrantLane("p")
++    with pytest.raises(AttributeError):
++        lane.name = "q"
++
++
++def test_lanes_with_the_same_name_and_limits_are_equal():
++    assert GrantLane("p", allowance=4) == GrantLane("p", allowance=4)
++
++
++def test_lanes_with_different_limits_differ():
++    assert GrantLane("p", allowance=4) != GrantLane("p", allowance=5)
++
++
++def test_the_first_delay_is_the_retry_wait():
++    assert GrantLane("p", retry_after=1000).delay(1) == 1000
++
++
++def test_the_delay_doubles_with_each_try_used():
++    lane = GrantLane("p", retry_after=1000, recheck_after=100000)
++    assert lane.delay(2) == 2000
++    assert lane.delay(3) == 4000
++    assert lane.delay(4) == 8000
++
++
++def test_the_delay_never_exceeds_the_recheck_wait():
++    lane = GrantLane("p", retry_after=1000, recheck_after=5000)
++    assert lane.delay(3) == 4000
++    assert lane.delay(4) == 5000
++    assert lane.delay(40) == 5000
++
++
++def test_a_zero_retry_wait_has_no_delay():
++    assert GrantLane("p", retry_after=0).delay(5) == 0
++
++
++def test_the_delay_refuses_zero_tries_used():
++    with pytest.raises(ValueError):
++        GrantLane("p").delay(0)
++
++
++def test_the_delay_refuses_a_boolean():
++    with pytest.raises(ValueError):
++        GrantLane("p").delay(True)
++
++
++def test_the_delay_refuses_a_float():
++    with pytest.raises(ValueError):
++        GrantLane("p").delay(1.0)
+diff --git a/tests/core/grant_ledger/test_operators.py b/tests/core/grant_ledger/test_operators.py
+new file mode 100644
+index 00000000..6b98fec4
+--- /dev/null
++++ b/tests/core/grant_ledger/test_operators.py
+@@ -0,0 +1,130 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantStage
++
++from .support import FAILED, enlist, enlisted, fail_once, apply_once
++
++
++def abandoned_target(tries=1, applied=False):
++    ledger = enlisted("t", tries=tries, retry_after=0, recheck_after=10)
++    if applied:
++        apply_once(ledger, "t", 0)
++    for now in range(tries):
++        fail_once(ledger, "t", 10 + now)
++    assert ledger.view("t").stage is GrantStage.ABANDONED
++    return ledger
++
++
++def test_reviving_gives_an_abandoned_target_a_new_series():
++    ledger = abandoned_target(tries=2)
++    assert ledger.revive("t", 500) is True
++    view = ledger.view("t")
++    assert view.stage is GrantStage.PENDING
++    assert view.used == 0
++    assert view.eligible_at == 500
++
++
++def test_a_revived_target_can_be_synced_again():
++    ledger = abandoned_target()
++    ledger.revive("t", 500)
++    assert ledger.select(500) == ["t"]
++
++
++def test_a_revived_target_has_its_full_allowance():
++    ledger = abandoned_target(tries=2)
++    ledger.revive("t", 500)
++    assert ledger.tries_left("t") == 2
++
++
++def test_reviving_keeps_the_grants():
++    ledger = abandoned_target(applied=True)
++    ledger.revive("t", 500)
++    assert ledger.view("t").grants == {"select": ["reader"]}
++
++
++def test_reviving_counts_one_revived():
++    ledger = abandoned_target()
++    ledger.revive("t", 500)
++    assert ledger.tallies()["revived"] == 1
++
++
++def test_reviving_a_pending_target_does_nothing():
++    ledger = enlisted("t")
++    assert ledger.revive("t", 5) is False
++    assert ledger.view("t").eligible_at == 0
++    assert ledger.tallies()["revived"] == 0
++
++
++def test_reviving_a_current_target_does_nothing():
++    ledger = enlisted("t")
++    apply_once(ledger, "t", 0)
++    assert ledger.revive("t", 5) is False
++    assert ledger.view("t").stage is GrantStage.CURRENT
++
++
++def test_reviving_a_syncing_target_does_nothing():
++    ledger = enlisted("t")
++    ledger.select(0)
++    assert ledger.revive("t", 5) is False
++    assert ledger.view("t").stage is GrantStage.SYNCING
++
++
++def test_reviving_an_unknown_target_returns_false():
++    assert enlisted("t").revive("other", 0) is False
++
++
++def test_reviving_refuses_a_name_that_is_not_a_string():
++    with pytest.raises(ValueError):
++        enlisted("t").revive(5, 0)
++
++
++def test_reviving_refuses_a_float_instant():
++    with pytest.raises(ValueError):
++        abandoned_target().revive("t", 1.5)
++
++
++def test_forgetting_removes_the_entry():
++    ledger = enlisted("t", "u")
++    assert ledger.forget("t") is True
++    assert "t" not in ledger
++    assert len(ledger) == 1
++
++
++def test_forgetting_an_abandoned_target_removes_it():
++    ledger = abandoned_target()
++    assert ledger.forget("t") is True
++    assert len(ledger) == 0
++
++
++def test_forgetting_an_unknown_target_returns_false():
++    assert enlisted("t").forget("other") is False
++
++
++def test_forgetting_counts_nothing():
++    ledger = enlisted("t")
++    before = ledger.tallies()
++    ledger.forget("t")
++    assert ledger.tallies() == before
++
++
++def test_a_forgotten_sync_can_no_longer_be_settled():
++    ledger = enlisted("t")
++    ledger.select(0)
++    ledger.forget("t")
++    with pytest.raises(KeyError):
++        ledger.settle("t", FAILED, 1)
++
++
++def test_a_forgotten_target_enlisted_again_starts_afresh():
++    ledger = abandoned_target()
++    ledger.forget("t")
++    view = enlist(ledger, "t", 900, grants={"select": ["other"]})
++    assert view.stage is GrantStage.PENDING
++    assert view.used == 0
++    assert view.eligible_at == 900
++    assert ledger.tallies()["enlisted"] == 2
++
++
++def test_forgetting_refuses_a_name_that_is_not_a_string():
++    with pytest.raises(ValueError):
++        enlisted("t").forget(None)
+diff --git a/tests/core/grant_ledger/test_pick_up.py b/tests/core/grant_ledger/test_pick_up.py
+new file mode 100644
+index 00000000..becd9ddc
+--- /dev/null
++++ b/tests/core/grant_ledger/test_pick_up.py
+@@ -0,0 +1,391 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantLedger, GrantLane, GrantRules, GrantStage
++
++from .support import (
++    enlist,
++    FAILED,
++    APPLIED,
++    enlisted,
++    fail_once,
++    apply_once,
++    make_lane,
++    make_ledger,
++    make_rules,
++    picked_up,
++)
++
++
++def caught_on_its_last_try(tries=2):
++    # Every try but the last failed; the last sync was in progress when the
++    # ledger was written down.
++    ledger = enlisted("t", tries=tries, retry_after=0)
++    for now in range(tries - 1):
++        fail_once(ledger, "t", now)
++    assert ledger.select(100) == ["t"]
++    return ledger
++
++
++def two_with_two_used():
++    # Two targets have each used two of the three tries their lane allowed; one
++    # was caught mid-sync, the other was pending, waiting for its next try.
++    ledger = enlisted("caught", "waiting", tries=3, retry_after=0)
++    assert ledger.select(0) == ["caught", "waiting"]
++    ledger.settle("caught", FAILED, 0)
++    ledger.settle("waiting", FAILED, 0)
++    assert ledger.select(10) == ["caught", "waiting"]
++    ledger.settle("waiting", FAILED, 10)
++    return ledger
++
++
++# Writing down
++
++
++def test_writing_produces_bytes():
++    assert isinstance(enlisted("t").write(), bytes)
++
++
++def test_writing_does_not_change_the_ledger():
++    ledger = enlisted("t")
++    ledger.select(0)
++    ledger.write()
++    assert ledger.view("t").stage is GrantStage.SYNCING
++    assert ledger.tallies()["started"] == 1
++
++
++def test_writing_the_same_ledger_twice_gives_the_same_bytes():
++    ledger = enlisted("b", "a")
++    assert ledger.write() == ledger.write()
++
++
++def test_reading_refuses_rules_of_another_type():
++    with pytest.raises(ValueError):
++        GrantLedger.read(enlisted("t").write(), None, 0)
++
++
++def test_reading_refuses_a_non_integer_instant():
++    with pytest.raises(ValueError):
++        GrantLedger.read(enlisted("t").write(), make_rules(), 1.5)
++
++
++# What comes back
++
++
++def test_a_picked_up_ledger_has_the_same_entries():
++    back = picked_up(enlisted("b", "a"))
++    assert [v.target for v in back.views()] == ["a", "b"]
++
++
++def test_a_picked_up_ledger_uses_the_rules_given_to_the_read():
++    rules = make_rules(tries=7)
++    back = picked_up(enlisted("t"), rules)
++    assert back.rules is rules
++    assert back.tries_left("t") == 7
++
++
++def test_a_current_entry_comes_back_current_with_its_grants():
++    ledger = make_ledger(recheck_after=5000)
++    enlist(ledger, "t", 0, grants={"update": ["z"], "select": ["b", "a"]}, kind="view", gateway="g")
++    apply_once(ledger, "t", 0)
++    view = picked_up(ledger, make_rules(recheck_after=5000), now=100).view("t")
++    assert view.stage is GrantStage.CURRENT
++    assert view.recheck_at == 5000
++    assert list(view.grants) == ["update", "select"]
++    assert view.grants == {"update": ["z"], "select": ["b", "a"]}
++    assert view.kind == "view"
++    assert view.gateway == "g"
++    assert view.model == "t"
++
++
++def test_a_current_entry_keeps_its_recheck_instant_under_other_limits():
++    ledger = enlisted("t", recheck_after=5000)
++    apply_once(ledger, "t", 0)
++    view = picked_up(ledger, make_rules(recheck_after=10), now=100).view("t")
++    assert view.stage is GrantStage.CURRENT
++    assert view.recheck_at == 5000
++
++
++def test_a_pending_entry_keeps_its_eligible_instant():
++    ledger = enlisted("t", retry_after=1000)
++    fail_once(ledger, "t", 0)
++    view = picked_up(ledger, now=500).view("t")
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 1000
++
++
++def test_a_pending_entry_keeps_its_used_tries():
++    ledger = enlisted("t", retry_after=1000)
++    fail_once(ledger, "t", 0)
++    assert picked_up(ledger, now=500).view("t").used == 1
++
++
++def test_a_pending_entry_keeps_its_grants_and_weight():
++    ledger = make_ledger(retry_after=1000)
++    enlist(ledger, "t", 0, grants={"select": ["a", "b", "c"]})
++    fail_once(ledger, "t", 10)
++    view = picked_up(ledger, now=20).view("t")
++    assert view.grants == {"select": ["a", "b", "c"]}
++    assert view.weight == 3
++
++
++def test_an_abandoned_entry_comes_back_abandoned():
++    ledger = enlisted("t", tries=1)
++    fail_once(ledger, "t", 0)
++    view = picked_up(ledger, make_rules(tries=1), now=500).view("t")
++    assert view.stage is GrantStage.ABANDONED
++    assert view.used == 1
++
++
++def test_an_abandoned_entry_stays_abandoned_under_a_larger_allowance():
++    ledger = enlisted("t", tries=1)
++    fail_once(ledger, "t", 0)
++    assert picked_up(ledger, make_rules(tries=5), now=500).view("t").is_closed is True
++
++
++def test_a_sync_in_progress_is_eligible_at_the_read():
++    ledger = enlisted("t")
++    ledger.select(0)
++    view = picked_up(ledger, now=500).view("t")
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 500
++    assert view.started_at is None
++
++
++def test_a_sync_in_progress_keeps_the_try_it_took():
++    ledger = enlisted("t")
++    ledger.select(0)
++    back = picked_up(ledger, now=500)
++    assert back.view("t").used == 1
++    assert back.tries_left("t") == 2
++
++
++def test_a_sync_in_progress_can_start_again_after_the_read():
++    ledger = enlisted("t")
++    ledger.select(0)
++    assert picked_up(ledger, now=500).select(500) == ["t"]
++
++
++def test_nothing_is_syncing_after_a_read():
++    ledger = enlisted("a", "b")
++    ledger.select(0)
++    assert picked_up(ledger, now=5).summary()["syncing"] == 0
++
++
++def test_entries_the_new_rules_do_not_cover_are_dropped():
++    ledger = enlisted("mart.x", "raw.x")
++    back = picked_up(ledger, make_rules(pattern="raw.*"))
++    assert "mart.x" not in back
++    assert "raw.x" in back
++
++
++def test_an_entry_routed_to_another_lane_belongs_to_it_now():
++    rules = GrantRules((make_lane("other", tries=5),), (("*", "other"),))
++    back = picked_up(enlisted("t"), rules)
++    assert back.view("t").lane == "other"
++    assert back.tries_left("t") == 5
++
++
++def test_a_picked_up_ledger_starts_its_tallies_at_zero():
++    ledger = enlisted("a", "b", tries=1)
++    fail_once(ledger, "a", 0)
++    back = picked_up(ledger, make_rules(tries=1))
++    assert set(back.tallies().values()) == {0}
++
++
++def test_picking_up_takes_nothing_from_the_allowance():
++    ledger = enlisted("t", allowance=10)
++    ledger.select(0)
++    back = picked_up(ledger, make_rules(allowance=10), now=1)
++    assert back.allowance_left("p", 1) == 10
++
++
++# The series across a restart
++
++
++def test_a_series_with_nothing_left_is_abandoned_on_pick_up():
++    # The interrupted sync WAS the last try the lane allows, and the lane is
++    # the same on both sides of the restart.
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=2), now=500)
++    assert back.view("t").stage is GrantStage.ABANDONED
++
++
++def test_a_series_with_nothing_left_is_not_synced_after_pick_up():
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=2), now=500)
++    assert len(back.select(500)) == 0
++
++
++def test_a_series_with_nothing_left_is_listed_as_abandoned_after_pick_up():
++    back = picked_up(caught_on_its_last_try(3), make_rules(tries=3), now=500)
++    assert [v.target for v in back.abandoned()] == ["t"]
++
++
++def test_the_summary_after_pick_up_counts_a_spent_series_as_abandoned():
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=2), now=500)
++    assert back.summary() == {"current": 0, "pending": 0, "syncing": 0, "abandoned": 1}
++
++
++def test_a_spent_series_has_no_due_instant_after_pick_up():
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=2), now=500)
++    assert back.next_due() is None
++
++
++def test_tries_left_and_selection_agree_after_a_restart():
++    # The invariant the wrong answer breaks: an open entry has tries left.
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=2), now=500)
++    open_before = back.view("t").is_open
++    left_before = back.tries_left("t")
++    started = back.select(500)
++    if open_before:
++        assert left_before > 0
++    else:
++        assert len(started) == 0
++
++
++def test_a_single_try_caught_in_progress_is_abandoned_on_pick_up():
++    back = picked_up(caught_on_its_last_try(1), make_rules(tries=1), now=500)
++    assert back.view("t").is_closed is True
++
++
++def test_picking_up_when_the_allowance_has_been_cut():
++    back = picked_up(two_with_two_used(), make_rules(tries=2), now=500)
++    assert back.view("caught").stage is GrantStage.ABANDONED
++    assert back.view("waiting").stage is GrantStage.ABANDONED
++
++
++def test_a_cut_allowance_starts_nothing():
++    back = picked_up(two_with_two_used(), make_rules(tries=2), now=500)
++    assert len(back.select(500)) == 0
++
++
++def test_moving_to_a_lane_with_fewer_tries_abandons_a_spent_series():
++    rules = GrantRules((make_lane("small", tries=1),), (("*", "small"),))
++    ledger = enlisted("t", retry_after=0)
++    fail_once(ledger, "t", 0)
++    back = picked_up(ledger, rules, now=5)
++    assert back.view("t").is_closed is True
++
++
++def test_a_spent_series_found_on_pick_up_keeps_its_grants():
++    ledger = enlisted("t", tries=1, recheck_after=10)
++    apply_once(ledger, "t", 0)
++    ledger.select(10)
++    back = picked_up(ledger, make_rules(tries=1, recheck_after=10), now=500)
++    assert back.view("t").is_closed is True
++    assert back.view("t").grants == {"select": ["reader"]}
++
++
++def test_a_spent_series_found_on_pick_up_can_be_revived():
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=2), now=500)
++    assert back.revive("t", 600) is True
++    assert back.select(600) == ["t"]
++
++
++# Controls
++
++
++def test_a_grown_allowance_leaves_a_series_runnable():
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=4), now=500)
++    assert back.view("t").is_open is True
++    assert back.select(500) == ["t"]
++
++
++def test_a_grown_allowance_keeps_the_tries_already_used():
++    back = picked_up(caught_on_its_last_try(), make_rules(tries=4), now=500)
++    assert back.view("t").used == 2
++    assert back.tries_left("t") == 2
++
++
++def test_a_series_with_tries_left_is_not_abandoned_on_pick_up():
++    ledger = enlisted("t", tries=3, retry_after=0)
++    fail_once(ledger, "t", 0)
++    ledger.select(1)
++    back = picked_up(ledger, make_rules(tries=3), now=500)
++    assert back.view("t").stage is GrantStage.PENDING
++    assert back.view("t").used == 2
++
++
++def test_an_applied_sync_after_a_restart_ends_the_series():
++    ledger = enlisted("t", tries=4, retry_after=0)
++    fail_once(ledger, "t", 0)
++    back = picked_up(ledger, make_rules(tries=4), now=500)
++    back.select(500)
++    back.settle("t", APPLIED, 501)
++    assert back.view("t").used == 0
++    assert back.tries_left("t") == 4
++
++
++def test_a_current_entry_is_not_abandoned_by_a_cut_allowance():
++    ledger = enlisted("t", tries=3, recheck_after=100000)
++    apply_once(ledger, "t", 0)
++    back = picked_up(ledger, make_rules(tries=1), now=500)
++    assert back.view("t").stage is GrantStage.CURRENT
++
++
++# Damaged data
++
++
++def test_unrelated_bytes_are_refused():
++    with pytest.raises(ValueError):
++        GrantLedger.read(b"definitely not a ledger", make_rules(), 0)
++
++
++def test_text_instead_of_bytes_is_refused():
++    with pytest.raises(ValueError):
++        GrantLedger.read("entries", make_rules(), 0)
++
++
++def test_a_truncated_ledger_is_refused():
++    data = enlisted("a", "b").write()
++    with pytest.raises(ValueError):
++        GrantLedger.read(data[:-1], make_rules(), 0)
++
++
++def test_a_ledger_cut_in_half_is_refused():
++    data = enlisted("a", "b").write()
++    with pytest.raises(ValueError):
++        GrantLedger.read(data[: len(data) // 2], make_rules(), 0)
++
++
++def test_a_ledger_with_bytes_appended_is_refused():
++    data = enlisted("t").write()
++    with pytest.raises(ValueError):
++        GrantLedger.read(data + b"\x00", make_rules(), 0)
++
++
++def test_a_ledger_with_its_first_byte_flipped_is_refused():
++    data = bytearray(enlisted("t").write())
++    data[0] ^= 0x01
++    with pytest.raises(ValueError):
++        GrantLedger.read(bytes(data), make_rules(), 0)
++
++
++def test_a_ledger_with_its_last_byte_flipped_is_refused():
++    data = bytearray(enlisted("t").write())
++    data[-1] ^= 0x01
++    with pytest.raises(ValueError):
++        GrantLedger.read(bytes(data), make_rules(), 0)
++
++
++def test_a_ledger_with_a_middle_byte_flipped_is_refused():
++    data = bytearray(enlisted("a", "b").write())
++    data[len(data) // 2] ^= 0x20
++    with pytest.raises(ValueError):
++        GrantLedger.read(bytes(data), make_rules(), 0)
++
++
++def test_every_single_byte_change_is_refused():
++    ledger = enlisted("t")
++    apply_once(ledger, "t", 0)
++    data = ledger.write()
++    for index in range(len(data)):
++        damaged = bytearray(data)
++        damaged[index] ^= 0x04
++        with pytest.raises(ValueError):
++            GrantLedger.read(bytes(damaged), make_rules(), 0)
++
++
++def test_a_default_lane_ledger_round_trips():
++    ledger = GrantLedger()
++    enlist(ledger, "t", 0)
++    back = GrantLedger.read(ledger.write(), GrantRules((GrantLane("default"),), (("*", "default"),)), 0)
++    assert back.view("t").lane == "default"
+diff --git a/tests/core/grant_ledger/test_rules.py b/tests/core/grant_ledger/test_rules.py
+new file mode 100644
+index 00000000..9647e131
+--- /dev/null
++++ b/tests/core/grant_ledger/test_rules.py
+@@ -0,0 +1,113 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantLedger, GrantLane, GrantRules
++
++
++def two_lanes():
++    return GrantRules(
++        (GrantLane("raw", tries=2), GrantLane("rest")),
++        (("db.raw.*", "raw"), ("*", "rest")),
++    )
++
++
++def test_rules_keep_their_lanes_in_order():
++    rules = two_lanes()
++    assert [p.name for p in rules.lanes] == ["raw", "rest"]
++    assert isinstance(rules.lanes, tuple)
++
++
++def test_rules_keep_their_routes_in_order_as_tuples():
++    assert two_lanes().routes == (("db.raw.*", "raw"), ("*", "rest"))
++
++
++def test_a_route_may_be_a_list():
++    rules = GrantRules((GrantLane("p"),), [["*", "p"]])
++    assert rules.routes == (("*", "p"),)
++
++
++def test_lane_returns_the_named_lane():
++    assert two_lanes().lane("raw").tries == 2
++
++
++def test_lane_raises_key_error_for_an_unknown_name():
++    with pytest.raises(KeyError):
++        two_lanes().lane("nope")
++
++
++def test_the_first_matching_route_picks_the_lane():
++    rules = two_lanes()
++    assert rules.lane_for("db.raw.orders").name == "raw"
++    assert rules.lane_for("db.mart.orders").name == "rest"
++
++
++def test_matching_is_case_sensitive():
++    rules = GrantRules((GrantLane("p"),), (("db.raw.*", "p"),))
++    assert rules.lane_for("db.raw.orders".upper()) is None
++
++
++def test_a_target_no_route_matches_has_no_lane():
++    rules = GrantRules((GrantLane("p"),), (("db.raw.*", "p"),))
++    assert rules.lane_for("db.mart.x") is None
++
++
++def test_rules_without_arguments_cover_nothing():
++    rules = GrantRules()
++    assert len(rules.lanes) == 0
++    assert len(rules.routes) == 0
++    assert rules.lane_for("anything") is None
++
++
++def test_rules_refuse_something_that_is_not_a_lane():
++    with pytest.raises(ValueError):
++        GrantRules(("p",))
++
++
++def test_rules_refuse_two_lanes_with_one_name():
++    with pytest.raises(ValueError):
++        GrantRules((GrantLane("p"), GrantLane("p", allowance=2)))
++
++
++def test_rules_refuse_a_string_as_a_route():
++    with pytest.raises(ValueError):
++        GrantRules((GrantLane("p"),), ("*p",))
++
++
++def test_rules_refuse_a_route_of_three_items():
++    with pytest.raises(ValueError):
++        GrantRules((GrantLane("p"),), (("*", "p", "x"),))
++
++
++def test_rules_refuse_an_empty_pattern():
++    with pytest.raises(ValueError):
++        GrantRules((GrantLane("p"),), (("", "p"),))
++
++
++def test_rules_refuse_a_route_to_an_unknown_lane():
++    with pytest.raises(ValueError):
++        GrantRules((GrantLane("p"),), (("*", "q"),))
++
++
++def test_rules_with_the_same_lanes_and_routes_are_equal():
++    assert two_lanes() == two_lanes()
++
++
++def test_rules_with_routes_in_another_order_differ():
++    lanes = (GrantLane("a"), GrantLane("b"))
++    assert GrantRules(lanes, (("x*", "a"), ("*", "b"))) != GrantRules(
++        lanes, (("*", "b"), ("x*", "a"))
++    )
++
++
++def test_a_ledger_without_rules_uses_the_default_rules():
++    ledger = GrantLedger()
++    assert ledger.rules == GrantRules((GrantLane("default"),), (("*", "default"),))
++
++
++def test_a_ledger_keeps_the_rules_object_it_was_given():
++    rules = two_lanes()
++    assert GrantLedger(rules).rules == rules
++
++
++def test_a_ledger_refuses_rules_of_another_type():
++    with pytest.raises(ValueError):
++        GrantLedger({"lanes": []})
+diff --git a/tests/core/grant_ledger/test_selecting.py b/tests/core/grant_ledger/test_selecting.py
+new file mode 100644
+index 00000000..406b82f5
+--- /dev/null
++++ b/tests/core/grant_ledger/test_selecting.py
+@@ -0,0 +1,174 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantStage
++
++from .support import APPLIED, enlisted, fail_once, apply_once, make_ledger
++
++
++def test_select_starts_the_sync_of_an_eligible_target():
++    ledger = enlisted("t")
++    assert ledger.select(0) == ["t"]
++
++
++def test_select_lists_targets_in_ascending_order():
++    ledger = enlisted("c", "a", "b")
++    assert ledger.select(0) == ["a", "b", "c"]
++
++
++def test_starting_a_sync_uses_one_try():
++    ledger = enlisted("t", tries=3)
++    ledger.select(0)
++    assert ledger.view("t").used == 1
++    assert ledger.tries_left("t") == 2
++
++
++def test_starting_a_sync_moves_the_entry_to_syncing():
++    ledger = enlisted("t")
++    ledger.select(7)
++    view = ledger.view("t")
++    assert view.stage is GrantStage.SYNCING
++    assert view.started_at == 7
++    assert view.eligible_at is None
++
++
++def test_starting_a_sync_counts_one_started():
++    ledger = enlisted("a", "b")
++    ledger.select(0)
++    assert ledger.tallies()["started"] == 2
++
++
++def test_a_target_not_yet_eligible_is_not_listed():
++    ledger = enlisted("t", now=100)
++    assert len(ledger.select(99)) == 0
++    assert ledger.view("t").stage is GrantStage.PENDING
++
++
++def test_a_target_not_yet_eligible_counts_nothing():
++    ledger = enlisted("t", now=100)
++    ledger.select(99)
++    assert ledger.tallies()["deferred"] == 0
++    assert ledger.tallies()["started"] == 0
++
++
++def test_a_target_is_eligible_from_its_eligible_instant():
++    ledger = enlisted("t", now=100)
++    assert ledger.select(100) == ["t"]
++
++
++def test_a_syncing_target_is_not_listed_again():
++    ledger = enlisted("t")
++    ledger.select(0)
++    assert len(ledger.select(1)) == 0
++    assert ledger.view("t").used == 1
++
++
++def test_select_on_an_empty_ledger_lists_nothing():
++    assert len(make_ledger().select(0)) == 0
++
++
++def test_a_limit_caps_the_syncs_of_one_call():
++    ledger = enlisted("a", "b", "c")
++    assert ledger.select(0, limit=2) == ["a", "b"]
++    assert ledger.view("c").stage is GrantStage.PENDING
++
++
++def test_a_target_left_out_by_the_limit_counts_one_deferred():
++    ledger = enlisted("a", "b", "c")
++    ledger.select(0, limit=1)
++    assert ledger.tallies()["deferred"] == 2
++
++
++def test_a_target_left_out_by_the_limit_uses_no_try():
++    ledger = enlisted("a", "b")
++    ledger.select(0, limit=1)
++    assert ledger.view("b").used == 0
++    assert ledger.view("b").eligible_at == 0
++
++
++def test_the_limit_applies_to_one_call_only():
++    ledger = enlisted("a", "b")
++    ledger.select(0, limit=1)
++    assert ledger.select(0, limit=1) == ["b"]
++
++
++def test_a_zero_limit_starts_nothing():
++    ledger = enlisted("a")
++    assert len(ledger.select(0, limit=0)) == 0
++    assert ledger.tallies()["deferred"] == 1
++
++
++def test_select_refuses_a_negative_limit():
++    with pytest.raises(ValueError):
++        enlisted("a").select(0, limit=-1)
++
++
++def test_select_refuses_a_boolean_limit():
++    with pytest.raises(ValueError):
++        enlisted("a").select(0, limit=True)
++
++
++def test_select_refuses_a_float_instant():
++    with pytest.raises(ValueError):
++        enlisted("a").select(1.0)
++
++
++def test_a_current_target_is_not_synced_before_it_is_due():
++    ledger = enlisted("t", recheck_after=5000)
++    apply_once(ledger, "t", 0)
++    assert len(ledger.select(4999)) == 0
++    assert ledger.view("t").stage is GrantStage.CURRENT
++
++
++def test_a_current_target_is_synced_again_once_due():
++    ledger = enlisted("t", recheck_after=5000)
++    apply_once(ledger, "t", 0)
++    assert ledger.select(5000) == ["t"]
++
++
++def test_a_current_target_due_again_starts_a_new_series():
++    ledger = enlisted("t", recheck_after=5000, tries=3)
++    apply_once(ledger, "t", 0)
++    ledger.select(6000)
++    assert ledger.view("t").used == 1
++    assert ledger.tries_left("t") == 2
++
++
++def test_a_due_target_that_cannot_start_is_pending_from_its_recheck_instant():
++    ledger = enlisted("t", recheck_after=5000)
++    apply_once(ledger, "t", 0)
++    ledger.select(6000, limit=0)
++    view = ledger.view("t")
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 5000
++    assert view.recheck_at is None
++
++
++def test_a_due_target_keeps_its_grants():
++    ledger = enlisted("t", recheck_after=10)
++    apply_once(ledger, "t", 0)
++    ledger.select(10)
++    assert ledger.view("t").grants == {"select": ["reader"]}
++
++
++def test_an_abandoned_target_is_not_listed():
++    ledger = enlisted("t", tries=1)
++    fail_once(ledger, "t", 0)
++    assert len(ledger.select(10**9)) == 0
++    assert ledger.tallies()["deferred"] == 0
++
++
++def test_a_failed_target_waits_for_its_delay():
++    ledger = enlisted("t", retry_after=1000)
++    fail_once(ledger, "t", 0)
++    assert len(ledger.select(999)) == 0
++    assert ledger.select(1000) == ["t"]
++
++
++def test_a_target_applied_and_due_restarts_from_a_full_allowance():
++    ledger = enlisted("t", tries=2, retry_after=0, recheck_after=100)
++    fail_once(ledger, "t", 0)
++    ledger.select(1)
++    ledger.settle("t", APPLIED, 1)
++    ledger.select(101)
++    assert ledger.tries_left("t") == 1
++    assert ledger.view("t").stage is GrantStage.SYNCING
+diff --git a/tests/core/grant_ledger/test_settling.py b/tests/core/grant_ledger/test_settling.py
+new file mode 100644
+index 00000000..6c3190b4
+--- /dev/null
++++ b/tests/core/grant_ledger/test_settling.py
+@@ -0,0 +1,220 @@
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantStage
++
++from .support import FAILED, APPLIED, SKIPPED, enlist, enlisted, fail_once, apply_once
++
++
++def syncing(*targets, now=0, **limits):
++    ledger = enlisted(*targets, now=now, **limits)
++    ledger.select(now)
++    return ledger
++
++
++def test_an_applied_sync_makes_the_entry_current():
++    ledger = syncing("t")
++    view = ledger.settle("t", APPLIED, 10)
++    assert view.stage is GrantStage.CURRENT
++    assert view.is_open is True
++
++
++def test_an_applied_sync_keeps_the_grants_of_the_entry():
++    ledger = enlisted("t")
++    enlist(ledger, "t", 0, grants={"select": ["a", "b"], "insert": ["c"]})
++    ledger.select(0)
++    view = ledger.settle("t", APPLIED, 10)
++    assert view.grants == {"select": ["a", "b"], "insert": ["c"]}
++
++
++def test_an_applied_sync_is_due_again_after_the_recheck_wait():
++    ledger = syncing("t", recheck_after=5000)
++    view = ledger.settle("t", APPLIED, 10)
++    assert view.recheck_at == 5010
++    assert view.eligible_at is None
++    assert view.started_at is None
++
++
++def test_an_applied_sync_ends_the_series():
++    ledger = enlisted("t", tries=3, retry_after=0)
++    fail_once(ledger, "t", 0)
++    apply_once(ledger, "t", 1)
++    assert ledger.view("t").used == 0
++    assert ledger.tries_left("t") == 3
++
++
++def test_an_applied_sync_counts_one_applied():
++    ledger = syncing("t")
++    ledger.settle("t", APPLIED, 1)
++    assert ledger.tallies()["applied"] == 1
++
++
++def test_a_failed_sync_keeps_its_try_used():
++    ledger = syncing("t", tries=3)
++    view = ledger.settle("t", FAILED, 0)
++    assert view.used == 1
++    assert ledger.tries_left("t") == 2
++
++
++def test_a_failed_sync_with_tries_left_waits_for_the_delay():
++    ledger = syncing("t", retry_after=1000)
++    view = ledger.settle("t", FAILED, 50)
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 1050
++    assert view.started_at is None
++
++
++def test_the_wait_grows_with_each_failed_try():
++    ledger = enlisted("t", tries=5, retry_after=1000, recheck_after=100000)
++    fail_once(ledger, "t", 0)
++    view = fail_once(ledger, "t", 1000)
++    assert view.eligible_at == 3000
++    view = fail_once(ledger, "t", 3000)
++    assert view.eligible_at == 7000
++
++
++def test_the_wait_is_capped_by_the_recheck_wait():
++    ledger = enlisted("t", tries=5, retry_after=1000, recheck_after=1500)
++    fail_once(ledger, "t", 0)
++    view = fail_once(ledger, "t", 1000)
++    assert view.eligible_at == 2500
++
++
++def test_a_failed_sync_counts_one_failed():
++    ledger = syncing("t")
++    ledger.settle("t", FAILED, 0)
++    assert ledger.tallies()["failed"] == 1
++
++
++def test_the_last_failed_try_abandons_the_target():
++    ledger = enlisted("t", tries=2, retry_after=0)
++    fail_once(ledger, "t", 0)
++    view = fail_once(ledger, "t", 1)
++    assert view.stage is GrantStage.ABANDONED
++    assert view.used == 2
++    assert view.is_closed is True
++
++
++def test_an_abandoned_entry_has_no_instants():
++    ledger = enlisted("t", tries=1)
++    view = fail_once(ledger, "t", 0)
++    assert view.eligible_at is None
++    assert view.started_at is None
++    assert view.recheck_at is None
++
++
++def test_abandoning_counts_one_abandoned():
++    ledger = enlisted("t", tries=1)
++    fail_once(ledger, "t", 0)
++    assert ledger.tallies()["abandoned"] == 1
++    assert ledger.tallies()["failed"] == 1
++
++
++def test_a_target_syncing_on_its_last_try_is_still_syncing():
++    ledger = enlisted("t", tries=2, retry_after=0)
++    fail_once(ledger, "t", 0)
++    ledger.select(1)
++    assert ledger.view("t").stage is GrantStage.SYNCING
++    assert ledger.tries_left("t") == 0
++
++
++def test_a_last_try_that_is_applied_is_not_abandoned():
++    ledger = enlisted("t", tries=2, retry_after=0)
++    fail_once(ledger, "t", 0)
++    ledger.select(1)
++    view = ledger.settle("t", APPLIED, 2)
++    assert view.stage is GrantStage.CURRENT
++    assert ledger.tries_left("t") == 2
++
++
++def test_an_abandoned_target_keeps_its_grants():
++    ledger = enlisted("t", tries=1)
++    fail_once(ledger, "t", 0)
++    assert ledger.view("t").grants == {"select": ["reader"]}
++
++
++def test_a_skipped_sync_gives_its_try_back():
++    ledger = syncing("t", tries=3)
++    view = ledger.settle("t", SKIPPED, 40)
++    assert view.used == 0
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 40
++
++
++def test_a_skipped_last_try_leaves_the_target_open():
++    ledger = enlisted("t", tries=2, retry_after=0)
++    fail_once(ledger, "t", 0)
++    ledger.select(1)
++    view = ledger.settle("t", SKIPPED, 2)
++    assert view.stage is GrantStage.PENDING
++    assert view.used == 1
++
++
++def test_a_skipped_sync_counts_one_skipped():
++    ledger = syncing("t")
++    ledger.settle("t", SKIPPED, 0)
++    assert ledger.tallies()["skipped"] == 1
++    assert ledger.tallies()["failed"] == 0
++
++
++def test_a_skipped_sync_keeps_its_start_counted_in_the_window():
++    ledger = syncing("t", allowance=2, window=1000)
++    ledger.settle("t", SKIPPED, 1)
++    assert ledger.allowance_left("p", 1) == 1
++
++
++def test_settling_an_entry_that_is_not_syncing_is_refused():
++    ledger = enlisted("t")
++    with pytest.raises(ValueError):
++        ledger.settle("t", FAILED, 0)
++
++
++def test_settling_a_current_entry_is_refused():
++    ledger = syncing("t")
++    ledger.settle("t", APPLIED, 0)
++    with pytest.raises(ValueError):
++        ledger.settle("t", APPLIED, 1)
++
++
++def test_settling_twice_is_refused():
++    ledger = syncing("t")
++    ledger.settle("t", FAILED, 0)
++    with pytest.raises(ValueError):
++        ledger.settle("t", FAILED, 0)
++
++
++def test_settling_an_unknown_target_raises_key_error():
++    with pytest.raises(KeyError):
++        enlisted("t").settle("other", FAILED, 0)
++
++
++def test_settling_refuses_an_outcome_of_another_type():
++    with pytest.raises(ValueError):
++        syncing("t").settle("t", "failed", 0)
++
++
++def test_a_refused_settle_changes_nothing():
++    ledger = syncing("t")
++    with pytest.raises(ValueError):
++        ledger.settle("t", "applied", 0)
++    assert ledger.view("t").stage is GrantStage.SYNCING
++    assert ledger.view("t").used == 1
++
++
++def test_a_bad_outcome_is_refused_before_the_target_is_looked_up():
++    with pytest.raises(ValueError):
++        enlisted("t").settle("missing", "applied", 0)
++
++
++def test_a_bad_instant_is_refused_before_the_target_is_looked_up():
++    with pytest.raises(ValueError):
++        enlisted("t").settle("missing", FAILED, 0.5)
++
++
++def test_settling_refuses_an_empty_target_name():
++    with pytest.raises(ValueError):
++        syncing("t").settle("", FAILED, 0)
++
++
++def test_settling_refuses_a_float_instant():
++    with pytest.raises(ValueError):
++        syncing("t").settle("t", FAILED, 0.0)
+diff --git a/tests/core/grant_ledger/test_store.py b/tests/core/grant_ledger/test_store.py
+new file mode 100644
+index 00000000..45dae636
+--- /dev/null
++++ b/tests/core/grant_ledger/test_store.py
+@@ -0,0 +1,202 @@
++import time
++
++import pytest
++
++from sqlmesh.core.snapshot.grant_ledger import GrantLedger, GrantStage, GrantStore, clock
++
++from .support import enlist, FAILED, enlisted, make_rules
++
++
++class Ticker:
++    def __init__(self, now=0):
++        self.now = now
++        self.calls = 0
++
++    def __call__(self):
++        self.calls += 1
++        return self.now
++
++
++def test_a_store_keeps_its_rules_path_and_clock(tmp_path):
++    rules = make_rules()
++    tick = Ticker()
++    store = GrantStore(rules, tmp_path / "s.bin", clock=tick)
++    assert store.rules is rules
++    assert store.path == tmp_path / "s.bin"
++    assert store.clock is tick
++
++
++def test_a_string_path_becomes_a_path(tmp_path):
++    store = GrantStore(make_rules(), str(tmp_path / "s.bin"))
++    assert store.path == tmp_path / "s.bin"
++
++
++def test_a_store_without_a_path_has_none():
++    assert GrantStore(make_rules()).path is None
++
++
++def test_the_default_clock_is_the_module_clock():
++    assert GrantStore(make_rules()).clock is clock
++
++
++def test_the_clock_returns_integer_milliseconds():
++    before = int(time.time() * 1000)
++    now = clock()
++    after = int(time.time() * 1000)
++    assert isinstance(now, int)
++    assert before - 1000 <= now <= after + 1000
++
++
++def test_a_store_refuses_rules_of_another_type(tmp_path):
++    with pytest.raises(ValueError):
++        GrantStore("rules", tmp_path / "s.bin")
++
++
++def test_creating_a_store_reads_nothing(tmp_path):
++    tick = Ticker()
++    target = tmp_path / "s.bin"
++    target.write_bytes(b"junk")
++    GrantStore(make_rules(), target, clock=tick)
++    assert tick.calls == 0
++
++
++def test_a_store_without_a_path_starts_an_empty_ledger():
++    rules = make_rules()
++    store = GrantStore(rules)
++    assert isinstance(store.ledger, GrantLedger)
++    assert len(store.ledger) == 0
++    assert store.ledger.rules is rules
++
++
++def test_the_ledger_is_the_same_object_every_time(tmp_path):
++    store = GrantStore(make_rules(), tmp_path / "s.bin")
++    assert store.ledger is store.ledger
++
++
++def test_a_missing_file_gives_an_empty_ledger(tmp_path):
++    store = GrantStore(make_rules(), tmp_path / "s.bin")
++    assert len(store.ledger) == 0
++
++
++def test_a_damaged_file_gives_an_empty_ledger(tmp_path):
++    target = tmp_path / "s.bin"
++    target.write_bytes(b"not a ledger at all")
++    store = GrantStore(make_rules(), target)
++    assert len(store.ledger) == 0
++    assert store.ledger.rules is store.rules
++
++
++def test_saving_and_loading_round_trips(tmp_path):
++    target = tmp_path / "s.bin"
++    first = GrantStore(make_rules(), target, clock=Ticker(0))
++    enlist(first.ledger, "t", 0)
++    first.save()
++    second = GrantStore(make_rules(), target, clock=Ticker(10))
++    assert [v.target for v in second.views()] == ["t"]
++
++
++def test_the_file_holds_what_writing_produces(tmp_path):
++    target = tmp_path / "s.bin"
++    store = GrantStore(make_rules(), target)
++    enlist(store.ledger, "t", 0)
++    store.save()
++    assert target.read_bytes() == store.ledger.write()
++
++
++def test_saving_creates_missing_directories(tmp_path):
++    target = tmp_path / "a" / "b" / "s.bin"
++    store = GrantStore(make_rules(), target)
++    enlist(store.ledger, "t", 0)
++    store.save()
++    assert target.exists()
++
++
++def test_saving_without_a_path_does_nothing(tmp_path):
++    store = GrantStore(make_rules())
++    enlist(store.ledger, "t", 0)
++    store.save()
++    assert list(tmp_path.iterdir()) == []
++
++
++def test_loading_reads_the_clock_once_and_picks_up_at_that_instant(tmp_path):
++    target = tmp_path / "s.bin"
++    first = GrantStore(make_rules(), target)
++    enlist(first.ledger, "t", 0)
++    first.ledger.select(0)
++    first.save()
++    tick = Ticker(777)
++    second = GrantStore(make_rules(), target, clock=tick)
++    view = second.ledger.view("t")
++    assert tick.calls == 1
++    assert view.stage is GrantStage.PENDING
++    assert view.eligible_at == 777
++
++
++def test_loading_uses_the_store_rules(tmp_path):
++    target = tmp_path / "s.bin"
++    first = GrantStore(make_rules(), target)
++    enlist(first.ledger, "t", 0)
++    first.save()
++    rules = make_rules(tries=9)
++    second = GrantStore(rules, target)
++    assert second.ledger.rules is rules
++    assert second.ledger.tries_left("t") == 9
++
++
++def test_views_writes_nothing(tmp_path):
++    target = tmp_path / "s.bin"
++    store = GrantStore(make_rules(), target)
++    enlist(store.ledger, "t", 0)
++    assert len(store.views()) == 1
++    assert not target.exists()
++
++
++def test_reviving_through_the_store_uses_its_clock_and_saves(tmp_path):
++    target = tmp_path / "s.bin"
++    store = GrantStore(make_rules(tries=1), target, clock=Ticker(400))
++    enlist(store.ledger, "t", 0)
++    store.ledger.select(0)
++    store.ledger.settle("t", FAILED, 0)
++    assert store.revive("t") is True
++    assert store.ledger.view("t").eligible_at == 400
++    assert target.read_bytes() == store.ledger.write()
++
++
++def test_reviving_a_target_that_is_not_abandoned_writes_nothing(tmp_path):
++    target = tmp_path / "s.bin"
++    store = GrantStore(make_rules(), target)
++    enlist(store.ledger, "t", 0)
++    assert store.revive("t") is False
++    assert not target.exists()
++
++
++def test_forgetting_through_the_store_saves(tmp_path):
++    target = tmp_path / "s.bin"
++    store = GrantStore(make_rules(), target)
++    enlist(store.ledger, "t", 0)
++    assert store.forget("t") is True
++    assert len(GrantLedger.read(target.read_bytes(), make_rules(), 0)) == 0
++
++
++def test_forgetting_an_unknown_target_through_the_store_writes_nothing(tmp_path):
++    target = tmp_path / "s.bin"
++    store = GrantStore(make_rules(), target)
++    assert store.forget("t") is False
++    assert not target.exists()
++
++
++def test_a_store_picks_up_a_spent_series_as_abandoned(tmp_path):
++    target = tmp_path / "s.bin"
++    first = GrantStore(make_rules(tries=1), target)
++    enlist(first.ledger, "t", 0)
++    first.ledger.select(0)
++    first.save()
++    second = GrantStore(make_rules(tries=1), target, clock=Ticker(50))
++    assert second.ledger.view("t").stage is GrantStage.ABANDONED
++    assert len(second.ledger.select(50)) == 0
++
++
++def test_an_enlisted_ledger_written_by_hand_loads(tmp_path):
++    target = tmp_path / "s.bin"
++    target.write_bytes(enlisted("x").write())
++    assert "x" in GrantStore(make_rules(), target).ledger

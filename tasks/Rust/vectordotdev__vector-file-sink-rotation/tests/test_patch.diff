@@ -1,0 +1,752 @@
+diff --git a/src/sinks/file/mod.rs b/src/sinks/file/mod.rs
+index c060263..43e2c94 100644
+--- a/src/sinks/file/mod.rs
++++ b/src/sinks/file/mod.rs
+@@ -1574,3 +1574,6 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod rotation_tests;
+diff --git a/src/sinks/file/rotation_tests.rs b/src/sinks/file/rotation_tests.rs
+new file mode 100644
+index 0000000..e915a6b
+--- /dev/null
++++ b/src/sinks/file/rotation_tests.rs
+@@ -0,0 +1,735 @@
++//! Behavioral tests for rotation of the `file` sink's output files.
++//!
++//! The sink is configured from TOML, fed log events, and judged only by the files it leaves on disk.
++
++use std::{
++    io::Read,
++    path::{Path, PathBuf},
++    time::{Duration, SystemTime},
++};
++
++use futures::{StreamExt, channel::mpsc, stream};
++use vector_lib::sink::VectorSink;
++
++use crate::{
++    config::SinkContext,
++    event::{Event, LogEvent},
++    sinks::file::{FileSink, FileSinkConfig},
++    test_util::{lines_from_zstd_file, temp_dir},
++};
++
++/// A new, empty directory for one test.
++fn new_dir() -> PathBuf {
++    let dir = temp_dir();
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++/// A sink configuration writing plain text lines (`message` + `\n`) to `path`, with extra TOML appended.
++fn config(path: &Path, extra: &str) -> FileSinkConfig {
++    let text = format!(
++        "path = \"{}\"\nencoding.codec = \"text\"\n{extra}\n",
++        path.display()
++    );
++    toml::from_str(&text).unwrap()
++}
++
++/// Whether the configuration is rejected when it is parsed or when the sink is built.
++fn rejected(path: &Path, extra: &str) -> bool {
++    let text = format!(
++        "path = \"{}\"\nencoding.codec = \"text\"\n{extra}\n",
++        path.display()
++    );
++    match toml::from_str::<FileSinkConfig>(&text) {
++        Err(_) => true,
++        Ok(config) => FileSink::new(&config, SinkContext::default()).is_err(),
++    }
++}
++
++fn log(message: &str) -> Event {
++    Event::Log(LogEvent::from(message))
++}
++
++fn log_for(app: &str, message: &str) -> Event {
++    let mut event = LogEvent::from(message);
++    event.insert(vrl::event_path!("app"), app);
++    Event::Log(event)
++}
++
++/// Runs the sink over `events` until they are all written and the sink has shut down.
++async fn run(config: &FileSinkConfig, events: Vec<Event>) {
++    let sink = FileSink::new(config, SinkContext::default()).unwrap();
++    VectorSink::from_event_streamsink(sink)
++        .run(Box::pin(stream::iter(events.into_iter().map(Into::into))))
++        .await
++        .expect("running the sink failed");
++}
++
++/// A sink that keeps running until the returned sender is dropped and the handle awaited.
++fn start(config: &FileSinkConfig) -> (mpsc::UnboundedSender<Event>, tokio::task::JoinHandle<()>) {
++    let (sender, receiver) = mpsc::unbounded::<Event>();
++    let sink = FileSink::new(config, SinkContext::default()).unwrap();
++    let handle = tokio::spawn(async move {
++        VectorSink::from_event_streamsink(sink)
++            .run(Box::pin(receiver.map(Into::into)))
++            .await
++            .expect("running the sink failed");
++    });
++    (sender, handle)
++}
++
++fn read(path: &Path) -> String {
++    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
++}
++
++fn read_gzip(path: &Path) -> String {
++    let file = std::fs::File::open(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
++    let mut text = String::new();
++    flate2::read::MultiGzDecoder::new(file)
++        .read_to_string(&mut text)
++        .unwrap();
++    text
++}
++
++/// `<active>.<suffix>`
++fn sibling(active: &Path, suffix: &str) -> PathBuf {
++    let mut name = active.file_name().unwrap().to_os_string();
++    name.push(".");
++    name.push(suffix);
++    active.with_file_name(name)
++}
++
++/// Sets the modification time of `path` to `age` ago.
++fn age_file(path: &Path, age: Duration) {
++    std::fs::File::options()
++        .write(true)
++        .open(path)
++        .unwrap()
++        .set_modified(SystemTime::now() - age)
++        .unwrap();
++}
++
++/// Today's date in UTC as `%Y-%m-%d`.
++fn utc_date() -> String {
++    chrono::Utc::now().format("%Y-%m-%d").to_string()
++}
++
++/// The names of the files in `dir`, sorted.
++fn names(dir: &Path) -> Vec<String> {
++    let mut names: Vec<String> = std::fs::read_dir(dir)
++        .unwrap()
++        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
++        .collect();
++    names.sort();
++    names
++}
++
++// ---------------------------------------------------------------- configuration
++
++#[tokio::test]
++async fn rotation_needs_a_trigger_and_positive_limits() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    assert!(rejected(&path, "[rotation]\nmax_files = 3"));
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 0"));
++    assert!(rejected(&path, "[rotation]\nmax_age_secs = 0"));
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 10\nmax_files = 0"));
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 10\nmax_total_bytes = 0"));
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 10\nunknown = 1"));
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 10\ncompress = \"bzip2\""));
++    assert!(!rejected(&path, "[rotation]\nmax_bytes = 10"));
++    assert!(!rejected(&path, "[rotation]\nmax_age_secs = 60"));
++    assert!(!rejected(
++        &path,
++        "[rotation]\nmax_bytes = 10\nmax_age_secs = 60\nmax_files = 1\nmax_total_bytes = 100\ncompress = \"gzip\""
++    ));
++}
++
++#[tokio::test]
++async fn rotated_gzip_cannot_be_combined_with_sink_compression() {
++    let dir = new_dir();
++    let path = dir.join("app.log.gz");
++    assert!(rejected(
++        &path,
++        "compression = \"gzip\"\n[rotation]\nmax_bytes = 10\ncompress = \"gzip\""
++    ));
++    assert!(!rejected(&path, "compression = \"gzip\"\n[rotation]\nmax_bytes = 10"));
++}
++
++#[tokio::test]
++async fn timestamp_format_needs_timestamp_naming_and_a_readable_format() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let timestamp = "[rotation]\nmax_bytes = 10\nnaming = \"timestamp\"";
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 10\ntimestamp_format = \"%Y-%m-%d\""));
++    assert!(rejected(&path, &format!("{timestamp}\ntimestamp_format = \"%Y/%m/%d\"")));
++    assert!(rejected(&path, &format!("{timestamp}\ntimestamp_format = \"static\"")));
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 10\nnaming = \"sequence\""));
++    assert!(rejected(&path, "[rotation]\nmax_bytes = 10\ndelete_after_secs = 0"));
++    assert!(!rejected(&path, timestamp));
++    assert!(!rejected(&path, &format!("{timestamp}\ntimestamp_format = \"%Y-%m-%d\"")));
++}
++
++#[tokio::test]
++async fn rotation_that_never_triggers_changes_nothing() {
++    for extra in ["", "[rotation]\nmax_bytes = 1000000\nmax_age_secs = 3600"] {
++        let dir = new_dir();
++        let path = dir.join("app.log");
++        let events = (0..50).map(|n| log(&format!("line {n}"))).collect();
++        run(&config(&path, extra), events).await;
++        assert_eq!(names(&dir), ["app.log"], "{extra}");
++        assert_eq!(read(&path).lines().count(), 50, "{extra}");
++    }
++}
++
++// ---------------------------------------------------------------- size
++
++#[tokio::test]
++async fn reaching_max_bytes_exactly_does_not_rotate() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    // "aaa\n" and "bbb\n" are 4 bytes each.
++    run(&config(&path, "[rotation]\nmax_bytes = 8"), vec![log("aaa"), log("bbb")]).await;
++    assert_eq!(names(&dir), ["app.log"]);
++    assert_eq!(read(&path), "aaa\nbbb\n");
++}
++
++#[tokio::test]
++async fn an_event_that_would_exceed_max_bytes_goes_to_a_new_file() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 8"),
++        vec![log("aaa"), log("bbb"), log("ccc")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1"]);
++    assert_eq!(read(&sibling(&path, "1")), "aaa\nbbb\n");
++    assert_eq!(read(&path), "ccc\n");
++}
++
++#[tokio::test]
++async fn one_byte_over_rotates() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    run(&config(&path, "[rotation]\nmax_bytes = 7"), vec![log("aaa"), log("bbb")]).await;
++    assert_eq!(read(&sibling(&path, "1")), "aaa\n");
++    assert_eq!(read(&path), "bbb\n");
++}
++
++#[tokio::test]
++async fn an_event_larger_than_max_bytes_is_written_alone() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 4"),
++        vec![log("long-line"), log("b"), log("c")],
++    )
++    .await;
++    // The long line fills a new file on its own; "b\n" and "c\n" (2 bytes each) then share the next one.
++    assert_eq!(names(&dir), ["app.log", "app.log.1"]);
++    assert_eq!(read(&sibling(&path, "1")), "long-line\n");
++    assert_eq!(read(&path), "b\nc\n");
++}
++
++#[tokio::test]
++async fn an_existing_file_counts_towards_max_bytes() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "xxxxx\n").unwrap();
++    run(&config(&path, "[rotation]\nmax_bytes = 8"), vec![log("aa")]).await;
++    assert_eq!(read(&sibling(&path, "1")), "xxxxx\n");
++    assert_eq!(read(&path), "aa\n");
++}
++
++#[tokio::test]
++async fn size_counts_encoded_bytes_before_sink_compression() {
++    let dir = new_dir();
++    let path = dir.join("app.log.gz");
++    run(
++        &config(&path, "compression = \"gzip\"\n[rotation]\nmax_bytes = 8"),
++        vec![log("aaa"), log("bbb"), log("ccc")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log.gz", "app.log.gz.1"]);
++    assert_eq!(read_gzip(&sibling(&path, "1")), "aaa\nbbb\n");
++    assert_eq!(read_gzip(&path), "ccc\n");
++}
++
++// ---------------------------------------------------------------- shifting and retention
++
++#[tokio::test]
++async fn rotated_files_shift_and_max_files_are_kept() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    // Every event fills a file ("eN\n" is 3 bytes), so each later event rotates.
++    let events = (1..=6).map(|n| log(&format!("e{n}"))).collect();
++    run(&config(&path, "[rotation]\nmax_bytes = 3\nmax_files = 3"), events).await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1", "app.log.2", "app.log.3"]);
++    assert_eq!(read(&path), "e6\n");
++    assert_eq!(read(&sibling(&path, "1")), "e5\n");
++    assert_eq!(read(&sibling(&path, "2")), "e4\n");
++    assert_eq!(read(&sibling(&path, "3")), "e3\n");
++}
++
++#[tokio::test]
++async fn max_files_defaults_to_five() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let events = (1..=8).map(|n| log(&format!("e{n}"))).collect();
++    run(&config(&path, "[rotation]\nmax_bytes = 3"), events).await;
++    assert_eq!(
++        names(&dir),
++        ["app.log", "app.log.1", "app.log.2", "app.log.3", "app.log.4", "app.log.5"]
++    );
++    assert_eq!(read(&sibling(&path, "5")), "e3\n");
++}
++
++#[tokio::test]
++async fn existing_rotated_files_shift_with_their_gaps() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "current\n").unwrap();
++    std::fs::write(sibling(&path, "1"), "old one\n").unwrap();
++    std::fs::write(sibling(&path, "3"), "old three\n").unwrap();
++    run(&config(&path, "[rotation]\nmax_bytes = 8"), vec![log("new")]).await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1", "app.log.2", "app.log.4"]);
++    assert_eq!(read(&path), "new\n");
++    assert_eq!(read(&sibling(&path, "1")), "current\n");
++    assert_eq!(read(&sibling(&path, "2")), "old one\n");
++    assert_eq!(read(&sibling(&path, "4")), "old three\n");
++}
++
++#[tokio::test]
++async fn files_that_are_not_rotated_files_are_left_alone() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "current\n").unwrap();
++    for name in ["app.log.bak", "app.log.01", "app.log.1.bz2", "app.log.0", "app.log.x1", "other.log.1"] {
++        std::fs::write(dir.join(name), name).unwrap();
++    }
++    run(&config(&path, "[rotation]\nmax_bytes = 8\nmax_files = 1"), vec![log("new")]).await;
++    assert_eq!(
++        names(&dir),
++        [
++            "app.log",
++            "app.log.0",
++            "app.log.01",
++            "app.log.1",
++            "app.log.1.bz2",
++            "app.log.bak",
++            "app.log.x1",
++            "other.log.1"
++        ]
++    );
++    for name in ["app.log.bak", "app.log.01", "app.log.1.bz2", "app.log.0", "app.log.x1", "other.log.1"] {
++        assert_eq!(read(&dir.join(name)), name);
++    }
++    assert_eq!(read(&sibling(&path, "1")), "current\n");
++}
++
++#[tokio::test]
++async fn max_total_bytes_deletes_the_oldest_rotated_files() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "abc\n").unwrap();
++    for n in 1..=3 {
++        std::fs::write(sibling(&path, &n.to_string()), "0123456789").unwrap();
++    }
++    // After the shift: .1 = 4 bytes, .2/.3/.4 = 10 bytes each (34). Deleting .4 leaves 24 <= 25.
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 4\nmax_total_bytes = 25"),
++        vec![log("new")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1", "app.log.2", "app.log.3"]);
++    assert_eq!(read(&sibling(&path, "1")), "abc\n");
++}
++
++#[tokio::test]
++async fn max_total_bytes_never_deletes_the_newest_rotated_file() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "abcdefgh\n").unwrap();
++    std::fs::write(sibling(&path, "1"), "older\n").unwrap();
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 9\nmax_total_bytes = 1"),
++        vec![log("new")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1"]);
++    assert_eq!(read(&sibling(&path, "1")), "abcdefgh\n");
++}
++
++// ---------------------------------------------------------------- compression of rotated files
++
++#[tokio::test]
++async fn rotated_files_can_be_gzip_compressed() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 4\ncompress = \"gzip\""),
++        vec![log("one"), log("two"), log("tri")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1.gz", "app.log.2.gz"]);
++    assert_eq!(read_gzip(&sibling(&path, "1.gz")), "two\n");
++    assert_eq!(read_gzip(&sibling(&path, "2.gz")), "one\n");
++    assert_eq!(read(&path), "tri\n");
++}
++
++#[tokio::test]
++async fn compressed_rotated_files_count_for_retention() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let events = (1..=5).map(|n| log(&format!("e{n}"))).collect();
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 3\nmax_files = 2\ncompress = \"gzip\""),
++        events,
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1.gz", "app.log.2.gz"]);
++    assert_eq!(read_gzip(&sibling(&path, "2.gz")), "e3\n");
++}
++
++// ---------------------------------------------------------------- templated paths
++
++#[tokio::test]
++async fn each_rendered_path_rotates_on_its_own() {
++    let dir = new_dir();
++    let template = dir.join("{{ app }}.log");
++    let events = vec![
++        log_for("web", "w1"),
++        log_for("db", "d1"),
++        log_for("web", "w2"),
++        log_for("web", "w3"),
++        log_for("db", "d2"),
++    ];
++    // "xN\n" is 3 bytes; max_bytes = 6 holds two events.
++    run(&config(&template, "[rotation]\nmax_bytes = 6"), events).await;
++    assert_eq!(names(&dir), ["db.log", "web.log", "web.log.1"]);
++    assert_eq!(read(&dir.join("web.log.1")), "w1\nw2\n");
++    assert_eq!(read(&dir.join("web.log")), "w3\n");
++    assert_eq!(read(&dir.join("db.log")), "d1\nd2\n");
++}
++
++// ---------------------------------------------------------------- age
++
++#[tokio::test]
++async fn an_old_file_is_rotated_before_the_next_write() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let (sender, handle) = start(&config(&path, "[rotation]\nmax_age_secs = 1"));
++    sender.unbounded_send(log("first")).unwrap();
++    tokio::time::sleep(Duration::from_millis(1600)).await;
++    sender.unbounded_send(log("second")).unwrap();
++    drop(sender);
++    handle.await.unwrap();
++    assert_eq!(names(&dir), ["app.log", "app.log.1"]);
++    assert_eq!(read(&sibling(&path, "1")), "first\n");
++    assert_eq!(read(&path), "second\n");
++}
++
++#[tokio::test]
++async fn an_old_file_is_rotated_without_new_events() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let (sender, handle) = start(&config(&path, "[rotation]\nmax_age_secs = 1"));
++    sender.unbounded_send(log("quiet")).unwrap();
++    // Older than 1 s after one second, rotated within one more second.
++    tokio::time::sleep(Duration::from_millis(3000)).await;
++    assert_eq!(names(&dir), ["app.log.1"]);
++    assert_eq!(read(&sibling(&path, "1")), "quiet\n");
++    drop(sender);
++    handle.await.unwrap();
++    assert_eq!(names(&dir), ["app.log.1"]);
++}
++
++#[tokio::test]
++async fn shutting_down_does_not_rotate() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 100\nmax_age_secs = 3600"),
++        vec![log("one"), log("two")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log"]);
++    assert_eq!(read(&path), "one\ntwo\n");
++}
++
++// ---------------------------------------------------------------- observability
++
++#[tokio::test]
++async fn rotations_and_deletions_are_counted() {
++    crate::metrics::init_test();
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let events = (1..=4).map(|n| log(&format!("e{n}"))).collect();
++    run(&config(&path, "[rotation]\nmax_bytes = 3\nmax_files = 1"), events).await;
++    let metrics = crate::metrics::Controller::get().unwrap().capture_metrics();
++    let total = |name: &str, reason: Option<&str>| -> f64 {
++        metrics
++            .iter()
++            .filter(|metric| metric.name() == name)
++            .filter(|metric| {
++                reason.is_none_or(|reason| {
++                    metric.tags().and_then(|tags| tags.get("reason")) == Some(reason)
++                })
++            })
++            .map(|metric| match metric.value() {
++                crate::event::MetricValue::Counter { value } => *value,
++                _ => 0.0,
++            })
++            .sum()
++    };
++    assert_eq!(total("file_rotations_total", Some("size")), 3.0);
++    assert_eq!(total("file_rotated_files_deleted_total", None), 2.0);
++}
++
++// ---------------------------------------------------------------- zstd, timestamp naming, age of rotated files
++
++#[tokio::test]
++async fn rotated_files_can_be_zstd_compressed() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 4\ncompress = \"zstd\""),
++        vec![log("one"), log("two")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1.zst"]);
++    assert_eq!(lines_from_zstd_file(sibling(&path, "1.zst")), ["one"]);
++    assert_eq!(read(&path), "two\n");
++}
++
++#[tokio::test]
++async fn timestamp_naming_uses_the_utc_rotation_time() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let before = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 4\nnaming = \"timestamp\""),
++        vec![log("one"), log("two")],
++    )
++    .await;
++    let after = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
++    let found = names(&dir);
++    assert_eq!(found.len(), 2, "{found:?}");
++    assert_eq!(found[0], "app.log");
++    let stamp = found[1].strip_prefix("app.log.").expect("rotated file name");
++    assert_eq!(stamp.len(), 15, "{stamp}");
++    assert!(
++        before.as_str() <= stamp && stamp <= after.as_str(),
++        "{before} <= {stamp} <= {after}"
++    );
++    assert_eq!(read(&dir.join(&found[1])), "one\n");
++    assert_eq!(read(&path), "two\n");
++}
++
++#[tokio::test]
++async fn timestamp_collisions_get_a_counter_and_retention_keeps_the_newest() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let date = utc_date();
++    let events = (1..=4).map(|n| log(&format!("e{n}"))).collect();
++    // All rotations happen on the same day, so they share the time part of the name.
++    run(
++        &config(
++            &path,
++            "[rotation]\nmax_bytes = 3\nmax_files = 2\nnaming = \"timestamp\"\ntimestamp_format = \"%Y-%m-%d\"",
++        ),
++        events,
++    )
++    .await;
++    if utc_date() != date {
++        return; // the test ran across midnight UTC
++    }
++    let first = format!("app.log.{date}");
++    let second = format!("app.log.{date}.1");
++    let third = format!("app.log.{date}.2");
++    assert_eq!(names(&dir), ["app.log".to_string(), second.clone(), third.clone()]);
++    assert!(!dir.join(&first).exists());
++    assert_eq!(read(&dir.join(&second)), "e2\n");
++    assert_eq!(read(&dir.join(&third)), "e3\n");
++    assert_eq!(read(&path), "e4\n");
++}
++
++#[tokio::test]
++async fn timestamp_names_skip_compressed_files_that_are_taken() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let date = utc_date();
++    std::fs::write(dir.join(format!("app.log.{date}.gz")), "taken").unwrap();
++    run(
++        &config(
++            &path,
++            "[rotation]\nmax_bytes = 4\nnaming = \"timestamp\"\ntimestamp_format = \"%Y-%m-%d\"\ncompress = \"gzip\"",
++        ),
++        vec![log("one"), log("two")],
++    )
++    .await;
++    if utc_date() != date {
++        return;
++    }
++    assert_eq!(read(&dir.join(format!("app.log.{date}.gz"))), "taken");
++    assert_eq!(read_gzip(&dir.join(format!("app.log.{date}.1.gz"))), "one\n");
++}
++
++#[tokio::test]
++async fn rotated_files_older_than_delete_after_are_deleted() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "current\n").unwrap();
++    for (n, hours) in [(1, 0), (2, 2), (3, 3)] {
++        let file = sibling(&path, &n.to_string());
++        std::fs::write(&file, format!("old {n}\n")).unwrap();
++        age_file(&file, Duration::from_secs(hours * 3600 + 1));
++    }
++    // After the shift: .1 = current, .2 = old 1 (fresh), .3 = old 2 (2 h), .4 = old 3 (3 h).
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 8\ndelete_after_secs = 3600"),
++        vec![log("new")],
++    )
++    .await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1", "app.log.2"]);
++    assert_eq!(read(&sibling(&path, "2")), "old 1\n");
++}
++
++#[tokio::test]
++async fn delete_after_never_deletes_the_newest_rotated_file() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "stale\n").unwrap();
++    age_file(&path, Duration::from_secs(7200));
++    std::fs::write(sibling(&path, "1"), "older\n").unwrap();
++    age_file(&sibling(&path, "1"), Duration::from_secs(9000));
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 6\ndelete_after_secs = 3600"),
++        vec![log("new")],
++    )
++    .await;
++    // The just-rotated file keeps its old modification time but is the newest rotated file.
++    assert_eq!(names(&dir), ["app.log", "app.log.1"]);
++    assert_eq!(read(&sibling(&path, "1")), "stale\n");
++}
++
++// ---------------------------------------------------------------- edge cases of names, failures and relative paths
++
++#[tokio::test]
++async fn the_largest_index_is_shifted_out_and_deleted() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    std::fs::write(&path, "current\n").unwrap();
++    std::fs::write(sibling(&path, "18446744073709551615"), "x\n").unwrap();
++    run(&config(&path, "[rotation]\nmax_bytes = 8"), vec![log("new"), log("x")]).await;
++    assert_eq!(names(&dir), ["app.log", "app.log.1"]);
++    assert_eq!(read(&sibling(&path, "1")), "current\n");
++    assert_eq!(read(&path), "new\nx\n");
++}
++
++#[tokio::test]
++async fn timestamps_are_ordered_at_the_full_precision_of_the_format() {
++    for (format, digits, count) in [("%Y%m%dT%H%M%S%.6f", 6, 2), ("%Y%m%dT%H%M%S%.9f", 9, 9)] {
++        let dir = new_dir();
++        let path = dir.join("app.log");
++        std::fs::write(&path, "current\n").unwrap();
++        let stamp = |n: u32| format!("app.log.20200101T000000.{n:0digits$}");
++        for n in 1..=count {
++            std::fs::write(dir.join(stamp(n)), format!("{n}\n")).unwrap();
++        }
++        let extra = format!(
++            "[rotation]\nmax_bytes = 8\nmax_files = 2\nnaming = \"timestamp\"\ntimestamp_format = \"{format}\""
++        );
++        run(&config(&path, &extra), vec![log("new")]).await;
++        let left = names(&dir);
++        assert_eq!(left.len(), 3, "{format}: {left:?}");
++        assert!(left.contains(&"app.log".to_string()), "{format}: {left:?}");
++        assert!(left.contains(&stamp(count)), "{format}: {left:?}");
++        assert!(
++            left.iter()
++                .any(|name| name.starts_with("app.log.20") && !name.starts_with("app.log.2020")),
++            "{format}: {left:?}"
++        );
++    }
++}
++
++#[tokio::test]
++async fn a_timestamp_format_with_an_offset_is_valid() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    run(
++        &config(
++            &path,
++            "[rotation]\nmax_bytes = 8\nnaming = \"timestamp\"\ntimestamp_format = \"%Y%m%dT%H%M%S%z\"",
++        ),
++        vec![log("aaaa"), log("bbbb")],
++    )
++    .await;
++    let left = names(&dir);
++    assert_eq!(left.len(), 2, "{left:?}");
++    assert!(left[1].starts_with("app.log.") && left[1].ends_with("+0000"), "{left:?}");
++    assert_eq!(read(&dir.join(&left[1])), "aaaa\n");
++    assert_eq!(read(&path), "bbbb\n");
++}
++
++#[tokio::test]
++async fn an_event_that_triggers_a_failed_rotation_is_not_written() {
++    let dir = new_dir();
++    let path = dir.join("app.log");
++    let (sender, handle) = start(&config(&path, "[rotation]\nmax_bytes = 8"));
++    sender.unbounded_send(log("aaaa")).unwrap();
++    tokio::time::sleep(Duration::from_millis(1000)).await;
++    // The active file disappears, so it cannot be renamed when "bbbb" triggers the rotation.
++    std::fs::remove_file(&path).unwrap();
++    sender.unbounded_send(log("bbbb")).unwrap();
++    tokio::time::sleep(Duration::from_millis(500)).await;
++    drop(sender);
++    handle.await.unwrap();
++    assert!(names(&dir).is_empty(), "{:?}", names(&dir));
++}
++
++/// A relative output path (no directory part) in the current directory, unique to one test.
++fn relative_path(prefix: &str) -> PathBuf {
++    let unique = temp_dir().file_name().unwrap().to_string_lossy().into_owned();
++    PathBuf::from(format!("{prefix}-{unique}.log"))
++}
++
++/// Reads and removes `path` and the rotated files `path.<suffix>` for each suffix ("" = `path` itself).
++fn take(path: &Path, suffixes: &[&str]) -> Vec<Option<String>> {
++    suffixes
++        .iter()
++        .map(|suffix| {
++            let file = if suffix.is_empty() {
++                path.to_path_buf()
++            } else {
++                sibling(path, suffix)
++            };
++            let text = std::fs::read_to_string(&file).ok();
++            let _ = std::fs::remove_file(&file);
++            text
++        })
++        .collect()
++}
++
++#[tokio::test]
++async fn a_relative_path_never_loses_the_newest_rotated_file() {
++    let path = relative_path("rotation-total");
++    run(
++        &config(&path, "[rotation]\nmax_bytes = 6\nmax_total_bytes = 4"),
++        vec![log("aaaaa"), log("bbbbb")],
++    )
++    .await;
++    let contents = take(&path, &["", "1"]);
++    assert_eq!(contents, [Some("bbbbb\n".to_string()), Some("aaaaa\n".to_string())]);
++}
++
++#[tokio::test]
++async fn a_relative_path_shifts_rotated_files() {
++    let path = relative_path("rotation-shift");
++    let events = ["e1", "e2", "e3", "e4"].into_iter().map(log).collect();
++    run(&config(&path, "[rotation]\nmax_bytes = 3\nmax_files = 2"), events).await;
++    let contents = take(&path, &["", "1", "2", "3"]);
++    let expected = [Some("e4\n"), Some("e3\n"), Some("e2\n"), None].map(|text| text.map(String::from));
++    assert_eq!(contents, expected);
++}

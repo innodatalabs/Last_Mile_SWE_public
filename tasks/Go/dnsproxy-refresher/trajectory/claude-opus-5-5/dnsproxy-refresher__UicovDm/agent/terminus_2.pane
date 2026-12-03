@@ -1,0 +1,1913 @@
+[?2004hroot@8c6aa5d9b9b6:/app# cd /app && git log --oneline -1 && ls upstream && head -20 go.mod && go version
+[?2004l[33m2cee26e[m[33m ([m[1;36mHEAD[m[33m, [m[1;31morigin/master[m[33m, [m[1;31morigin/HEAD[m[33m, [m[1;32mmaster[m[33m)[m AGH-250 Fix parallel mode race
+dnscrypt.go		   doq.go		 dot_unix.go		parallel.go		resolver.go		   upstream_internal_test.go
+dnscrypt_internal_test.go  doq_internal_test.go  dot_windows.go		parallel_test.go	resolver_internal_test.go  upstream_test.go
+doh.go			   dot.go		 hostsresolver.go	plain.go		resolver_test.go
+doh_internal_test.go	   dot_internal_test.go  hostsresolver_test.go	plain_internal_test.go	upstream.go
+module github.com/AdguardTeam/dnsproxy
+
+go 1.27.3
+
+require (
+	github.com/AdguardTeam/dnscrypt v0.0.3
+	github.com/AdguardTeam/golibs v0.35.16
+	github.com/ameshkov/dnsstamps v1.0.3
+	github.com/beefsack/go-rate v0.0.0-20220214233405-116f4ca011a0
+	github.com/bluele/gcache v0.0.2
+	github.com/miekg/dns v1.1.73
+	github.com/patrickmn/go-cache v2.1.0+incompatible
+	github.com/quic-go/quic-go v0.60.0
+	github.com/stretchr/testify v1.12.1
+	golang.org/x/net v0.61.0
+	golang.org/x/sys v0.49.0
+	gonum.org/v1/gonum v0.17.0
+	gopkg.in/yaml.v3 v3.0.1
+)
+
+go version go1.27.4 linux/amd64
+[?2004hroot@8c6aa5d9b9b6:/app# cat upstream/resolver.go | head -150
+[?2004lpackage upstream
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
+	"github.com/AdguardTeam/dnsproxy/proxyutil"
+	"github.com/AdguardTeam/golibs/errors"
+	"github.com/miekg/dns"
+)
+
+// Resolver resolves the hostnames to IP addresses.  Note, that [net.Resolver]
+// from standard library also implements this interface.
+type Resolver = bootstrap.Resolver
+
+// StaticResolver is a resolver which always responds with an underlying slice
+// of IP addresses.
+type StaticResolver = bootstrap.StaticResolver
+
+// ParallelResolver is a slice of resolvers that are queried concurrently until
+// the first successful response is returned, as opposed to all resolvers being
+// queried in order in [ConsequentResolver].
+type ParallelResolver = bootstrap.ParallelResolver
+
+// ConsequentResolver is a slice of resolvers that are queried in order until
+// the first successful non-empty response, as opposed to just successful
+// response requirement in [ParallelResolver].
+type ConsequentResolver = bootstrap.ConsequentResolver
+
+// UpstreamResolver is a wrapper around Upstream that implements the
+// [bootstrap.Resolver] interface.
+type UpstreamResolver struct {
+	// Upstream is used for lookups.  It must not be nil.
+	Upstream
+}
+
+// NewUpstreamResolver creates an upstream that can be used as bootstrap
+// [Resolver].  resolverAddress format is the same as in the
+// [AddressToUpstream].  If the upstream can't be used as a bootstrap, the
+// returned error will have the underlying type of [NotBootstrapError], and r
+// itself will be fully usable.  Closing r.Upstream is caller's responsibility.
+func NewUpstreamResolver(resolverAddress string, opts *Options) (r *UpstreamResolver, err error) {
+	upsOpts := &Options{}
+
+	// TODO(ameshkov):  Aren't other options needed here?
+	if opts != nil {
+		upsOpts.Timeout = opts.Timeout
+		upsOpts.VerifyServerCertificate = opts.VerifyServerCertificate
+		upsOpts.PreferIPv6 = opts.PreferIPv6
+		upsOpts.Logger = opts.Logger
+	}
+
+	ups, err := AddressToUpstream(resolverAddress, upsOpts)
+	if err != nil {
+		err = fmt.Errorf("upstream bootstrap: creating upstream: %w", err)
+
+		return nil, err
+	}
+
+	return &UpstreamResolver{Upstream: ups}, validateBootstrap(ups)
+}
+
+// NotBootstrapError is returned by [AddressToUpstream] when the parsed upstream
+// can't be used as a bootstrap and wraps the actual reason.
+type NotBootstrapError struct {
+	// err is the actual reason why the upstream can't be used as a bootstrap.
+	err error
+}
+
+// type check
+var _ error = NotBootstrapError{}
+
+// Error implements the [error] interface for NotBootstrapError.
+func (e NotBootstrapError) Error() (msg string) {
+	return fmt.Sprintf("not a bootstrap: %s", e.err)
+}
+
+// type check
+var _ errors.Wrapper = NotBootstrapError{}
+
+// Unwrap implements the [errors.Wrapper] interface.
+func (e NotBootstrapError) Unwrap() (reason error) {
+	return e.err
+}
+
+// validateBootstrap returns an error if u can't be used as a bootstrap.
+func validateBootstrap(u Upstream) (err error) {
+	var upsURL *url.URL
+	switch u := u.(type) {
+	case *dnsCrypt:
+		return nil
+	case *plainDNS:
+		upsURL = u.addr
+	case *dnsOverTLS:
+		upsURL = u.addr
+	case *dnsOverHTTPS:
+		upsURL = u.addr
+	case *dnsOverQUIC:
+		upsURL = u.addr
+	default:
+		return fmt.Errorf("unknown upstream type: %T", u)
+	}
+
+	// Make sure the upstream doesn't need a bootstrap.
+	_, err = netip.ParseAddr(upsURL.Hostname())
+	if err != nil {
+		return NotBootstrapError{err: err}
+	}
+
+	return nil
+}
+
+// type check
+var _ Resolver = &UpstreamResolver{}
+
+// LookupNetIP implements the [Resolver] interface for *UpstreamResolver.  It
+// doesn't consider the TTL of the DNS records.
+//
+// TODO(e.burkov):  Investigate why the empty slice is returned instead of nil.
+func (r *UpstreamResolver) LookupNetIP(
+	ctx context.Context,
+	network bootstrap.Network,
+	host string,
+) (ips []netip.Addr, err error) {
+	if host == "" {
+		return nil, nil
+	}
+
+	host = dns.Fqdn(strings.ToLower(host))
+
+	res, err := r.lookupNetIP(ctx, network, host)
+	if err != nil {
+		return []netip.Addr{}, err
+	}
+
+	return res.addrs, err
+}
+
+// ipResult reflects a single A/AAAA record from the DNS response.  It's used
+// to cache the results of lookups.
+type ipResult struct {
+	expire time.Time
+[?2004hroot@8c6aa5d9b9b6:/app# sed -n 150,400p upstream/resolver.go
+[?2004l	expire time.Time
+	addrs  []netip.Addr
+}
+
+// lookupNetIP performs a DNS lookup of host and returns the result.  network
+// must be either [bootstrap.NetworkIP4], [bootstrap.NetworkIP6], or
+// [bootstrap.NetworkIP].  host must be in a lower-case FQDN form.
+func (r *UpstreamResolver) lookupNetIP(
+	ctx context.Context,
+	network bootstrap.Network,
+	host string,
+) (result *ipResult, err error) {
+	switch network {
+	case bootstrap.NetworkIP4, bootstrap.NetworkIP6:
+		return r.request(ctx, host, network)
+	case bootstrap.NetworkIP:
+		// Go on.
+	default:
+		return result, fmt.Errorf("unsupported network %s", network)
+	}
+
+	resCh := make(chan any, 2)
+	go r.resolveAsync(ctx, resCh, host, bootstrap.NetworkIP4)
+	go r.resolveAsync(ctx, resCh, host, bootstrap.NetworkIP6)
+
+	var errs []error
+	result = &ipResult{}
+
+	for range 2 {
+		switch res := <-resCh; res := res.(type) {
+		case error:
+			errs = append(errs, res)
+		case *ipResult:
+			if result.expire.Equal(time.Time{}) || res.expire.Before(result.expire) {
+				result.expire = res.expire
+			}
+			result.addrs = append(result.addrs, res.addrs...)
+		}
+	}
+
+	return result, errors.Join(errs...)
+}
+
+// request performs a single DNS lookup of host and returns all the valid
+// addresses from the answer section of the response.  network must be either
+// [bootstrap.NetworkIP4], or [bootstrap.NetworkIP6].  host must be in a
+// lower-case FQDN form.
+//
+// TODO(e.burkov):  Consider NS and Extra sections when setting TTL.  Check out
+// what RFCs say about it.
+func (r *UpstreamResolver) request(
+	ctx context.Context,
+	host string,
+	n bootstrap.Network,
+) (res *ipResult, err error) {
+	var qtype uint16
+	switch n {
+	case bootstrap.NetworkIP4:
+		qtype = dns.TypeA
+	case bootstrap.NetworkIP6:
+		qtype = dns.TypeAAAA
+	default:
+		panic(fmt.Sprintf("unsupported network %q", n))
+	}
+
+	req := &dns.Msg{
+		Id:               dns.Id(),
+		RecursionDesired: true,
+		Question: []dns.Question{{
+			Name:   host,
+			Qtype:  qtype,
+			Qclass: dns.ClassINET,
+		}},
+	}
+
+	// As per [Upstream.Exchange] documentation, the response is always returned
+	// if no error occurred.
+	resp, err := r.Exchange(ctx, req)
+	if err != nil {
+		return res, err
+	}
+
+	res = &ipResult{
+		expire: time.Now(),
+		addrs:  make([]netip.Addr, 0, len(resp.Answer)),
+	}
+	var minTTL uint32 = math.MaxUint32
+
+	for _, rr := range resp.Answer {
+		ip := proxyutil.IPFromRR(rr)
+		if !ip.IsValid() {
+			continue
+		}
+
+		res.addrs = append(res.addrs, ip)
+		minTTL = min(minTTL, rr.Header().Ttl)
+	}
+	res.expire = res.expire.Add(time.Duration(minTTL) * time.Second)
+
+	return res, nil
+}
+
+// resolveAsync performs a single DNS lookup and sends the result to ch.  It's
+// intended to be used as a goroutine.
+func (r *UpstreamResolver) resolveAsync(
+	ctx context.Context,
+	resCh chan<- any,
+	host, network string,
+) {
+	res, err := r.request(ctx, host, network)
+	if err != nil {
+		resCh <- err
+	} else {
+		resCh <- res
+	}
+}
+
+// CachingResolver is a [Resolver] that caches the results of lookups.  It's
+// required to be created with [NewCachingResolver].
+type CachingResolver struct {
+	// resolver is the underlying resolver to use for lookups.
+	resolver *UpstreamResolver
+
+	// mu protects cache and it's elements.
+	mu *sync.RWMutex
+
+	// cache is the set of resolved hostnames mapped to cached addresses.
+	//
+	// TODO(e.burkov):  Use expiration cache.
+	cache map[string]*ipResult
+}
+
+// NewCachingResolver creates a new caching resolver that uses r for lookups.
+func NewCachingResolver(r *UpstreamResolver) (cr *CachingResolver) {
+	return &CachingResolver{
+		resolver: r,
+		mu:       &sync.RWMutex{},
+		cache:    map[string]*ipResult{},
+	}
+}
+
+// type check
+var _ Resolver = (*CachingResolver)(nil)
+
+// LookupNetIP implements the [Resolver] interface for *CachingResolver.
+//
+// TODO(e.burkov):  It may appear that several concurrent lookup results rewrite
+// each other in the cache.
+func (r *CachingResolver) LookupNetIP(
+	ctx context.Context,
+	network bootstrap.Network,
+	host string,
+) (addrs []netip.Addr, err error) {
+	now := time.Now()
+	host = dns.Fqdn(strings.ToLower(host))
+
+	addrs = r.findCached(host, now)
+	if addrs != nil {
+		return slices.Clone(addrs), nil
+	}
+
+	res, err := r.resolver.lookupNetIP(ctx, network, host)
+	if err != nil {
+		return []netip.Addr{}, err
+	}
+
+	r.setCached(host, res)
+
+	return slices.Clone(res.addrs), nil
+}
+
+// findCached returns the cached addresses for host if it's not expired yet, and
+// the corresponding cached result, if any.  It's safe for concurrent use.
+func (r *CachingResolver) findCached(host string, now time.Time) (addrs []netip.Addr) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	res, ok := r.cache[host]
+	if !ok || res.expire.Before(now) {
+		return nil
+	}
+
+	return res.addrs
+}
+
+// setCached sets the result into the address cache for host.  It's safe for
+// concurrent use.
+func (r *CachingResolver) setCached(host string, res *ipResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.cache[host] = res
+}
+[?2004hroot@8c6aa5d9b9b6:/app# grep -n 'func ' upstream/upstream.go; grep -n 'func IPFromRR' -A25 proxyutil/*.go
+[?2004l113:func (o *Options) Clone() (clone *Options) {
+188:func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+220:func validateUpstreamURL(u *url.URL) (err error) {
+262:func urlToUpstream(uu *url.URL, opts *Options) (u Upstream, err error) {
+280:func parseStamp(upsURL *url.URL, opts *Options) (u Upstream, err error) {
+319:func addPort(u *url.URL, port uint16) {
+333:func logBegin(ctx context.Context, l *slog.Logger, addr string, n network, req *dns.Msg) {
+355:func logFinish(ctx context.Context, l *slog.Logger, addr string, n network, err error) {
+373:func isTimeout(err error) (ok bool) {
+393:func newDialerInitializer(u *url.URL, opts *Options) (di DialerInitializer) {
+427:func validateResponse(req, resp *dns.Msg) (err error) {
+22:func IPFromRR(rr dns.RR) (ip netip.Addr) {
+23-	var data []byte
+24-	switch rr := rr.(type) {
+25-	case *dns.A:
+26-		data = rr.A.To4()
+27-	case *dns.AAAA:
+28-		data = rr.AAAA
+29-	default:
+30-		return netip.Addr{}
+31-	}
+32-
+33-	ip, _ = netip.AddrFromSlice(data)
+34-
+35-	return ip
+36-}
+[?2004hroot@8c6aa5d9b9b6:/app# sed -n 1,30p upstream/upstream.go; sed -n 160,330p upstream/upstream.go
+[?2004l// Package upstream implements DNS clients for all known DNS encryption
+// protocols.
+package upstream
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/AdguardTeam/dnscrypt"
+	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
+	"github.com/AdguardTeam/golibs/errors"
+	"github.com/AdguardTeam/golibs/logutil/slogutil"
+	"github.com/AdguardTeam/golibs/netutil"
+	"github.com/ameshkov/dnsstamps"
+	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlogwriter"
+)
+
+	// See https://www.rfc-editor.org/rfc/rfc9250.html#name-port-selection.
+	defaultPortDoQ = 853
+)
+
+// AddressToUpstream converts addr to an Upstream using the specified options.
+// addr can be either a URL, or a plain address, either a domain name or an IP.
+//
+//   - 1.2.3.4 or 1.2.3.4:4321 for plain DNS using IP address;
+//   - udp://5.3.5.3:53 or 5.3.5.3:53 for plain DNS using IP address;
+//   - udp://name.server:53 or name.server:53 for plain DNS using domain name;
+//   - tcp://5.3.5.3:53 for plain DNS-over-TCP using IP address;
+//   - tcp://name.server:53 for plain DNS-over-TCP using domain name;
+//   - tls://5.3.5.3:853 for DNS-over-TLS using IP address;
+//   - tls://name.server:853 for DNS-over-TLS using domain name;
+//   - https://5.3.5.3:443/dns-query for DNS-over-HTTPS using IP address;
+//   - https://name.server:443/dns-query for DNS-over-HTTPS using domain name;
+//   - quic://5.3.5.3:853 for DNS-over-QUIC using IP address;
+//   - quic://name.server:853 for DNS-over-QUIC using domain name;
+//   - h3://dns.google for DNS-over-HTTPS that only works with HTTP/3;
+//   - sdns://... for DNS stamp, see https://dnscrypt.info/stamps-specifications.
+//
+// If addr doesn't have port specified, the default port of the appropriate
+// protocol will be used.
+//
+// opts are applied to the u and shouldn't be modified afterwards, nil value is
+// valid.
+//
+// TODO(e.burkov):  Clone opts?
+func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+	if opts == nil {
+		opts = &Options{}
+	}
+
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+
+	var uu *url.URL
+	if strings.Contains(addr, "://") {
+		uu, err = url.Parse(addr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s: %w", addr, err)
+		}
+	} else {
+		uu = &url.URL{
+			Scheme: "udp",
+			Host:   addr,
+		}
+	}
+
+	err = validateUpstreamURL(uu)
+	if err != nil {
+		// Don't wrap the error, because it's informative enough as is.
+		return nil, err
+	}
+
+	return urlToUpstream(uu, opts)
+}
+
+// validateUpstreamURL returns an error if the upstream URL is not valid.
+func validateUpstreamURL(u *url.URL) (err error) {
+	if u.Scheme == "sdns" {
+		return nil
+	}
+
+	host := u.Host
+	// TODO(s.chzhen):  Consider using [netutil.SplitHostPort].
+	h, port, splitErr := net.SplitHostPort(host)
+	if splitErr == nil {
+		// Validate port.
+		_, err = strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return fmt.Errorf("invalid port %s: %w", port, err)
+		}
+
+		host = h
+	}
+
+	// minEnclosedIPv6Len is the minimum length of an IP address enclosed in
+	// square brackets.
+	const minEnclosedIPv6Len = len("[::]")
+
+	possibleIP := host
+	if l := len(host); l >= minEnclosedIPv6Len && host[0] == '[' && host[l-1] == ']' {
+		// Might be an IPv6 address enclosed in square brackets with no port.
+		//
+		// See https://github.com/AdguardTeam/dnsproxy/issues/379.
+		possibleIP = host[1 : l-1]
+	}
+	if netutil.IsValidIPString(possibleIP) {
+		return nil
+	}
+
+	err = netutil.ValidateDomainName(host)
+	if err != nil {
+		return fmt.Errorf("invalid address %s: %w", host, err)
+	}
+
+	return nil
+}
+
+// urlToUpstream converts uu to an Upstream using opts.
+func urlToUpstream(uu *url.URL, opts *Options) (u Upstream, err error) {
+	switch sch := uu.Scheme; sch {
+	case "sdns":
+		return parseStamp(uu, opts)
+	case "udp", "tcp":
+		return newPlain(uu, opts)
+	case "quic":
+		return newDoQ(uu, opts)
+	case "tls":
+		return newDoT(uu, opts)
+	case "h3", "https":
+		return newDoH(uu, opts)
+	default:
+		return nil, fmt.Errorf("unsupported url scheme: %s", sch)
+	}
+}
+
+// parseStamp converts a DNS stamp to an Upstream.
+func parseStamp(upsURL *url.URL, opts *Options) (u Upstream, err error) {
+	stamp, err := dnsstamps.NewServerStampFromString(upsURL.String())
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse %s: %w", upsURL, err)
+	}
+
+	// TODO(e.burkov):  Port?
+	if stamp.ServerAddrStr != "" {
+		host, _, sErr := netutil.SplitHostPort(stamp.ServerAddrStr)
+		if sErr != nil {
+			host = stamp.ServerAddrStr
+		}
+
+		var ip netip.Addr
+		ip, err = netip.ParseAddr(host)
+		if err != nil {
+			return nil, fmt.Errorf("invalid server stamp address %s", stamp.ServerAddrStr)
+		}
+
+		opts.Bootstrap = StaticResolver{ip}
+	}
+
+	switch stamp.Proto {
+	case dnsstamps.StampProtoTypePlain:
+		return newPlain(&url.URL{Scheme: "udp", Host: stamp.ServerAddrStr}, opts)
+	case dnsstamps.StampProtoTypeDNSCrypt:
+		return newDNSCrypt(upsURL, opts), nil
+	case dnsstamps.StampProtoTypeDoH:
+		return newDoH(&url.URL{Scheme: "https", Host: stamp.ProviderName, Path: stamp.Path}, opts)
+	case dnsstamps.StampProtoTypeDoQ:
+		return newDoQ(&url.URL{Scheme: "quic", Host: stamp.ProviderName, Path: stamp.Path}, opts)
+	case dnsstamps.StampProtoTypeTLS:
+		return newDoT(&url.URL{Scheme: "tls", Host: stamp.ProviderName}, opts)
+	default:
+		return nil, fmt.Errorf("unsupported stamp protocol %s", &stamp.Proto)
+	}
+}
+
+// addPort appends port to u if it's absent.
+func addPort(u *url.URL, port uint16) {
+	if u != nil {
+		_, _, err := net.SplitHostPort(u.Host)
+		if err != nil {
+			u.Host = netutil.JoinHostPort(u.Host, port)
+
+			return
+		}
+	}
+}
+
+// logBegin logs the start of DNS request resolution.  It should be called right
+[?2004hroot@8c6aa5d9b9b6:/app# grep -n 'func newPlain\|func newDoT\|func newDoH\|func newDoQ' -A30 upstream/*.go | grep -v '^.*//' | head -120
+[?2004lupstream/doh.go:92:func newDoH(addr *url.URL, opts *Options) (u Upstream, err error) {
+upstream/doh.go-93-	addPort(addr, defaultPortDoH)
+upstream/doh.go-94-
+upstream/doh.go-95-	var httpVersions []HTTPVersion
+upstream/doh.go-96-	if addr.Scheme == "h3" {
+upstream/doh.go-97-		addr.Scheme = "https"
+upstream/doh.go-98-		httpVersions = []HTTPVersion{HTTPVersion3}
+upstream/doh.go-99-	} else if httpVersions = opts.HTTPVersions; len(opts.HTTPVersions) == 0 {
+upstream/doh.go-100-		httpVersions = DefaultHTTPVersions
+upstream/doh.go-101-	}
+upstream/doh.go-102-
+upstream/doh.go-103-	quicConf := &quic.Config{
+upstream/doh.go-104-		KeepAlivePeriod: QUICKeepAlivePeriod,
+upstream/doh.go-105-		TokenStore:      newQUICTokenStore(),
+upstream/doh.go-106-	}
+upstream/doh.go-107-
+upstream/doh.go-108-	if opts.QUICTracer != nil {
+upstream/doh.go-109-		quicConf.Tracer = opts.QUICTracer.TraceForConnection
+upstream/doh.go-110-	}
+upstream/doh.go-111-
+upstream/doh.go-112-	ups := &dnsOverHTTPS{
+upstream/doh.go-113-		getDialer:  newDialerInitializer(addr, opts),
+upstream/doh.go-114-		addr:       addr,
+upstream/doh.go-115-		quicConf:   quicConf,
+upstream/doh.go-116-		quicConfMu: &sync.Mutex{},
+upstream/doh.go-117-		tlsConf: &tls.Config{
+upstream/doh.go-118-			ServerName:   addr.Hostname(),
+upstream/doh.go-119-			RootCAs:      opts.RootCAs,
+upstream/doh.go-120-			CipherSuites: opts.CipherSuites,
+--
+upstream/doq.go:119:func newDoQ(addr *url.URL, opts *Options) (u Upstream, err error) {
+upstream/doq.go-120-	addPort(addr, defaultPortDoQ)
+upstream/doq.go-121-
+upstream/doq.go-122-	quicConf := &quic.Config{
+upstream/doq.go-123-		KeepAlivePeriod: QUICKeepAlivePeriod,
+upstream/doq.go-124-		TokenStore:      newQUICTokenStore(),
+upstream/doq.go-125-	}
+upstream/doq.go-126-
+upstream/doq.go-127-	if opts.QUICTracer != nil {
+upstream/doq.go-128-		quicConf.Tracer = opts.QUICTracer.TraceForConnection
+upstream/doq.go-129-	}
+upstream/doq.go-130-
+upstream/doq.go-131-	u = &dnsOverQUIC{
+upstream/doq.go-132-		getDialer:  newDialerInitializer(addr, opts),
+upstream/doq.go-133-		addr:       addr,
+upstream/doq.go-134-		quicConfig: quicConf,
+upstream/doq.go-135-		tlsConf: &tls.Config{
+upstream/doq.go-136-			ServerName:   addr.Hostname(),
+upstream/doq.go-137-			RootCAs:      opts.RootCAs,
+upstream/doq.go-138-			CipherSuites: opts.CipherSuites,
+upstream/doq.go-142-			ClientSessionCache: tls.NewLRUClientSessionCache(0),
+upstream/doq.go-143-			MinVersion:         tls.VersionTLS12,
+upstream/doq.go-146-			InsecureSkipVerify:    opts.InsecureSkipVerify,
+upstream/doq.go-147-			VerifyPeerCertificate: opts.VerifyServerCertificate,
+upstream/doq.go-148-			VerifyConnection:      opts.VerifyConnection,
+upstream/doq.go-149-			NextProtos:            compatProtoDQ,
+--
+upstream/dot.go:58:func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
+upstream/dot.go-59-	addPort(addr, defaultPortDoT)
+upstream/dot.go-60-
+upstream/dot.go-61-	tlsUps := &dnsOverTLS{
+upstream/dot.go-62-		addr:      addr,
+upstream/dot.go-63-		getDialer: newDialerInitializer(addr, opts),
+upstream/dot.go-64-		tlsConf: &tls.Config{
+upstream/dot.go-65-			ServerName:   addr.Hostname(),
+upstream/dot.go-66-			RootCAs:      opts.RootCAs,
+upstream/dot.go-67-			CipherSuites: opts.CipherSuites,
+upstream/dot.go-71-			ClientSessionCache: tls.NewLRUClientSessionCache(0),
+upstream/dot.go-72-			MinVersion:         tls.VersionTLS12,
+upstream/dot.go-75-			InsecureSkipVerify:    opts.InsecureSkipVerify,
+upstream/dot.go-76-			VerifyPeerCertificate: opts.VerifyServerCertificate,
+upstream/dot.go-77-			VerifyConnection:      opts.VerifyConnection,
+upstream/dot.go-83-			NextProtos: []string{"dot"},
+upstream/dot.go-84-		},
+upstream/dot.go-85-		connsMu: &sync.Mutex{},
+upstream/dot.go-86-		logger:  opts.Logger,
+upstream/dot.go-87-		timeout: opts.Timeout,
+upstream/dot.go-88-	}
+--
+upstream/plain.go:52:func newPlain(addr *url.URL, opts *Options) (u *plainDNS, err error) {
+upstream/plain.go-53-	switch addr.Scheme {
+upstream/plain.go-54-	case networkUDP, networkTCP:
+upstream/plain.go-56-	default:
+upstream/plain.go-57-		return nil, fmt.Errorf("unsupported url scheme: %s", addr.Scheme)
+upstream/plain.go-58-	}
+upstream/plain.go-59-
+upstream/plain.go-60-	addPort(addr, defaultPortPlain)
+upstream/plain.go-61-
+upstream/plain.go-62-	return &plainDNS{
+upstream/plain.go-63-		addr:      addr,
+upstream/plain.go-64-		logger:    opts.Logger,
+upstream/plain.go-65-		getDialer: newDialerInitializer(addr, opts),
+upstream/plain.go-66-		net:       addr.Scheme,
+upstream/plain.go-67-		timeout:   opts.Timeout,
+upstream/plain.go-68-	}, nil
+upstream/plain.go-69-}
+upstream/plain.go-70-
+upstream/plain.go-72-var _ Upstream = &plainDNS{}
+upstream/plain.go-73-
+upstream/plain.go-75-func (p *plainDNS) Address() string {
+upstream/plain.go-76-	switch p.net {
+upstream/plain.go-77-	case networkUDP:
+upstream/plain.go-78-		return p.addr.Host
+upstream/plain.go-79-	case networkTCP:
+upstream/plain.go-80-		return p.addr.String()
+upstream/plain.go-81-	default:
+upstream/plain.go-82-		panic(fmt.Sprintf("unexpected network: %s", p.net))
+[?2004hroot@8c6aa5d9b9b6:/app# cat >> upstream/resolver.go <<'EOF'
+[?2004l[?2004h> 
+[?2004l[?2004h> // AnswerAddrs returns the valid IP addresses of every A and AAAA record in the
+[?2004l[?2004h> // answer section of resp, in record order, together with the smallest TTL
+[?2004l[?2004h> // among those records.  It returns nil and 0 if there are no such records.
+[?2004l[?2004h> func AnswerAddrs(resp *dns.Msg) (addrs []netip.Addr, ttl time.Duration) {
+[?2004l[?2004h>     if resp == nil {
+[?2004l[?2004h>         return nil, 0
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     var minTTL uint32 = math.MaxUint32
+[?2004l[?2004h>     for _, rr := range resp.Answer {
+[?2004l[?2004h>         ip := proxyutil.IPFromRR(rr)
+[?2004l[?2004h>         if !ip.IsValid() {
+[?2004l[?2004h>             continue
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         addrs = append(addrs, ip)
+[?2004l[?2004h>         minTTL = min(minTTL, rr.Header().Ttl)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     if len(addrs) == 0 {
+[?2004l[?2004h>         return nil, 0
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return addrs, time.Duration(minTTL) * time.Second
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# cat > /tmp/chunk.txt <<'EOF'
+[?2004l[?2004h>     addrs, ttl := AnswerAddrs(resp)
+[?2004l[?2004h>     if addrs == nil {
+[?2004l[?2004h>         addrs = []netip.Addr{}
+[?2004l[?2004h>         ttl = time.Duration(math.MaxUint32) * time.Second
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     res = &ipResult{
+[?2004l[?2004h>         expire: time.Now().Add(ttl),
+[?2004l[?2004h>         addrs:  addrs,
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# python3 - <<'EOF'
+[?2004l[?2004h> p='/app/upstream/resolver.go'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> a=s.index('expire: time.Now(),')
+[?2004l[?2004h> a0=s.rindex('res = &ipResult{',0,a)
+[?2004l[?2004h> b=s.index('return res, nil',a)
+[?2004l[?2004h> s=s[:a0]+open('/tmp/chunk.txt').read().lstrip()+s[b:]
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# cat > /tmp/bh.txt <<'EOF'
+[?2004l[?2004h> // BootstrapHost returns the canonical hostname that the upstream with address
+[?2004l[?2004h> // addr must resolve before dialing.  addr has the same format as in
+[?2004l[?2004h> // [AddressToUpstream].  ok is false if the upstream needs no bootstrap.  err is
+[?2004l[?2004h> // not nil if addr is invalid.
+[?2004l[?2004h> func BootstrapHost(addr string) (host string, ok bool, err error) {
+[?2004l[?2004h>     var uu *url.URL
+[?2004l[?2004h>     if strings.Contains(addr, "://") {
+[?2004l[?2004h>         uu, err = url.Parse(addr)
+[?2004l[?2004h>         if err != nil {
+[?2004l[?2004h>             return "", false, fmt.Errorf("failed to parse %s: %w", addr, err)
+[?2004l[?2004h>         }
+[?2004l[?2004h>     } else {
+[?2004l[?2004h>         uu = &url.URL{Scheme: "udp", Host: addr}
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     err = validateUpstreamURL(uu)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return "", false, err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     switch sch := uu.Scheme; sch {
+[?2004l[?2004h>     case "sdns":
+[?2004l[?2004h>         return "", false, nil
+[?2004l[?2004h>     case "udp", "tcp", "quic", "tls", "h3", "https":
+[?2004l[?2004h>         // Go on.
+[?2004l[?2004h>     default:
+[?2004l[?2004h>         return "", false, fmt.Errorf("unsupported url scheme: %s", sch)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h := uu.Hostname()
+[?2004l[?2004h>     if h == "" {
+[?2004l[?2004h>         return "", false, fmt.Errorf("invalid address %q: empty host", addr)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     if _, pErr := netip.ParseAddr(h); pErr == nil || netutil.IsValidIPString(h) {
+[?2004l[?2004h>         return "", false, nil
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return dns.CanonicalName(h), true, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# python3 - <<'EOF'
+[?2004l[?2004h> p='/app/upstream/upstream.go'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> anc='// validateUpstreamURL returns an error'
+[?2004l[?2004h> s=s.replace(anc,open('/tmp/bh.txt').read()+anc,1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# gofmt -w upstream/resolver.go upstream/upstream.go && go build ./upstream/ && echo OK
+[?2004lOK
+[?2004hroot@8c6aa5d9b9b6:/app# cat > upstream/renewer.go <<'EOF'
+[?2004l[?2004h> package upstream
+[?2004l[?2004h> 
+[?2004l[?2004h> import (
+[?2004lpe[?2004h>     "bytes"
+[?2004ltr[?2004h>     "fmt"
+[?2004l{
+    [?2004h>     "net/netip"
+[?2004l[?2004h>     "slices"
+[?2004l[?2004h>     "strconv"
+[?2004l[?2004h>     "strings"
+[?2004l[?2004h>     "time"
+[?2004l[?2004h> 
+[?2004l[?2004h>     "github.com/AdguardTeam/golibs/errors"
+[?2004l[?2004h>     "github.com/miekg/dns"
+[?2004ler returns an empty renewer with policy p.
+f[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> // RcodeNoReply stands for a lookup that got no reply.
+[?2004lunc NewRenewer(p RenewPolicy) (*Renewer, error) {
+    err [?2004h> const RcodeNoReply = -1
+[?2004l[?2004h> 
+[?2004l[?2004h> // Disowns returns true if rcode means that the resolver will not resolve the
+[?2004l[?2004h> // name.
+[?2004l[?2004h> func Disowns(rcode int) bool {
+[?2004l[?2004h>     return rcode == dns.RcodeRefused || rcode == dns.RcodeNameError
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Renewer errors.
+[?2004l[?2004h> const (
+[?2004l[?2004h>     ErrRenewPolicy  errors.Error = "invalid renew policy"
+[?2004l[?2004h>     ErrHostName     errors.Error = "invalid host name"
+[?2004l[?2004h>     ErrNoBootstrap  errors.Error = "address needs no bootstrap"
+[?2004l[?2004h>     ErrHostKnown    errors.Error = "host already tracked"
+[?2004l[?2004h>     ErrHostUnknown  errors.Error = "host not tracked"
+[?2004l[?2004h>     ErrNotResolving errors.Error = "host is not resolving"
+[?2004l[?2004h>     ErrResolving    errors.Error = "host is resolving"
+[?2004l[?2004h>     ErrHostRemoved  errors.Error = "host is removed"
+[?2004l[?2004h>     ErrNotStale     errors.Error = "host is not stale"
+[?2004l[?2004h>     ErrNoAddrs      errors.Error = "no addresses in response"
+[?2004l[?2004h>     ErrRenewerSave  errors.Error = "invalid renewer save"
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> // RenewPolicy configures a [Renewer].
+[?2004l[?2004h> type RenewPolicy struct {
+[?2004l[?2004h>     Attempts               int
+[?2004l[?2004h>     MinRefresh, MaxRefresh time.Duration
+[?2004l[?2004h>     MinRetry, MaxRetry     time.Duration
+[?2004l[?2004h>     Grace                  time.Duration
+[?2004l[?2004h>     PerResolver, Slots     int
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Check returns an error wrapping [ErrRenewPolicy] if p is invalid.
+[?2004l[?2004h> func (p RenewPolicy) Check() error {
+[?2004l[?2004h>     switch {
+[?2004l[?2004h>     case p.Attempts < 1:
+[?2004l[?2004h>         return fmt.Errorf("attempts %d: %w", p.Attempts, ErrRenewPolicy)
+[?2004l[?2004h>     case p.PerResolver < 1:
+[?2004l[?2004h>         return fmt.Errorf("per resolver %d: %w", p.PerResolver, ErrRenewPolicy)
+[?2004l[?2004h>     case p.Slots < 1:
+[?2004l[?2004h>         return fmt.Errorf("slots %d: %w", p.Slots, ErrRenewPolicy)
+[?2004l[?2004h>     case p.MinRefresh <= 0:
+[?2004l[?2004h>         return fmt.Errorf("min refresh %s: %w", p.MinRefresh, ErrRenewPolicy)
+[?2004l[?2004h>     case p.MinRetry <= 0:
+[?2004l[?2004h>         return fmt.Errorf("min retry %s: %w", p.MinRetry, ErrRenewPolicy)
+[?2004l[?2004h>     case p.MaxRefresh < p.MinRefresh:
+[?2004l[?2004h>         return fmt.Errorf("max refresh %s: %w", p.MaxRefresh, ErrRenewPolicy)
+[?2004l[?2004h>     case p.MaxRetry < p.MinRetry:
+[?2004l[?2004h>         return fmt.Errorf("max retry %s: %w", p.MaxRetry, ErrRenewPolicy)
+[?2004l[?2004h>     case p.Grace < 0:
+[?2004l[?2004h>         return fmt.Errorf("grace %s: %w", p.Grace, ErrRenewPolicy)
+[?2004lr[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // HostState is the state of a host in a [Renewer].
+[?2004l[?2004h> type HostState int
+[?2004l[?2004h> 
+[?2004l[?2004h> // Host states.
+[?2004l[?2004h> const (
+[?2004l[?2004h>     HostUnresolved HostState = iota
+[?2004l[?2004h>     HostResolving
+[?2004l[?2004h>     HostResolved
+[?2004l[?2004h>     HostRetrying
+[?2004l[?2004h>     HostStale
+[?2004l[?2004h>     HostRemoved
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> // String implements [fmt.Stringer] for HostState.
+[?2004l[?2004h> func (s HostState) String() string {
+[?2004l[?2004h>     switch s {
+[?2004l[?2004h>     case HostUnresolved:
+[?2004l[?2004h>         return "unresolved"
+[?2004l[?2004h>     case HostResolving:
+[?2004l[?2004h>         return "resolving"
+[?2004l[?2004h>     case HostResolved:
+[?2004l[?2004h>         return "resolved"
+[?2004l[?2004h>     case HostRetrying:
+[?2004l[?2004h>         return "retrying"
+[?2004l[?2004h>     case HostStale:
+[?2004l.[?2004h>         return "stale"
+[?2004l[?2004h>     case HostRemoved:
+[?2004l[?2004h>         return "removed"
+[?2004l[?2004h>     default:
+[?2004l[?2004h>         return "HostState(" + strconv.Itoa(int(s)) + ")"
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // maxRcodes is the number of answer codes a host keeps.
+[?2004l[?2004h> const maxRcodes = 4
+[?2004l[?2004h> 
+[?2004l[?2004h> // renewHost is a host tracked by a [Renewer].
+[?2004l [?2004h> type renewHost struct {
+[?2004l[?2004h>     due      time.Time
+[?2004l[?2004h>     expires  time.Time
+[?2004l[?2004h>     until    time.Time
+[?2004l[?2004h>     name     string
+[?2004l[?2004h>     resolver string
+[?2004l[?2004h>     addrs    []netip.Addr
+[?2004l[?2004h>     rcodes   []string
+[?2004l[?2004h>     refresh  time.Duration
+[?2004l[?2004h>     retry    time.Duration
+[?2004l[?2004h>     state    HostState
+[?2004l[?2004h>     lookups  int
+[?2004l[?2004h>     misses   int
+[?2004l[?2004h>     changes  int
+[?2004l[?2004h>     answered bool
+[?2004l[?2004h>     deferred bool
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // log records an answer code.
+[?2004l[?2004h> func (h *renewHost) log(code string) {
+[?2004l[?2004h>     h.rcodes = append(h.rcodes, code)
+[?2004l[?2004h>     if len(h.rcodes) > maxRcodes {
+[?2004l[?2004h>         h.rcodes = slices.Clone(h.rcodes[len(h.rcodes)-maxRcodes:])
+[?2004l[?2004h>     }
+[?2004l [?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // rcodeName returns the logged name of rcode.
+[?2004l[?2004h> func rcodeName(rcode int) string {
+[?2004l[?2004h>     if rcode == RcodeNoReply {
+[?2004ls[?2004h>         return "NOREPLY"
+[?2004l/[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     if s, ok := dns.RcodeToString[rcode]; ok {
+[?2004l[?2004h>         return s
+[?2004l)[?2004h>     }
+[?2004l[?2004h> 
+[?2004le[?2004h>     return "RCODE" + strconv.Itoa(rcode)
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Renewer keeps bootstrapped upstream addresses fresh.  It sends no queries
+[?2004l[?2004h> // and never reads the clock.  It's not safe for concurrent use.
+[?2004l[?2004h> type Renewer struct {
+[?2004l[?2004h>     hosts  map[string]*renewHost
+[?2004l[?2004h>     bars   map[string]string
+[?2004l[?2004h>     policy RenewPolicy
+[?2004l[?2004h> }
+[?2004l{
+[?2004h> 
+[?2004l [?2004h> // NewRenewer returns an empty renewer with policy p.
+[?2004l[?2004h> func NewRenewer(p RenewPolicy) (*Renewer, error) {
+[?2004l[?2004h>     err := p.Check()
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return nil, err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return newRenewer(p), nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func newRenewer(p RenewPolicy) *Renewer {
+[?2004l[?2004h>     return &Renewer{
+[?2004l[?2004h>         hosts:  map[string]*renewHost{},
+[?2004l[?2004h>         bars:   map[string]string{},
+[?2004l[?2004h>         policy: p,
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> // get returns the tracked host or an error.
+[?2004l[?2004h> func (r *Renewer) get(host string) (*renewHost, error) {
+[?2004l[?2004h>     name := dns.CanonicalName(host)
+[?2004l[?2004h>     h, ok := r.hosts[name]
+[?2004l[?2004h>     if !ok {
+[?2004l[?2004h>         return nil, fmt.Errorf("host %q: %w", name, ErrHostUnknown)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lg[?2004h>     return h, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l![?2004h> // find returns the tracked host or nil.
+[?2004l[?2004h> func (r *Renewer) find(host string) *renewHost {
+[?2004l[?2004h>     return r.hosts[dns.CanonicalName(host)]
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func clampDur(d, lo, hi time.Duration) time.Duration {
+[?2004l[?2004h>     return max(lo, min(d, hi))
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Track starts tracking host through resolver.
+[?2004l[?2004h> func (r *Renewer) Track(host, resolver string, at time.Time) error {
+[?2004l[?2004h>     if host == "" || resolver == "" {
+[?2004l[?2004h>         return fmt.Errorf("host %q via %q: %w", host, resolver, ErrHostName)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     name := dns.CanonicalName(host)
+[?2004l[?2004h>     if _, ok := r.hosts[name]; ok {
+[?2004l[?2004h>         return fmt.Errorf("host %q: %w", name, ErrHostKnown)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     r.hosts[name] = &renewHost{
+[?2004l[?2004h>         name:     name,
+[?2004l[?2004h>         resolver: resolver,
+[?2004l[?2004h>         state:    HostUnresolved,
+[?2004l[?2004h>         due:      at,
+[?2004l[?2004h>         rcodes:   []string{},
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> // Adopt tracks the host that the upstream address addr needs bootstrapped.
+[?2004l[?2004h> func (r *Renewer) Adopt(addr, resolver string, at time.Time) (host string, err error) {
+[?2004l[?2004h>     name, ok, err := BootstrapHost(addr)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return "", fmt.Errorf("address %q: %w: %w", addr, ErrHostName, err)
+[?2004l[?2004h>     } else if !ok {
+[?2004l[?2004h>         return "", fmt.Errorf("address %q: %w", addr, ErrNoBootstrap)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     err = r.Track(name, resolver, at)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return "", err
+[?2004l [?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return name, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004ln[?2004h> // Start returns the hosts to look up now.
+[?2004l[?2004h> func (r *Renewer) Start(at time.Time) []string {
+[?2004l[?2004h>     started := []string{}
+[?2004l[?2004h>     inflight := map[string]int{}
+[?2004l[?2004h>     total := 0
+[?2004l[?2004h> 
+[?2004le[?2004h>     var cands []*renewHost
+[?2004l[?2004h>     for _, h := range r.hosts {
+[?2004l[?2004h>         switch h.state {
+[?2004l[?2004h>         case HostResolving:
+[?2004l[?2004h>             inflight[h.resolver]++
+[?2004l[?2004h>             total++
+[?2004l[?2004h>         case HostUnresolved, HostResolved, HostRetrying:
+[?2004l[?2004h>             if h.due.After(at) || (h.deferred && h.until.After(at)) {
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             }
+[?2004l[?2004h> 
+[?2004l[?2004h>             if _, barred := r.bars[h.resolver]; barred {
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             }
+[?2004l[?2004h> 
+[?2004l[?2004h>             cands = append(cands, h)
+[?2004l[?2004h>         default:
+[?2004l[?2004h>             // Not a candidate.
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lh[?2004h>     slices.SortFunc(cands, func(a, b *renewHost) int {
+[?2004l[?2004h>         if c := a.due.Compare(b.due); c != 0 {
+[?2004l[?2004h>             return c
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         return strings.Compare(a.name, b.name)
+[?2004l[?2004h>     })
+[?2004l[?2004h> 
+[?2004l[?2004h>     for _, h := range cands {
+[?2004l[?2004h>         if total >= r.policy.Slots {
+[?2004l[?2004h>             break
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         if inflight[h.resolver] >= r.policy.PerResolver {
+[?2004l[?2004h>             continue
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         h.state = HostResolving
+[?2004l[?2004h>         h.lookups++
+[?2004l[?2004h>         inflight[h.resolver]++
+[?2004l[?2004h>         total++
+[?2004l[?2004h>         started = append(started, h.name)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return started
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // answerFor returns the sorted unique addresses resp holds for name.
+[?2004l[?2004h> func answerFor(name string, resp *dns.Msg) ([]netip.Addr, time.Duration) {
+[?2004l[?2004h>     if resp == nil ||
+[?2004l[?2004h>         resp.Rcode != dns.RcodeSuccess ||
+[?2004lr[?2004h>         len(resp.Question) != 1 ||
+[?2004le[?2004h>         dns.CanonicalName(resp.Question[0].Name) != name {
+[?2004l[?2004h>         return nil, 0
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004le[?2004h>     addrs, ttl := AnswerAddrs(resp)
+[?2004l[?2004h>     if len(addrs) == 0 {
+[?2004l[?2004h>         return nil, 0
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     slices.SortFunc(addrs, netip.Addr.Compare)
+[?2004l[?2004h> 
+[?2004lt[?2004h>     return slices.Compact(addrs), ttl
+[?2004l[?2004h> }
+[?2004l.[?2004h> 
+[?2004l[?2004h> // Learned records the response to the lookup of host.
+[?2004l[?2004h> func (r *Renewer) Learned(host string, at time.Time, resp *dns.Msg) error {
+[?2004l[?2004h>     h, err := r.get(host)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     } else if h.state != HostResolving {
+[?2004l[?2004h>         return fmt.Errorf("host %q: %w", h.name, ErrNotResolving)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     addrs, ttl := answerFor(h.name, resp)
+[?2004l[?2004h>     if addrs == nil {
+[?2004l[?2004h>         return fmt.Errorf("host %q: %w", h.name, ErrNoAddrs)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     if !h.answered || !slices.Equal(addrs, h.addrs) {
+[?2004l[?2004h>         h.changes++
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     p := r.policy
+[?2004l[?2004h>     h.addrs = addrs
+[?2004l[?2004h>     h.answered = true
+[?2004l[?2004h>     h.refresh = clampDur(ttl, p.MinRefresh, p.MaxRefresh)
+[?2004l[?2004h>     h.retry = clampDur(ttl/4, p.MinRetry, p.MaxRetry)
+[?2004l[?2004h>     h.expires = at.Add(ttl + p.Grace)
+[?2004l[?2004h>     h.lookups = 0
+[?2004l[?2004h>     h.due = at.Add(h.refresh)
+[?2004l[?2004h>     h.state = HostResolved
+[?2004l[?2004h>     h.log(rcodeName(dns.RcodeSuccess))
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Missed records the failure of the lookup of host.
+[?2004l[?2004h> func (r *Renewer) Missed(host string, at time.Time, rcode int) error {
+[?2004l[?2004h>     h, err := r.get(host)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     } else if h.state != HostResolving {
+[?2004l[?2004h>         return fmt.Errorf("host %q: %w", h.name, ErrNotResolving)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h.misses++
+[?2004l[?2004h>     h.log(rcodeName(rcode))
+[?2004l[?2004h> 
+[?2004l[?2004h>     switch {
+[?2004l[?2004h>     case Disowns(rcode):
+[?2004l[?2004h>         h.state = HostStale
+[?2004l[?2004h>     case h.lookups >= r.policy.Attempts:
+[?2004l[?2004h>         h.state = HostStale
+[?2004l[?2004h>         if _, ok := r.bars[h.resolver]; !ok {
+[?2004l[?2004h>             r.bars[h.resolver] = h.name
+[?2004l[?2004h>         }
+[?2004l[?2004h>     default:
+[?2004l[?2004h>         h.state = HostRetrying
+[?2004l[?2004h>         d := r.policy.MinRetry
+[?2004l[?2004h>         if h.answered {
+[?2004l[?2004h>             d = h.retry
+[?2004l[?2004h>         }
+[?2004l[?2004h>         h.due = at.Add(d)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Revive makes a stale host retry.
+[?2004l[?2004h> func (r *Renewer) Revive(host string, at time.Time) error {
+[?2004l[?2004h>     h, err := r.get(host)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     } else if h.state != HostStale {
+[?2004l[?2004h>         return fmt.Errorf("host %q: %w", h.name, ErrNotStale)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h.state = HostRetrying
+[?2004l[?2004h>     h.lookups = 0
+[?2004l[?2004h>     h.due = at
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // changeable returns an error if h can't be dropped or rehomed.
+[?2004l[?2004h> func changeable(h *renewHost) error {
+[?2004l[?2004h>     switch h.state {
+[?2004l[?2004h>     case HostResolving:
+[?2004l[?2004h>         return fmt.Errorf("host %q: %w", h.name, ErrResolving)
+[?2004l[?2004h>     case HostRemoved:
+[?2004l[?2004h>         return fmt.Errorf("host %q: %w", h.name, ErrHostRemoved)
+[?2004l[?2004h>     default:
+[?2004l[?2004h>         return nil
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Drop removes host.
+[?2004l[?2004h> func (r *Renewer) Drop(host string) error {
+[?2004l[?2004h>     h, err := r.get(host)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     err = changeable(h)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h.state = HostRemoved
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Rehome moves host to resolver.
+[?2004l[?2004h> func (r *Renewer) Rehome(host, resolver string) error {
+[?2004l[?2004h>     if resolver == "" {
+[?2004l[?2004h>         return fmt.Errorf("resolver for %q: %w", host, ErrHostName)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h, err := r.get(host)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     err = changeable(h)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h.resolver = resolver
+[?2004l[?2004h>     h.lookups = 0
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Nudge makes a resolved or retrying host due at at.
+[?2004l[?2004h> func (r *Renewer) Nudge(host string, at time.Time) (bool, error) {
+[?2004l[?2004h>     h, err := r.get(host)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return false, err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     if h.state != HostResolved && h.state != HostRetrying {
+[?2004l[?2004h>         return false, nil
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h.due = at
+[?2004l[?2004h> 
+[?2004l[?2004h>     return true, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Defer keeps host from starting until until.
+[?2004l[?2004h> func (r *Renewer) Defer(host string, until time.Time) error {
+[?2004l[?2004h>     h, err := r.get(host)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return err
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h.deferred = true
+[?2004l[?2004h>     h.until = until
+[?2004l[?2004h> 
+[?2004l[?2004h>     return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Wake lifts the deferral of host.
+[?2004l[?2004h> func (r *Renewer) Wake(host string) bool {
+[?2004l[?2004h>     h := r.find(host)
+[?2004l[?2004h>     if h == nil || !h.deferred {
+[?2004l[?2004h>         return false
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     h.deferred = false
+[?2004l[?2004h>     h.until = time.Time{}
+[?2004l[?2004h> 
+[?2004l[?2004h>     return true
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Unbar lifts the bar on resolver.
+[?2004l[?2004h> func (r *Renewer) Unbar(resolver string) bool {
+[?2004l[?2004h>     _, ok := r.bars[resolver]
+[?2004l[?2004h>     delete(r.bars, resolver)
+[?2004l[?2004h> 
+[?2004l[?2004h>     return ok
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Purge deletes removed hosts.
+[?2004l[?2004h> func (r *Renewer) Purge() int {
+[?2004l[?2004h>     n := 0
+[?2004l[?2004h>     for name, h := range r.hosts {
+[?2004l[?2004h>         if h.state == HostRemoved {
+[?2004l[?2004h>             delete(r.hosts, name)
+[?2004l[?2004h>             n++
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     return n
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> var _ = bytes.MinRead
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# gofmt -l upstream/ ; go build ./upstream/ && echo OK
+[?2004lupstream/renewer.go
+OK
+[?2004hroot@8c6aa5d9b9b6:/app# sed -i '/^var _ = bytes.MinRead$/d' upstream/renewer.go
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# cat >> upstream/renewer.go <<'EOF'
+[?2004l[?2004h> 
+[?2004l[?2004h> // Policy returns the policy of r.
+[?2004l[?2004h> func (r *Renewer) Policy() RenewPolicy { return r.policy }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) HostStateOf(host string) (HostState, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004l[?2004h>         return h.state, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return 0, false
+[?2004l%d unreso[?2004h> }
+[?2004l[?2004h> 
+[?2004le[?2004h> func (r *Renewer) ResolverOf(host string) (string, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004l[?2004h>         return h.resolver, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return "", false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004la[?2004h> func (r *Renewer) AddrsOf(host string) ([]netip.Addr, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil && h.answered {
+[?2004l[?2004h>         return slices.Clone(h.addrs), true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return nil, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Lookups(host string) (int, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004l[?2004h>         return h.lookups, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return 0, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) LookupsLeft(host string) (int, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004l[?2004h>         return max(0, r.policy.Attempts-h.lookups), true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return 0, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Misses(host string) (int, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004li[?2004h>         return h.misses, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return 0, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Changes(host string) (int, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004l[?2004h>         return h.changes, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return 0, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> func (r *Renewer) DueAt(host string) (time.Time, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004l[?2004h>         return h.due, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return time.Time{}, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) ExpiresAt(host string) (time.Time, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil && h.answered {
+[?2004l[?2004h>         return h.expires, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return time.Time{}, false
+[?2004l[?2004h> }
+[?2004l  [?2004h> 
+[?2004l}[?2004h> func (r *Renewer) Intervals(host string) (refresh, retry time.Duration, ok bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil && h.answered {
+[?2004l[?2004h>         return h.refresh, h.retry, true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return 0, 0, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004la[?2004h> func (r *Renewer) Rcodes(host string) ([]string, bool) {
+[?2004l[?2004h>     if h := r.find(host); h != nil {
+[?2004l[?2004h>         return append([]string{}, h.rcodes...), true
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return nil, false
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) collect(f func(h *renewHost) bool) []string {
+[?2004l[?2004h>     res := []string{}
+[?2004l[?2004h>     for name, h := range r.hosts {
+[?2004l[?2004h>         if f(h) {
+[?2004l[?2004h>             res = append(res, name)
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     slices.Sort(res)
+[?2004l[?2004h>     return res
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Hosts() []string {
+[?2004l[?2004h>     return r.collect(func(*renewHost) bool { return true })
+[?2004l[?2004h> }
+[?2004ls[?2004h> 
+[?2004l[?2004h> func (r *Renewer) HostsIn(s HostState) []string {
+[?2004l[?2004h>     return r.collect(func(h *renewHost) bool { return h.state == s })
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lp[?2004h> func (r *Renewer) HostsOn(resolver string) []string {
+[?2004l[?2004h>     return r.collect(func(h *renewHost) bool {
+[?2004l[?2004h>         return h.state != HostRemoved && h.resolver == resolver
+[?2004l[?2004h>     })
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Lapsed(at time.Time) []string {
+[?2004l[?2004h>     return r.collect(func(h *renewHost) bool {
+[?2004li[?2004h>         return h.state != HostRemoved && h.answered && !h.expires.After(at)
+[?2004l[?2004h>     })
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) InFlight(resolver string) int {
+[?2004l[?2004h>     n := 0
+[?2004l[?2004h>     for _, h := range r.hosts {
+[?2004l[?2004h>         if h.state == HostResolving && h.resolver == resolver {
+[?2004l[?2004h>             n++
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return n
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Barred(resolver string) bool {
+[?2004l[?2004h>     _, ok := r.bars[resolver]
+[?2004l[?2004h>     return ok
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) BarredBy(resolver string) (string, bool) {
+[?2004l[?2004h>     h, ok := r.bars[resolver]
+[?2004l[?2004h>     return h, ok
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) BarredResolvers() []string {
+[?2004l[?2004h>     res := []string{}
+[?2004l[?2004h>     for res1 := range r.bars {
+[?2004l[?2004h>         res = append(res, res1)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     slices.Sort(res)
+[?2004l[?2004h>     return res
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l\[?2004h> func (r *Renewer) NextStart() (time.Time, bool) {
+[?2004l[?2004h>     var next time.Time
+[?2004l[?2004h>     found := false
+[?2004l[?2004h>     for _, h := range r.hosts {
+[?2004l[?2004h>         switch h.state {
+[?2004l[?2004h>         case HostUnresolved, HostResolved, HostRetrying:
+[?2004l[?2004h>         default:
+[?2004l[?2004h>             continue
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if r.Barred(h.resolver) {
+[?2004l[?2004h>             continue
+[?2004l[?2004h>         }
+[?2004l [?2004h>         t := h.due
+[?2004l[?2004h>         if h.deferred && h.until.After(t) {
+[?2004l[?2004h>             t = h.until
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if !found || t.Before(next) {
+[?2004l[?2004h>             next, found = t, true
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return next, found
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // HostCensus counts the hosts of a [Renewer].
+[?2004l[?2004h> type HostCensus struct {
+[?2004l[?2004h>     Hosts                                                     int
+[?2004l[?2004h>     Unresolved, Resolving, Resolved, Retrying, Stale, Removed int
+[?2004l[?2004h>     Misses, Changes                                           int
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Usable returns the number of resolved hosts.
+[?2004l[?2004h> func (c HostCensus) Usable() int { return c.Resolved }
+[?2004l[?2004h> 
+[?2004l.[?2004h> func (c HostCensus) String() string {
+[?2004l[?2004h>     return fmt.Sprintf(
+[?2004l[?2004h>         "hosts=%d unresolved=%d resolving=%d resolved=%d retrying=%d stale=%d removed=%d misses=%d changes=%d",
+[?2004l[?2004h>         c.Hosts, c.Unresolved, c.Resolving, c.Resolved, c.Retrying, c.Stale, c.Removed, c.Misses, c.Changes,
+[?2004l[?2004h>     )
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Census() HostCensus {
+[?2004l[?2004h>     c := HostCensus{}
+[?2004l[?2004h>     for _, h := range r.hosts {
+[?2004l[?2004h>         c.Hosts++
+[?2004l[?2004h>         c.Misses += h.misses
+[?2004l[?2004h>         c.Changes += h.changes
+[?2004l[?2004h>         switch h.state {
+[?2004l[?2004h>         case HostUnresolved:
+[?2004l[?2004h>             c.Unresolved++
+[?2004l[?2004h>         case HostResolving:
+[?2004l[?2004h>             c.Resolving++
+[?2004l[?2004h>         case HostResolved:
+[?2004l[?2004h>             c.Resolved++
+[?2004l[?2004h>         case HostRetrying:
+[?2004l[?2004h>             c.Retrying++
+[?2004l[?2004h>         case HostStale:
+[?2004l[?2004h>             c.Stale++
+[?2004l[?2004h>         case HostRemoved:
+[?2004l[?2004h>             c.Removed++
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return c
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004ls[?2004h> // ResolverLoad describes the hosts on one resolver.
+[?2004l[?2004h> type ResolverLoad struct {
+[?2004l[?2004h>     Resolver                string
+[?2004l[?2004h>     Hosts, Resolving, Stale int
+[?2004l[?2004h>     Barred                  bool
+[?2004l[?2004h> }
+[?2004ln [?2004h> 
+[?2004l[?2004h> func (r *Renewer) Resolvers() []ResolverLoad {
+[?2004l[?2004h>     m := map[string]*ResolverLoad{}
+[?2004l[?2004h>     get := func(res string) *ResolverLoad {
+[?2004l[?2004h>         l, ok := m[res]
+[?2004l[?2004h>         if !ok {
+[?2004l[?2004h>             l = &ResolverLoad{Resolver: res, Barred: r.Barred(res)}
+[?2004l[?2004h>             m[res] = l
+[?2004l [?2004h>         }
+[?2004l[?2004h>         return l
+[?2004l[?2004h>     }
+[?2004l[?2004h>     for _, h := range r.hosts {
+[?2004l1[?2004h>         if h.state == HostRemoved {
+[?2004l[?2004h>             continue
+[?2004l[?2004h>         }
+[?2004l[?2004h>         l := get(h.resolver)
+[?2004l[?2004h>         l.Hosts++
+[?2004l[?2004h>         switch h.state {
+[?2004l[?2004h>         case HostResolving:
+[?2004l[?2004h>             l.Resolving++
+[?2004l[?2004h>         case HostStale:
+[?2004l[?2004h>             l.Stale++
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     for res := range r.bars {
+[?2004l[?2004h>         get(res)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     out := make([]ResolverLoad, 0, len(m))
+[?2004l[?2004h>     for _, l := range m {
+[?2004l[?2004h>         out = append(out, *l)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     slices.SortFunc(out, func(a, b ResolverLoad) int { return strings.Compare(a.Resolver, b.Resolver) })
+[?2004l[?2004h>     return out
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func (r *Renewer) Row(host string) string {
+[?2004l[?2004h>     h := r.find(host)
+[?2004l[?2004h>     if h == nil {
+[?2004l[?2004h>         return ""
+[?2004l[?2004h>     }
+[?2004l[?2004h>     addrs := "-"
+[?2004l[?2004h>     if len(h.addrs) > 0 {
+[?2004l[?2004h>         ss := make([]string, len(h.addrs))
+[?2004l[?2004h>         for i, a := range h.addrs {
+[?2004l[?2004h>             ss[i] = a.String()
+[?2004l[?2004h>         }
+[?2004l[?2004h>         addrs = strings.Join(ss, ",")
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return fmt.Sprintf("%s via %s %s addrs=%s lookups=%d/%d misses=%d due=%s",
+[?2004l[?2004h>         h.name, h.resolver, h.state, addrs, h.lookups, r.policy.Attempts, h.misses,
+[?2004l[?2004h>         h.due.UTC().Format(time.RFC3339))
+[?2004l[?2004h> }
+[?2004lax[?2004h> 
+[?2004lR[?2004h> func (r *Renewer) Report() string {
+[?2004l[?2004h>     sb := &strings.Builder{}
+[?2004lr[?2004h>     for _, name := range r.Hosts() {
+[?2004l[?2004h>         sb.WriteString(r.Row(name))
+[?2004l[?2004h>         sb.WriteByte('\n')
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return sb.String()
+[?2004le[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Owners of the records written by Save.
+[?2004l[?2004h> const (
+[?2004lc[?2004h>     saveHostOwner = "host.renewer.invalid."
+[?2004l[?2004h>     saveBarOwner  = "bar.renewer.invalid."
+[?2004l[?2004h>     saveEndOwner  = "end.renewer.invalid."
+[?2004l[?2004h>     saveMagic     = "dnsproxy-renewer-v1"
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> func fmtTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+[?2004l[?2004h> 
+[?2004l[?2004h> func b2s(b bool) string {
+[?2004l[?2004h>     if b {
+[?2004l[?2004h>         return "1"
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return "0"
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004ly[?2004h> func txtRR(owner string, txt []string) string {
+[?2004l[?2004h>     rr := &dns.TXT{
+[?2004l[?2004h>         Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0},
+[?2004l[?2004h>         Txt: txt,
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return rr.String() + "\n"
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Save writes r as zone-file text.
+[?2004l[?2004h> func (r *Renewer) Save() ([]byte, error) {
+[?2004l[?2004h>     sb := &strings.Builder{}
+[?2004l[?2004h>     names := r.Hosts()
+[?2004l[?2004h>     for _, name := range names {
+[?2004l[?2004h>         h := r.hosts[name]
+[?2004l[?2004h>         addrs := make([]string, len(h.addrs))
+[?2004l [?2004h>         for i, a := range h.addrs {
+[?2004l[?2004h>             addrs[i] = a.String()
+[?2004l[?2004h>         }
+[?2004l[?2004h>         as := "-"
+[?2004l[?2004h>         if len(addrs) > 0 {
+[?2004l[?2004h>             as = strings.Join(addrs, ",")
+[?2004l[?2004h>         }
+[?2004l[?2004h>         txt := []string{
+[?2004l[?2004h>             h.name, h.resolver, strconv.Itoa(int(h.state)), as,
+[?2004l[?2004h>             strconv.FormatInt(int64(h.refresh), 10), strconv.FormatInt(int64(h.retry), 10),
+[?2004l[?2004h>             fmtTime(h.expires), b2s(h.answered), fmtTime(h.due), b2s(h.deferred), fmtTime(h.until),
+[?2004l[?2004h>             strconv.Itoa(h.lookups), strconv.Itoa(h.misses), strconv.Itoa(h.changes),
+[?2004l[?2004h>         }
+[?2004l[?2004h>         txt = append(txt, h.rcodes...)
+[?2004l[?2004h>         sb.WriteString(txtRR(saveHostOwner, txt))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     bars := r.BarredResolvers()
+[?2004l[?2004h>     for _, res := range bars {
+[?2004l[?2004h>         sb.WriteString(txtRR(saveBarOwner, []string{res, r.bars[res]}))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     sb.WriteString(txtRR(saveEndOwner, []string{saveMagic, strconv.Itoa(len(names)), strconv.Itoa(len(bars))}))
+[?2004l[?2004h>     return []byte(sb.String()), nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> const hostFields = 14
+[?2004l[?2004h> 
+[?2004l[?2004h> func parseHost(txt []string, p RenewPolicy) (*renewHost, error) {
+[?2004l[?2004h>     if len(txt) < hostFields || len(txt) > hostFields+maxRcodes {
+[?2004l[?2004h>         return nil, errors.Error("bad host record")
+[?2004l[?2004h>     }
+[?2004l[?2004h>     h := &renewHost{name: txt[0], resolver: txt[1]}
+[?2004l[?2004h>     if h.name == "" || h.resolver == "" || dns.CanonicalName(h.name) != h.name {
+[?2004l[?2004h>         return nil, errors.Error("bad host name")
+[?2004l[?2004h>     }
+[?2004l[?2004h>     var errs []error
+[?2004l[?2004h>     atoi := func(s string) int {
+[?2004l[?2004h>         n, err := strconv.Atoi(s)
+[?2004l[?2004h>         if err != nil || n < 0 {
+[?2004l[?2004h>             errs = append(errs, fmt.Errorf("bad number %q", s))
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return n
+[?2004l[?2004h>     }
+[?2004l[?2004h>     dur := func(s string) time.Duration {
+[?2004l[?2004h>         n, err := strconv.ParseInt(s, 10, 64)
+[?2004l[?2004h>         if err != nil || n < 0 {
+[?2004l[?2004h>             errs = append(errs, fmt.Errorf("bad duration %q", s))
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return time.Duration(n)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     tm := func(s string) time.Time {
+[?2004l[?2004h>         t, err := time.Parse(time.RFC3339Nano, s)
+[?2004l[?2004h>         errs = append(errs, err)
+[?2004l[?2004h>         return t
+[?2004l[?2004h>     }
+[?2004l[?2004h>     bl := func(s string) bool {
+[?2004l[?2004h>         if s != "0" && s != "1" {
+[?2004l[?2004h>             errs = append(errs, fmt.Errorf("bad bool %q", s))
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return s == "1"
+[?2004l[?2004h>     }
+[?2004l[?2004h>     st := atoi(txt[2])
+[?2004l[?2004h>     if st > int(HostRemoved) {
+[?2004l[?2004h>         errs = append(errs, fmt.Errorf("bad state %d", st))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     h.state = HostState(st)
+[?2004l[?2004h>     if txt[3] != "-" {
+[?2004l[?2004h>         for _, s := range strings.Split(txt[3], ",") {
+[?2004l[?2004h>             a, err := netip.ParseAddr(s)
+[?2004l[?2004h>             errs = append(errs, err)
+[?2004l[?2004h>             h.addrs = append(h.addrs, a)
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     h.refresh = dur(txt[4])
+[?2004l[?2004h>     h.retry = dur(txt[5])
+[?2004l[?2004h>     h.expires = tm(txt[6])
+[?2004l[?2004h>     h.answered = bl(txt[7])
+[?2004l[?2004h>     h.due = tm(txt[8])
+[?2004l[?2004h>     h.deferred = bl(txt[9])
+[?2004l[?2004h>     h.until = tm(txt[10])
+[?2004l[?2004h>     h.lookups = atoi(txt[11])
+[?2004l[?2004h>     h.misses = atoi(txt[12])
+[?2004l[?2004h>     h.changes = atoi(txt[13])
+[?2004l[?2004h>     h.rcodes = append([]string{}, txt[hostFields:]...)
+[?2004l[?2004h>     if err := errors.Join(errs...); err != nil {
+[?2004l[?2004h>         return nil, err
+[?2004l[?2004h>     }
+[?2004l[?2004h>     if h.answered != (len(h.addrs) > 0) {
+[?2004l[?2004h>         return nil, errors.Error("addresses mismatch")
+[?2004l[?2004h>     }
+[?2004l[?2004h>     if h.answered {
+[?2004l[?2004h>         h.refresh = clampDur(h.refresh, p.MinRefresh, p.MaxRefresh)
+[?2004l[?2004h>         h.retry = clampDur(h.retry, p.MinRetry, p.MaxRetry)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     if h.state == HostResolving {
+[?2004l[?2004h>         h.state = HostRetrying
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return h, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // LoadRenewer rebuilds a renewer from the output of [Renewer.Save] under p.
+[?2004l[?2004h> func LoadRenewer(data []byte, p RenewPolicy) (*Renewer, error) {
+[?2004l[?2004h>     if err := p.Check(); err != nil {
+[?2004l[?2004h>         return nil, err
+[?2004l[?2004h>     }
+[?2004l[?2004h>     r, err := loadRenewer(data, p)
+[?2004l[?2004h>     if err != nil {
+[?2004l[?2004h>         return nil, fmt.Errorf("loading renewer: %w: %w", ErrRenewerSave, err)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return r, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func loadRenewer(data []byte, p RenewPolicy) (*Renewer, error) {
+[?2004l[?2004h>     r := newRenewer(p)
+[?2004l[?2004h>     zp := dns.NewZoneParser(bytes.NewReader(data), ".", "")
+[?2004l[?2004h>     ended := false
+[?2004l[?2004h>     for rr, ok := zp.Next(); ok; rr, ok = zp.Next() {
+[?2004l[?2004h>         if ended {
+[?2004l[?2004h>             return nil, errors.Error("records after end")
+[?2004l[?2004h>         }
+[?2004l[?2004h>         txt, isTXT := rr.(*dns.TXT)
+[?2004l[?2004h>         if !isTXT {
+[?2004l[?2004h>             return nil, errors.Error("unexpected record")
+[?2004l[?2004h>         }
+[?2004l[?2004h>         switch txt.Hdr.Name {
+[?2004l[?2004h>         case saveHostOwner:
+[?2004l[?2004h>             h, err := parseHost(txt.Txt, p)
+[?2004l[?2004h>             if err != nil {
+[?2004l[?2004h>                 return nil, err
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if _, dup := r.hosts[h.name]; dup {
+[?2004l[?2004h>                 return nil, errors.Error("duplicate host")
+[?2004l[?2004h>             }
+[?2004l[?2004h>             r.hosts[h.name] = h
+[?2004l[?2004h>         case saveBarOwner:
+[?2004l[?2004h>             if len(txt.Txt) != 2 || txt.Txt[0] == "" {
+[?2004l[?2004h>                 return nil, errors.Error("bad bar record")
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if _, dup := r.bars[txt.Txt[0]]; dup {
+[?2004l[?2004h>                 return nil, errors.Error("duplicate bar")
+[?2004l[?2004h>             }
+[?2004l[?2004h>             r.bars[txt.Txt[0]] = txt.Txt[1]
+[?2004l[?2004h>         case saveEndOwner:
+[?2004l[?2004h>             if len(txt.Txt) != 3 || txt.Txt[0] != saveMagic ||
+[?2004l[?2004h>                 txt.Txt[1] != strconv.Itoa(len(r.hosts)) || txt.Txt[2] != strconv.Itoa(len(r.bars)) {
+[?2004l[?2004h>                 return nil, errors.Error("bad end record")
+[?2004l[?2004h>             }
+[?2004l[?2004h>             ended = true
+[?2004l[?2004h>         default:
+[?2004l[?2004h>             return nil, errors.Error("unexpected owner")
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     if err := zp.Err(); err != nil {
+[?2004l[?2004h>         return nil, err
+[?2004l[?2004h>     }
+[?2004l[?2004h>     if !ended {
+[?2004l[?2004h>         return nil, errors.Error("truncated")
+[?2004l[?2004h>     }
+[?2004l[?2004h>     return r, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# gofmt -w upstream/renewer.go && go build ./upstream/ && go vet ./upstream/ && echo OK
+[?2004lOK
+[?2004hroot@8c6aa5d9b9b6:/app# cat > upstream/zz_smoke_test.go <<'EOF'
+[?2004l[?2004h> package upstream
+[?2004l[?2004h> 
+[?2004l[?2004h> import (
+[?2004l[?2004h>     "fmt"
+[?2004l[?2004h>     "net"
+[?2004l[?2004h>     "testing"
+[?2004l[?2004h>     "time"
+[?2004l[?2004h> 
+[?2004l[?2004h>     "github.com/miekg/dns"
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> func TestZZSmoke(t *testing.T) {
+[?2004l[?2004h>     p := RenewPolicy{Attempts: 2, MinRefresh: time.Minute, MaxRefresh: time.Hour, MinRetry: time.Second, MaxRetry: time.Minute, Grace: time.Minute, PerResolverr: 1, Slots: 2}
+[?2004l[?2004h>     r, err := NewRenewer(p)
+[?2004l[?2004h>     if err != nil { t.Fatal(err) }
+[?2004l[?2004h>     at := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+[?2004l[?2004h>     h, err := r.Adopt("tls://B.test:853", "192.0.2.2:53", at)
+[?2004l[?2004h>     fmt.Println(h, err)
+[?2004l[?2004h>     fmt.Println(r.Track("c.test", "192.0.2.2:53", at), r.Track("d.test", "r2", at))
+[?2004l[?2004h>     fmt.Println(r.Start(at))
+[?2004l[?2004h>     m := &dns.Msg{}
+[?2004l[?2004h>     m.SetQuestion("b.test.", dns.TypeA)
+[?2004l[?2004h>     m.Response = true
+[?2004l[?2004h>     m.Answer = []dns.RR{&dns.AAAA{Hdr: dns.RR_Header{Name: "b.test.", Rrtype: dns.TypeAAAA, Ttl: 60}, AAAA: net.ParseIP("2001:db8::53")}, &dns.A{Hdr: dns.RR_Heeader{Name: "x.", Rrtype: dns.TypeA, Ttl: 120}, A: net.ParseIP("192.0.2.53")}}
+[?2004l[?2004h>     fmt.Println(r.Learned("b.test", at, m))
+[?2004l[?2004h>     fmt.Println(r.Missed("d.test", at, dns.RcodeServerFailure))
+[?2004l[?2004h>     fmt.Println(r.Start(at.Add(time.Second)))
+[?2004l[?2004h>     fmt.Println(r.Missed("d.test", at, RcodeNoReply), r.Barred("r2"))
+[?2004l[?2004h>     fmt.Print(r.Report())
+[?2004l[?2004h>     fmt.Println(r.Census(), r.Resolvers())
+[?2004l[?2004h>     data, _ := r.Save()
+[?2004l[?2004h>     fmt.Print(string(data))
+[?2004l[?2004h>     r2, err := LoadRenewer(data, p)
+[?2004l[?2004h>     fmt.Println(err)
+[?2004l[?2004h>     fmt.Print(r2.Report())
+[?2004l[?2004h>     _, err = LoadRenewer(data[:len(data)-10], p)
+[?2004l[?2004h>     fmt.Println(err)
+[?2004l[?2004h>     for _, a := range []string{"1.2.3.4", "[::1]:53", "h.example:53", "https://dns.EX/dns-query", "foo://x", "x:99999", "sdns://AgcAAAAAAAAABzEuMC4wLjEAEmRucy55jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5"} {
+[?2004l[?2004h>         fmt.Println(BootstrapHost(a))
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# go test ./upstream/ -run 'TestZZSmoke' -v 2>&1 | head -60
+[?2004l=== RUN   TestZZSmoke
+b.test. <nil>
+<nil> <nil>
+[b.test. d.test.]
+<nil>
+<nil>
+[c.test. d.test.]
+<nil> true
+b.test. via 192.0.2.2:53 resolved addrs=192.0.2.53,2001:db8::53 lookups=0/2 misses=0 due=2026-11-10T09:01:00Z
+c.test. via 192.0.2.2:53 resolving addrs=- lookups=1/2 misses=0 due=2026-11-10T09:00:00Z
+d.test. via r2 stale addrs=- lookups=2/2 misses=2 due=2026-11-10T09:00:01Z
+hosts=3 unresolved=0 resolving=1 resolved=1 retrying=0 stale=1 removed=0 misses=2 changes=1 [{192.0.2.2:53 2 1 0 false} {r2 1 0 1 true}]
+host.renewer.invalid.	0	IN	TXT	"b.test." "192.0.2.2:53" "2" "192.0.2.53,2001:db8::53" "60000000000" "15000000000" "2026-11-10T09:02:00Z" "1" "2026-11-10T09:01:00Z" "0" "0001-01-01T00:00:00Z" "0" "0" "1" "NOERROR"
+host.renewer.invalid.	0	IN	TXT	"c.test." "192.0.2.2:53" "1" "-" "0" "0" "0001-01-01T00:00:00Z" "0" "2026-11-10T09:00:00Z" "0" "0001-01-01T00:00:00Z" "1" "0" "0"
+host.renewer.invalid.	0	IN	TXT	"d.test." "r2" "4" "-" "0" "0" "0001-01-01T00:00:00Z" "0" "2026-11-10T09:00:01Z" "0" "0001-01-01T00:00:00Z" "2" "2" "0" "SERVFAIL" "NOREPLY"
+bar.renewer.invalid.	0	IN	TXT	"r2" "d.test."
+end.renewer.invalid.	0	IN	TXT	"dnsproxy-renewer-v1" "3" "1"
+<nil>
+b.test. via 192.0.2.2:53 resolved addrs=192.0.2.53,2001:db8::53 lookups=0/2 misses=0 due=2026-11-10T09:01:00Z
+c.test. via 192.0.2.2:53 retrying addrs=- lookups=1/2 misses=0 due=2026-11-10T09:00:00Z
+d.test. via r2 stale addrs=- lookups=2/2 misses=2 due=2026-11-10T09:00:01Z
+loading renewer: invalid renewer save: dns: bad TXT Txt: " " at line: 5:30
+ false <nil>
+ false <nil>
+h.example. true <nil>
+dns.ex. true <nil>
+ false unsupported url scheme: foo
+ false invalid port 99999: strconv.ParseUint: parsing "99999": value out of range
+ false <nil>
+--- PASS: TestZZSmoke (0.00s)
+PASS
+ok  	github.com/AdguardTeam/dnsproxy/upstream	0.005s
+[?2004hroot@8c6aa5d9b9b6:/app# rm upstream/zz_smoke_test.go && gofmt -l upstream/; go vet ./upstream/ && go test ./upstream/ -run 'Resolver|Bootstrap|AddressToUpstream'' 2>&1 | tail -15; git status --short
+[?2004lok  	github.com/AdguardTeam/dnsproxy/upstream	4.229s
+ [31mM[m go.sum
+ [31mM[m upstream/resolver.go
+ [31mM[m upstream/upstream.go
+[31m??[m upstream/renewer.go
+[?2004hroot@8c6aa5d9b9b6:/app# git diff go.sum | head -20; git checkout go.sum && go build ./... && go vet ./upstream/ && git status --short
+[?2004ldiff --git a/go.sum b/go.sum
+index 54452c1..663787d 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,3 +1,5 @@
++cel.dev/expr v0.25.2 h1:K6j46C81hXtZQfuX60cVWQFBJahKSE2gfRbNuvr5bFs=
++cel.dev/expr v0.25.2/go.mod h1:hrXvqGP6G6gyx8UAHSHJ5RGk//1Oj5nXQ2NI02Nrsg4=
+ cloud.google.com/go v0.123.0 h1:2NAUJwPR47q+E35uaJeYoNhuNEM9kM8SjgRgdeOJUSE=
+ cloud.google.com/go v0.123.0/go.mod h1:xBoMV08QcqUGuPW65Qfm1o9Y4zKZBpGS+7bImXLTAZU=
+ cloud.google.com/go/auth v0.24.1 h1:NTmd2iJb4DsGIav0KiqFMYI88nMshA2wnFMBatRmoCs=
+@@ -6,18 +8,48 @@ cloud.google.com/go/auth/oauth2adapt v0.3.0 h1:FY8oSZpCYoUNv6QxVODuMjQz4IlSOVeiQ
+ cloud.google.com/go/auth/oauth2adapt v0.3.0/go.mod h1:7+2uCm7++XFO+/lN06c2HXpDXb/NMNn2/UwyBPbTnkk=
+ cloud.google.com/go/compute/metadata v0.10.0 h1:pyKMUQSwchgkIBBJGdILqQbs/BNJXqwSA7Ej6LAvvtY=
+ cloud.google.com/go/compute/metadata v0.10.0/go.mod h1:rGFHRrIif570kSibjFTMbt6/4/tzgJWFGI/HVol4GIk=
++cloud.google.com/go/iam v1.5.2 h1:qgFRAGEmd8z6dJ/qyEchAuL9jpswyODjA2lS+w234g8=
++cloud.google.com/go/iam v1.5.2/go.mod h1:SE1vg0N81zQqLzQEwxL2WI6yhetBdbNQuTvIKCSkUHE=
++cloud.google.com/go/longrunning v0.5.6 h1:xAe8+0YaWoCKr9t1+aWe+OeQgN/iJK1fEgZSXmjuEaE=
++cloud.google.com/go/longrunning v0.5.6/go.mod h1:vUaDrWYOMKRuhiv6JBnn49YxCPz2Ayn9GqyjaBT8/mA=
++cloud.google.com/go/monitoring v1.24.2 h1:5OTsoJ1dXYIiMiuL+sYscLc9BumrL3CarVLL7dd7lHM=
++cloud.google.com/go/monitoring v1.24.2/go.mod h1:x7yzPWcgDRnPEv3sI+jJGBkwl5qINf+6qY4eq0I9B4U=
+Updated 1 path from the index
+ [31mM[m upstream/resolver.go
+ [31mM[m upstream/upstream.go
+[31m??[m upstream/renewer.go
+[?2004hroot@8c6aa5d9b9b6:/app# python3 - <<'EOF'
+[?2004l[?2004h> p='/app/upstream/renewer.go'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> old='\tr := newRenewer(p)\n\tzp :='
+[?2004l[?2004h> new='\tif len(data) == 0 || data[len(data)-1] != 0x0a {\n\t\treturn nil, errors.Error("truncated")\n\t}\n\n\tr := newRenewer(p)\n\tzp :='
+[?2004l[?2004h> assert old in s
+[?2004l[?2004h> s=s.replace(old,new,1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@8c6aa5d9b9b6:/app# gofmt -l upstream/; go build ./upstream/ && go vet ./upstream/ && echo OK; git status --short
+[?2004lOK
+ [31mM[m upstream/resolver.go
+ [31mM[m upstream/upstream.go
+[31m??[m upstream/renewer.go
+[?2004hroot@8c6aa5d9b9b6:/app# 

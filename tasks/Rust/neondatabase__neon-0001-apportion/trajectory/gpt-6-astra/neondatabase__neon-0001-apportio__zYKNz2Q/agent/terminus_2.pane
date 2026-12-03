@@ -1,0 +1,1558 @@
+[?2004hroot@5b837989ee47:/app# ls libs/remote_storage; cat libs/remote_storage/Cargo.toml
+[?2004lCargo.toml  src  tests
+[package]
+name = "remote_storage"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+async-stream.workspace = true
+once_cell.workspace = true
+aws-smithy-async.workspace = true
+aws-smithy-types.workspace = true
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
+base64.workspace = true
+bytes.workspace = true
+camino = { workspace = true, features = ["serde1"] }
+humantime-serde.workspace = true
+hyper = { workspace = true, features = ["client"] }
+futures.workspace = true
+reqwest = { workspace = true, features = ["multipart", "stream"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "fs", "io-util"] }
+tokio-stream.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
+toml_edit.workspace = true
+tracing.workspace = true
+scopeguard.workspace = true
+metrics.workspace = true
+utils = { path = "../utils", default-features = false }
+pin-project-lite.workspace = true
+
+azure_core.workspace = true
+azure_identity.workspace = true
+azure_storage.workspace = true
+azure_storage_blobs.workspace = true
+futures-util.workspace = true
+http-types.workspace = true
+http-body-util.workspace = true
+itertools.workspace = true
+sync_wrapper = { workspace = true, features = ["futures"] }
+gcp_auth = "0.12.3"
+url.workspace = true
+http.workspace = true
+uuid.workspace = true
+
+byteorder = "1.4"
+rand.workspace = true
+
+[dev-dependencies]
+camino-tempfile.workspace = true
+test-context.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+[?2004hroot@5b837989ee47:/app# rg -n 'struct RemotePath|struct RemoteStorageConfig|impl RemoteStorageConfig|concurrency_limit' libs/remote_storage/src; head -120 libs/rremote_storage/src/lib.rs
+[?2004lbash: rg: command not found
+//! A set of generic storage abstractions for the page server to use when backing up and restoring its state from the external storage.
+//! No other modules from this tree are supposed to be used directly by the external code.
+//!
+//! [`RemoteStorage`] trait a CRUD-like generic abstraction to use for adapting external storages with a few implementations:
+//!   * [`local_fs`] allows to use local file system as an external storage
+//!   * [`s3_bucket`] uses AWS S3 bucket as an external storage
+//!   * [`azure_blob`] allows to use Azure Blob storage as an external storage
+//!
+#![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+mod azure_blob;
+mod config;
+mod error;
+mod gcs_bucket;
+mod local_fs;
+mod metrics;
+mod s3_bucket;
+mod simulate_failures;
+mod support;
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::num::NonZeroU32;
+use std::ops::Bound;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use anyhow::Context;
+/// Azure SDK's ETag type is a simple String wrapper: we use this internally instead of repeating it here.
+pub use azure_core::Etag;
+use bytes::Bytes;
+use camino::{Utf8Path, Utf8PathBuf};
+pub use config::TypedRemoteStorageKind;
+pub use error::{DownloadError, TimeTravelError, TimeoutOrCancel};
+use futures::StreamExt;
+use futures::stream::Stream;
+use itertools::Itertools as _;
+use s3_bucket::RequestKind;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+pub use self::azure_blob::AzureBlobStorage;
+pub use self::gcs_bucket::GCSBucket;
+pub use self::local_fs::LocalFs;
+pub use self::s3_bucket::S3Bucket;
+pub use self::simulate_failures::UnreliableWrapper;
+pub use crate::config::{AzureConfig, GCSConfig, RemoteStorageConfig, RemoteStorageKind, S3Config};
+
+/// Default concurrency limit for S3 operations
+///
+/// Currently, sync happens with AWS S3, that has two limits on requests per second:
+/// ~200 RPS for IAM services
+/// <https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/UsingWithRDS.IAMDBAuth.html>
+/// ~3500 PUT/COPY/POST/DELETE or 5500 GET/HEAD S3 requests
+/// <https://aws.amazon.com/premiumsupport/knowledge-center/s3-request-limit-avoid-throttling/>
+pub const DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT: usize = 100;
+/// Set this limit analogously to the S3 limit
+///
+/// Here, a limit of max 20k concurrent connections was noted.
+/// <https://learn.microsoft.com/en-us/answers/questions/1301863/is-there-any-limitation-to-concurrent-connections>
+pub const DEFAULT_REMOTE_STORAGE_AZURE_CONCURRENCY_LIMIT: usize = 100;
+/// Set this limit analogously to the S3 limit.
+///
+/// The local filesystem backend doesn't enforce a concurrency limit itself, but this also bounds
+/// the upload queue concurrency. Some tests create thousands of uploads, which slows down the
+/// quadratic scheduling of the upload queue, and there is no point spawning so many Tokio tasks.
+pub const DEFAULT_REMOTE_STORAGE_LOCALFS_CONCURRENCY_LIMIT: usize = 100;
+/// No limits on the client side, which currenltly means 1000 for AWS S3.
+/// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html#API_ListObjectsV2_RequestSyntax>
+pub const DEFAULT_MAX_KEYS_PER_LIST_RESPONSE: Option<i32> = None;
+
+/// As defined in S3 docs
+///
+/// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html>
+pub const MAX_KEYS_PER_DELETE_S3: usize = 1000;
+
+/// As defined in Azure docs
+///
+/// <https://learn.microsoft.com/en-us/rest/api/storageservices/blob-batch>
+pub const MAX_KEYS_PER_DELETE_AZURE: usize = 256;
+
+pub const MAX_KEYS_PER_DELETE_GCS: usize = 1000;
+
+const REMOTE_STORAGE_PREFIX_SEPARATOR: char = '/';
+
+const GCS_SCOPES: &[&str] = &["https://www.googleapis.com/auth/cloud-platform"];
+
+/// Path on the remote storage, relative to some inner prefix.
+/// The prefix is an implementation detail, that allows representing local paths
+/// as the remote ones, stripping the local storage prefix away.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemotePath(Utf8PathBuf);
+
+impl Serialize for RemotePath {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RemotePath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let str = String::deserialize(deserializer)?;
+        Ok(Self(Utf8PathBuf::from(&str)))
+    }
+}
+
+impl std::fmt::Display for RemotePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+[?2004hroot@5b837989ee47:/app# cat libs/remote_storage/src/config.rs | head -230; cat libs/remote_storage/src/error.rs | head -70; grep -nE 'sha2|thiserror' Cargo.toml;; cat rust-toolchain.toml; ls ~/.cargo
+[?2004luse std::fmt::Debug;
+use std::num::NonZeroUsize;
+use std::str::FromStr;
+use std::time::Duration;
+
+use aws_sdk_s3::types::StorageClass;
+use camino::Utf8PathBuf;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    DEFAULT_MAX_KEYS_PER_LIST_RESPONSE, DEFAULT_REMOTE_STORAGE_AZURE_CONCURRENCY_LIMIT,
+    DEFAULT_REMOTE_STORAGE_LOCALFS_CONCURRENCY_LIMIT, DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT,
+};
+
+/// External backup storage configuration, enough for creating a client for that storage.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteStorageConfig {
+    /// The storage connection configuration.
+    #[serde(flatten)]
+    pub storage: RemoteStorageKind,
+    /// A common timeout enforced for all requests after concurrency limiter permit has been
+    /// acquired.
+    #[serde(
+        with = "humantime_serde",
+        default = "default_timeout",
+        skip_serializing_if = "is_default_timeout"
+    )]
+    pub timeout: Duration,
+    /// Alternative timeout used for metadata objects which are expected to be small
+    #[serde(
+        with = "humantime_serde",
+        default = "default_small_timeout",
+        skip_serializing_if = "is_default_small_timeout"
+    )]
+    pub small_timeout: Duration,
+}
+
+impl RemoteStorageKind {
+    pub fn bucket_name(&self) -> Option<&str> {
+        match self {
+            RemoteStorageKind::LocalFs { .. } => None,
+            RemoteStorageKind::AwsS3(config) => Some(&config.bucket_name),
+            RemoteStorageKind::AzureContainer(config) => Some(&config.container_name),
+            RemoteStorageKind::GCS(config) => Some(&config.bucket_name),
+        }
+    }
+}
+
+impl RemoteStorageConfig {
+    /// Helper to fetch the configured concurrency limit.
+    pub fn concurrency_limit(&self) -> usize {
+        match &self.storage {
+            RemoteStorageKind::LocalFs { .. } => DEFAULT_REMOTE_STORAGE_LOCALFS_CONCURRENCY_LIMIT,
+            RemoteStorageKind::AwsS3(c) => c.concurrency_limit.into(),
+            RemoteStorageKind::GCS(c) => c.concurrency_limit.into(),
+            RemoteStorageKind::AzureContainer(c) => c.concurrency_limit.into(),
+        }
+    }
+}
+
+fn default_timeout() -> Duration {
+    RemoteStorageConfig::DEFAULT_TIMEOUT
+}
+
+fn default_small_timeout() -> Duration {
+    RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT
+}
+
+fn is_default_timeout(d: &Duration) -> bool {
+    *d == RemoteStorageConfig::DEFAULT_TIMEOUT
+}
+
+fn is_default_small_timeout(d: &Duration) -> bool {
+    *d == RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT
+}
+
+/// A kind of a remote storage to connect to, with its connection configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RemoteStorageKind {
+    /// Storage based on local file system.
+    /// Specify a root folder to place all stored files into.
+    LocalFs { local_path: Utf8PathBuf },
+    /// AWS S3 based storage, storing all files in the S3 bucket
+    /// specified by the config
+    AwsS3(S3Config),
+    /// Azure Blob based storage, storing all files in the container
+    /// specified by the config
+    AzureContainer(AzureConfig),
+    /// Google Cloud based storage, storing all files in the GCS bucket
+    /// specified by the config
+    GCS(GCSConfig),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+/// Version of RemoteStorageKind which deserializes with type: LocalFs | AwsS3 | AzureContainer
+/// Needed for endpoint storage service
+pub enum TypedRemoteStorageKind {
+    LocalFs { local_path: Utf8PathBuf },
+    AwsS3(S3Config),
+    AzureContainer(AzureConfig),
+}
+
+impl From<TypedRemoteStorageKind> for RemoteStorageKind {
+    fn from(value: TypedRemoteStorageKind) -> Self {
+        match value {
+            TypedRemoteStorageKind::LocalFs { local_path } => {
+                RemoteStorageKind::LocalFs { local_path }
+            }
+            TypedRemoteStorageKind::AwsS3(v) => RemoteStorageKind::AwsS3(v),
+            TypedRemoteStorageKind::AzureContainer(v) => RemoteStorageKind::AzureContainer(v),
+        }
+    }
+}
+
+/// AWS S3 bucket coordinates and access credentials to manage the bucket contents (read and write).
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct S3Config {
+    /// Name of the bucket to connect to.
+    pub bucket_name: String,
+    /// The region where the bucket is located at.
+    pub bucket_region: String,
+    /// A "subfolder" in the bucket, to use the same bucket separately by multiple remote storage users at once.
+    pub prefix_in_bucket: Option<String>,
+    /// A base URL to send S3 requests to.
+    /// By default, the endpoint is derived from a region name, assuming it's
+    /// an AWS S3 region name, erroring on wrong region name.
+    /// Endpoint provides a way to support other S3 flavors and their regions.
+    ///
+    /// Example: `http://127.0.0.1:5000`
+    pub endpoint: Option<String>,
+    /// AWS S3 has various limits on its API calls, we need not to exceed those.
+    /// See [`DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT`] for more details.
+    #[serde(default = "default_remote_storage_s3_concurrency_limit")]
+    pub concurrency_limit: NonZeroUsize,
+    #[serde(default = "default_max_keys_per_list_response")]
+    pub max_keys_per_list_response: Option<i32>,
+    #[serde(
+        deserialize_with = "deserialize_storage_class",
+        serialize_with = "serialize_storage_class",
+        default
+    )]
+    pub upload_storage_class: Option<StorageClass>,
+}
+
+fn default_remote_storage_s3_concurrency_limit() -> NonZeroUsize {
+    DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT
+        .try_into()
+        .unwrap()
+}
+
+fn default_max_keys_per_list_response() -> Option<i32> {
+    DEFAULT_MAX_KEYS_PER_LIST_RESPONSE
+}
+
+fn default_azure_conn_pool_size() -> usize {
+    // By default, the Azure SDK does no connection pooling, due to historic reports of hard-to-reproduce issues
+    // (https://github.com/hyperium/hyper/issues/2312)
+    //
+    // However, using connection pooling is important to avoid exhausting client ports when
+    // doing huge numbers of requests (https://github.com/neondatabase/cloud/issues/20971)
+    //
+    // We therefore enable a modest pool size by default: this may be configured to zero if
+    // issues like the alleged upstream hyper issue appear.
+    8
+}
+
+impl Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("bucket_name", &self.bucket_name)
+            .field("bucket_region", &self.bucket_region)
+            .field("prefix_in_bucket", &self.prefix_in_bucket)
+            .field("concurrency_limit", &self.concurrency_limit)
+            .field(
+                "max_keys_per_list_response",
+                &self.max_keys_per_list_response,
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GCSConfig {
+    /// Name of the bucket to connect to.
+    pub bucket_name: String,
+    /// A "subfolder" in the bucket, to use the same bucket separately by multiple remote storage users at once.
+    pub prefix_in_bucket: Option<String>,
+    #[serde(default = "default_remote_storage_s3_concurrency_limit")]
+    pub concurrency_limit: NonZeroUsize,
+    #[serde(default = "default_max_keys_per_list_response")]
+    pub max_keys_per_list_response: Option<i32>,
+}
+
+impl Debug for GCSConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GCSConfig")
+            .field("bucket_name", &self.bucket_name)
+            .field("prefix_in_bucket", &self.prefix_in_bucket)
+            .field("concurrency_limit", &self.concurrency_limit)
+            .field(
+                "max_keys_per_list_response",
+                &self.max_keys_per_list_response,
+            )
+            .finish()
+    }
+}
+
+/// Azure  bucket coordinates and access credentials to manage the bucket contents (read and write).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AzureConfig {
+    /// Name of the container to connect to.
+    pub container_name: String,
+    /// Name of the storage account the container is inside of
+    pub storage_account: Option<String>,
+    /// The region where the bucket is located at.
+    pub container_region: String,
+    /// A "subfolder" in the container, to use the same container separately by multiple remote storage users at once.
+    pub prefix_in_container: Option<String>,
+    /// Azure has various limits on its API calls, we need not to exceed those.
+    /// See [`DEFAULT_REMOTE_STORAGE_AZURE_CONCURRENCY_LIMIT`] for more details.
+    #[serde(default = "default_remote_storage_azure_concurrency_limit")]
+    pub concurrency_limit: NonZeroUsize,
+    #[serde(default = "default_max_keys_per_list_response")]
+    pub max_keys_per_list_response: Option<i32>,
+    #[serde(default = "default_azure_conn_pool_size")]
+    pub conn_pool_size: usize,
+    /* BEGIN_HADRON */
+    #[serde(default = "default_azure_put_block_size_mb")]
+/// Reasons for downloads or listings to fail.
+#[derive(Debug)]
+pub enum DownloadError {
+    /// Validation or other error happened due to user input.
+    BadInput(anyhow::Error),
+    /// The file was not found in the remote storage.
+    NotFound,
+    /// The caller provided an ETag, and the file was not modified.
+    Unmodified,
+    /// A cancellation token aborted the download, typically during
+    /// tenant detach or process shutdown.
+    Cancelled,
+    /// A timeout happened while executing the request. Possible reasons:
+    /// - stuck tcp connection
+    ///
+    /// Concurrency control is not timed within timeout.
+    Timeout,
+    /// Some integrity/consistency check failed during download. This is used during
+    /// timeline loads to cancel the load of a tenant if some timeline detects fatal corruption.
+    Fatal(String),
+    /// The file was found in the remote storage, but the download failed.
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadError::BadInput(e) => {
+                write!(f, "Failed to download a remote file due to user input: {e}")
+            }
+            DownloadError::NotFound => write!(f, "No file found for the remote object id given"),
+            DownloadError::Unmodified => write!(f, "File was not modified"),
+            DownloadError::Cancelled => write!(f, "Cancelled, shutting down"),
+            DownloadError::Timeout => write!(f, "timeout"),
+            DownloadError::Fatal(why) => write!(f, "Fatal read error: {why}"),
+            DownloadError::Other(e) => write!(f, "Failed to download a remote file: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+impl DownloadError {
+    /// Returns true if the error should not be retried with backoff
+    pub fn is_permanent(&self) -> bool {
+        use DownloadError::*;
+        match self {
+            BadInput(_) | NotFound | Unmodified | Fatal(_) | Cancelled => true,
+            Timeout | Other(_) => false,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, DownloadError::Cancelled)
+    }
+}
+
+impl From<std::io::Error> for DownloadError {
+    fn from(value: std::io::Error) -> Self {
+        let needs_unwrap = value.kind() == std::io::ErrorKind::Other
+            && value
+                .get_ref()
+                .and_then(|x| x.downcast_ref::<DownloadError>())
+                .is_some();
+
+        if needs_unwrap {
+            *value
+                .into_inner()
+                .expect("just checked")
+                .downcast::<DownloadError>()
+187:sha2 = "0.10.2"
+200:thiserror = "1.0"
+[toolchain]
+channel = "1.88.0"
+profile = "default"
+# The default profile includes rustc, rust-std, cargo, rust-docs, rustfmt and clippy.
+# https://rust-lang.github.io/rustup/concepts/profiles.html
+# but we also need `llvm-tools` for coverage data merges on CI
+components = ["llvm-tools", "rustfmt", "clippy"]
+ls: cannot access '/root/.cargo': No such file or directory
+[?2004hroot@5b837989ee47:/app# grep -n -A30 -B5 'fn concurrency_limit' libs/remote_storage/src/config.rs; sed -n '120,165p' libs/remote_storage/src/lib.rs; git status ---short
+[?2004l46-    }
+47-}
+48-
+49-impl RemoteStorageConfig {
+50-    /// Helper to fetch the configured concurrency limit.
+51:    pub fn concurrency_limit(&self) -> usize {
+52-        match &self.storage {
+53-            RemoteStorageKind::LocalFs { .. } => DEFAULT_REMOTE_STORAGE_LOCALFS_CONCURRENCY_LIMIT,
+54-            RemoteStorageKind::AwsS3(c) => c.concurrency_limit.into(),
+55-            RemoteStorageKind::GCS(c) => c.concurrency_limit.into(),
+56-            RemoteStorageKind::AzureContainer(c) => c.concurrency_limit.into(),
+57-        }
+58-    }
+59-}
+60-
+61-fn default_timeout() -> Duration {
+62-    RemoteStorageConfig::DEFAULT_TIMEOUT
+63-}
+64-
+65-fn default_small_timeout() -> Duration {
+66-    RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT
+67-}
+68-
+69-fn is_default_timeout(d: &Duration) -> bool {
+70-    *d == RemoteStorageConfig::DEFAULT_TIMEOUT
+71-}
+72-
+73-fn is_default_small_timeout(d: &Duration) -> bool {
+74-    *d == RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT
+75-}
+76-
+77-/// A kind of a remote storage to connect to, with its connection configuration.
+78-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+79-#[serde(untagged)]
+80-pub enum RemoteStorageKind {
+81-    /// Storage based on local file system.
+    }
+}
+
+impl RemotePath {
+    pub fn new(relative_path: &Utf8Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            relative_path.is_relative(),
+            "Path {relative_path:?} is not relative"
+        );
+        Ok(Self(relative_path.to_path_buf()))
+    }
+
+    pub fn from_string(relative_path: &str) -> anyhow::Result<Self> {
+        Self::new(Utf8Path::new(relative_path))
+    }
+
+    pub fn with_base(&self, base_path: &Utf8Path) -> Utf8PathBuf {
+        base_path.join(&self.0)
+    }
+
+    pub fn object_name(&self) -> Option<&str> {
+        self.0.file_name()
+    }
+
+    pub fn join(&self, path: impl AsRef<Utf8Path>) -> Self {
+        Self(self.0.join(path))
+    }
+
+    pub fn get_path(&self) -> &Utf8PathBuf {
+        &self.0
+    }
+
+    pub fn strip_prefix(&self, p: &RemotePath) -> Result<&Utf8Path, std::path::StripPrefixError> {
+        self.0.strip_prefix(&p.0)
+    }
+
+    pub fn add_trailing_slash(&self) -> Self {
+        // Unwrap safety inputs are guararnteed to be valid UTF-8
+        Self(format!("{}/", self.0).try_into().unwrap())
+    }
+}
+
+/// We don't need callers to be able to pass arbitrary delimiters: just control
+/// whether listings will use a '/' separator or not.
+///
+/// The WithDelimiter mode will populate `prefixes` and `keys` in the result.  The
+[?2004hroot@5b837989ee47:/app# python3 - <<'PY'
+[?2004l[?2004h> p='libs/remote_storage/Cargo.toml'
+[?2004l[?2004h> s=open(p).read().replace('serde_json.workspace = true', 'serde_json.workspace = true\nsha2.workspace = true')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> p='libs/remote_storage/src/lib.rs'
+[?2004l[?2004h> s=open(p).read().replace('mod local_fs;', 'mod local_fs;\nmod ledger;').replace('pub use self::local_fs::LocalFs;', 'pub use self::local_fs::LocalFs;\npub use  self::ledger::{\n    Conduit, ConduitError, DEFAULT_CONDUIT_ATTEMPTS, Ledger, LedgerError, Outturn, Parcel,\n    ParcelView, Stage,\n};')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> p='libs/remote_storage/src/config.rs'
+[?2004l[?2004h> s=open(p).read().replace('impl RemoteStorageConfig {', '''impl RemoteStorageConfig {
+[?2004l[?2004h>     /// Describe a deterministic transfer budget for this connection.
+[?2004l[?2004h>     pub fn conduit(
+[?2004l[?2004h>         &self,
+[?2004l[?2004h>         window_len: u64,
+[?2004l[?2004h>         window_bytes: u64,
+[?2004l[?2004h>         tenants: Vec<String>,
+[?2004l[?2004h>     ) -> Result<crate::Conduit, crate::ConduitError> {
+[?2004l[?2004h>         crate::Conduit::new(
+[?2004l[?2004h>             window_len,
+[?2004l[?2004h>             window_bytes,
+[?2004l[?2004h>             u32::try_from(self.concurrency_limit()).unwrap_or(u32::MAX),
+[?2004l[?2004h>             crate::DEFAULT_CONDUIT_ATTEMPTS,
+[?2004l[?2004h>             u64::try_from(self.small_timeout.as_millis()).unwrap_or(u64::MAX),
+[?2004l[?2004h>             tenants,
+[?2004l[?2004h>         )
+[?2004l[?2004h>     }
+[?2004l[?2004h> ''',1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@5b837989ee47:/app# cat > libs/remote_storage/src/ledger.rs <<'EOF'
+[?2004l[?2004h> //! Deterministic admission and retry accounting for a shared storage connection.
+[?2004l[?2004h> //!
+[?2004l[?2004h> //! The caller supplies monotonic instants and performs all I/O. Admission spends
+[?2004l[?2004h> //! budget even when the resulting attempt fails; only a new window replenishes it.
+[?2004l[?2004h> 
+[?2004l[?2004h> use std::collections::{BTreeMap, BTreeSet};
+[?2004l[?2004h> use std::fmt;
+[?2004l[?2004h> 
+[?2004l[?2004h> use serde::{Deserialize, Serialize};
+[?2004l[?2004h> use sha2::{Digest, Sha256};
+[?2004l[?2004h> 
+[?2004l[?2004h> use crate::RemotePath;
+[?2004l[?2004h> 
+[?2004l[?2004h> pub const DEFAULT_CONDUIT_ATTEMPTS: u32 = 3;
+[?2004l[?2004h> 
+[?2004l[?2004h> /// Immutable description of a connection's transfer budget.
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq)]
+[?2004l[?2004h> pub struct Conduit {
+[?2004l[?2004h>     window_len: u64,
+[?2004l[?2004h>     window_bytes: u64,
+[?2004l[?2004h>     max_parcels: u32,
+[?2004l[?2004h>     max_attempts: u32,
+[?2004l[?2004h>     cooloff: u64,
+[?2004l[?2004h>     tenants: Vec<String>,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq)]
+[?2004l[?2004h> pub enum ConduitError {
+[?2004l[?2004h>     WindowLenZero,
+[?2004l[?2004h>     DuplicateTenant(String),
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl fmt::Display for ConduitError {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::WindowLenZero => f.write_str("window length must not be zero"),
+[?2004l[?2004h>             Self::DuplicateTenant(tenant) => write!(f, "tenant registered twice: {tenant}"),
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl std::error::Error for ConduitError {}
+[?2004l[?2004h> 
+[?2004l[?2004h> impl Conduit {
+[?2004l[?2004h>     pub fn new(
+[?2004l[?2004h>         window_len: u64,
+[?2004l[?2004h>         window_bytes: u64,
+[?2004l[?2004h>         max_parcels: u32,
+[?2004l[?2004h>         max_attempts: u32,
+[?2004l[?2004h>         cooloff: u64,
+[?2004l[?2004h>         tenants: Vec<String>,
+[?2004l[?2004h>     ) -> Result<Self, ConduitError> {
+[?2004l[?2004h>         if window_len == 0 {
+[?2004l[?2004h>             return Err(ConduitError::WindowLenZero);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let mut seen = BTreeSet::new();
+[?2004l[?2004h>         for tenant in &tenants {
+[?2004l[?2004h>             if !seen.insert(tenant) {
+[?2004l[?2004h>                 return Err(ConduitError::DuplicateTenant(tenant.clone()));
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(Self { window_len, window_bytes, max_parcels, max_attempts, cooloff, tenants })
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn window_len(&self) -> u64 { self.window_len }
+[?2004l[?2004h>     pub fn window_bytes(&self) -> u64 { self.window_bytes }
+[?2004l[?2004h>     pub fn max_parcels(&self) -> u32 { self.max_parcels }
+[?2004l[?2004h>     pub fn max_attempts(&self) -> u32 { self.max_attempts }
+[?2004l[?2004h>     pub fn cooloff(&self) -> u64 { self.cooloff }
+[?2004l[?2004h>     pub fn tenants(&self) -> Vec<String> { self.tenants.clone() }
+[?2004l[?2004h>     pub fn has_tenant(&self, tenant: &str) -> bool {
+[?2004l[?2004h>         self.tenants.iter().any(|t| t == tenant)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn floor_bytes(&self) -> u64 {
+[?2004l[?2004h>         if self.tenants.is_empty() {
+[?2004l[?2004h>             0
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             (u128::from(self.window_bytes) / (self.tenants.len() as u128 + 1)) as u64
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn free_bytes(&self) -> u64 {
+[?2004l[?2004h>         self.window_bytes - self.floor_bytes() * self.tenants.len() as u64
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn window_of(&self, now: u64) -> u64 { now / self.window_len }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> #[serde(deny_unknown_fields)]
+[?2004l[?2004h> pub struct Parcel {
+[?2004l[?2004h>     id: String,
+[?2004l[?2004h>     tenant: String,
+[?2004l[?2004h>     key: RemotePath,
+[?2004l[?2004h>     bytes: u64,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl Parcel {
+[?2004l[?2004h>     pub fn new(id: &str, tenant: &str, key: RemotePath, bytes: u64) -> Self {
+[?2004l[?2004h>         Self { id: id.to_owned(), tenant: tenant.to_owned(), key, bytes }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn id(&self) -> &str { &self.id }
+[?2004l[?2004h>     pub fn tenant(&self) -> &str { &self.tenant }
+[?2004l[?2004h>     pub fn key(&self) -> &RemotePath { &self.key }
+[?2004l[?2004h>     pub fn bytes(&self) -> u64 { self.bytes }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+[?2004l[?2004h> pub enum Stage {
+[?2004l[?2004h>     Pending,
+[?2004l[?2004h>     InFlight,
+[?2004l[?2004h>     Carried,
+[?2004l[?2004h>     Absorbed,
+[?2004l[?2004h>     Abandoned,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl Stage {
+[?2004l[?2004h>     pub fn as_str(&self) -> &'static str {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::Pending => "pending",
+[?2004l[?2004h>             Self::InFlight => "in-flight",
+[?2004l[?2004h>             Self::Carried => "carried",
+[?2004l[?2004h>             Self::Absorbed => "absorbed",
+[?2004l[?2004h>             Self::Abandoned => "abandoned",
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn is_open(&self) -> bool { matches!(self, Self::Pending | Self::InFlight) }
+[?2004l[?2004h>     pub fn is_closed(&self) -> bool { !self.is_open() }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl fmt::Display for Stage {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+[?2004l[?2004h> pub enum Outturn {
+[?2004l[?2004h>     Carried,
+[?2004l[?2004h>     Absorbed,
+[?2004l[?2004h>     Balked,
+[?2004l[?2004h> }
+[?2004l[?2004h> impl Outturn {
+[?2004l[?2004h>     pub fn as_str(&self) -> &'static str {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::Carried => "carried",
+[?2004l[?2004h>             Self::Absorbed => "absorbed",
+[?2004l[?2004h>             Self::Balked => "balked",
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn is_productive(&self) -> bool { !matches!(self, Self::Balked) }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl fmt::Display for Outturn {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> #[serde(deny_unknown_fields)]
+[?2004l[?2004h> pub struct ParcelView {
+[?2004l.[?2004h>     parcel: Parcel,
+[?2004l[?2004h>     stage: Stage,
+[?2004l[?2004h>     attempts_used: u32,
+[?2004l[?2004h>     eligible_from: u64,
+[?2004l[?2004h> }
+[?2004l[?2004h> impl ParcelView {
+[?2004l[?2004h>     pub fn id(&self) -> &str { self.parcel.id() }
+[?2004l[?2004h>     pub fn tenant(&self) -> &str { self.parcel.tenant() }
+[?2004l[?2004h>     pub fn key(&self) -> &RemotePath { self.parcel.key() }
+[?2004l[?2004h>     pub fn bytes(&self) -> u64 { self.parcel.bytes() }
+[?2004l[?2004h>     pub fn stage(&self) -> Stage { self.stage }
+[?2004l[?2004h>     pub fn is_open(&self) -> bool { self.stage.is_open() }
+[?2004l[?2004h>     pub fn is_closed(&self) -> bool { self.stage.is_closed() }
+[?2004l[?2004h>     pub fn attempts_used(&self) -> u32 { self.attempts_used }
+[?2004l[?2004h>     pub fn eligible_from(&self) -> u64 { self.eligible_from }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq)]
+[?2004l[?2004h> pub enum LedgerError {
+[?2004l[?2004h>     UnknownTenant(String),
+[?2004l[?2004h>     DuplicateParcel(String),
+[?2004l[?2004h>     UnknownParcel(String),
+[?2004l[?2004h>     NotInFlight(String),
+[?2004l[?2004h>     Damaged,
+[?2004l[?2004h> }
+[?2004l[?2004h> impl fmt::Display for LedgerError {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::UnknownTenant(t) => write!(f, "tenant not registered: {t}"),
+[?2004l[?2004h>             Self::DuplicateParcel(id) => write!(f, "parcel already open: {id}"),
+[?2004l[?2004h>             Self::UnknownParcel(id) => write!(f, "unknown parcel: {id}"),
+[?2004l[?2004h>             Self::NotInFlight(id) => write!(f, "parcel has no attempt in flight: {id}"),
+[?2004l[?2004h>             Self::Damaged => f.write_str("damaged ledger record"),
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl std::error::Error for LedgerError {}
+[?2004l[?2004h> 
+[?2004l[?2004h> /// Window accounting is separate from the conduit so a restored ledger can use
+[?2004l[?2004h> /// a new description without refunding budget already spent in this window.
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> #[serde(deny_unknown_fields)]
+[?2004l[?2004h> struct Window {
+[?2004l[?2004h>     number: u64,
+[?2004l[?2004h>     floors: BTreeMap<String, u64>,
+[?2004l[?2004h>     free: u64,
+[?2004l[?2004h>     begun: u32,
+[?2004l[?2004h> }
+[?2004l[?2004h> impl Window {
+[?2004l[?2004h>     fn new(conduit: &Conduit, now: u64) -> Self {
+[?2004l[?2004h>         Self {
+[?2004l[?2004h>             number: conduit.window_of(now),
+[?2004l[?2004h>             floors: conduit.tenants.iter().map(|t| (t.clone(), conduit.floor_bytes())).collect(),
+[?2004l[?2004h>             free: conduit.free_bytes(),
+[?2004l[?2004h>             begun: 0,
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+[?2004l[?2004h> #[serde(deny_unknown_fields)]
+[?2004l[?2004h> struct Record {
+[?2004lo[?2004h>     window: Window,
+[?2004ll[?2004h>     parcels: Vec<ParcelView>,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Clone, Debug, PartialEq, Eq)]
+[?2004l[?2004h> pub struct Ledger {
+[?2004l[?2004h>     conduit: Conduit,
+[?2004l[?2004h>     record: Record,
+[?2004l[?2004h> }
+[?2004lb[?2004h> 
+[?2004l[?2004h> impl Ledger {
+[?2004l[?2004h>     pub fn open(conduit: Conduit) -> Self {
+[?2004l[?2004h>         let window = Window::new(&conduit, 0);
+[?2004l[?2004h>         Self { conduit, record: Record { window, parcels: Vec::new() } }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn conduit(&self) -> &Conduit { &self.conduit }
+[?2004ld[?2004h> 
+[?2004lo[?2004h>     fn advance(&mut self, now: u64) {
+[?2004lf[?2004h>         if self.record.window.number != self.conduit.window_of(now) {
+[?2004lr[?2004h>             self.record.window = Window::new(&self.conduit, now);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn enrol(&mut self, parcel: Parcel, now: u64) -> Result<(), LedgerError> {
+[?2004l[?2004h>         if !self.conduit.has_tenant(parcel.tenant()) {
+[?2004le[?2004h>             return Err(LedgerError::UnknownTenant(parcel.tenant.clone()));
+[?2004l[?2004h>         }
+[?2004lo[?2004h>         let existing = self.record.parcels.iter().position(|p| p.id() == parcel.id());
+[?2004l[?2004h>         if existing.is_some_and(|i| self.record.parcels[i].is_open()) {
+[?2004l[?2004h>             return Err(LedgerError::DuplicateParcel(parcel.id.clone()));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         self.advance(now);
+[?2004l[?2004h>         let view = ParcelView { parcel, stage: Stage::Pending, attempts_used: 0, eligible_from: now };
+[?2004l[?2004h>         if let Some(i) = existing {
+[?2004l[?2004h>             self.record.parcels[i] = view;
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             self.record.parcels.push(view);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004ld[?2004h>     pub fn due(&mut self, now: u64) -> Vec<String> {
+[?2004l[?2004h>         self.advance(now);
+[?2004lp[?2004h>         let window = &mut self.record.window;
+[?2004l[?2004h>         let mut begun = Vec::new();
+[?2004l[?2004h>         for p in &mut self.record.parcels {
+[?2004lr[?2004h>             if p.stage != Stage::Pending { continue; }
+[?2004l[?2004h>             if p.attempts_used >= self.conduit.max_attempts || !self.conduit.has_tenant(p.tenant()) {
+[?2004l[?2004h>                 p.stage = Stage::Abandoned;
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if p.eligible_from > now || window.begun >= self.conduit.max_parcels { continue; }
+[?2004l[?2004h>             let floor = window.floors.get(p.tenant()).copied().unwrap_or(0);
+[?2004l[?2004h>             let from_floor = floor.min(p.bytes());
+[?2004l[?2004h>             let from_free = p.bytes() - from_floor;
+[?2004l[?2004h>             if from_free > window.free { continue; }
+[?2004l[?2004h>             if let Some(left) = window.floors.get_mut(p.tenant()) { *left -= from_floor; }
+[?2004l[?2004h>             window.free -= from_free;
+[?2004l[?2004h>             window.begun += 1;
+[?2004l[?2004h>             p.attempts_used += 1;
+[?2004l[?2004h>             p.stage = Stage::InFlight;
+[?2004l[?2004h>             begun.push(p.id().to_owned());
+[?2004l[?2004h>         }
+[?2004l[?2004h>         begun
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn settle(&mut self, id: &str, outturn: Outturn, now: u64) -> Result<(), LedgerError> {
+[?2004l[?2004h>         let i = self.record.parcels.iter().position(|p| p.id() == id)
+[?2004l[?2004h>             .ok_or_else(|| LedgerError::UnknownParcel(id.to_owned()))?;
+[?2004l[?2004h>         if self.record.parcels[i].stage != Stage::InFlight {
+[?2004l[?2004h>             return Err(LedgerError::NotInFlight(id.to_owned()));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         self.advance(now);
+[?2004l[?2004h>         let p = &mut self.record.parcels[i];
+[?2004l[?2004h>         match outturn {
+[?2004l[?2004h>             Outturn::Carried | Outturn::Absorbed => {
+[?2004l[?2004h>                 p.stage = if outturn == Outturn::Carried { Stage::Carried } else { Stage::Absorbed };
+[?2004l[?2004h>                 p.attempts_used = 0;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Outturn::Balked => {
+[?2004l[?2004h>                 p.eligible_from = now.saturating_add(self.conduit.cooloff);
+[?2004l[?2004h>                 p.stage = if p.attempts_used >= self.conduit.max_attempts {
+[?2004l[?2004h>                     Stage::Abandoned
+[?2004l[?2004h>                 } else {
+[?2004l[?2004h>                     Stage::Pending
+[?2004l[?2004h>                 };
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn view(&self, id: &str) -> Option<ParcelView> {
+[?2004l[?2004h>         self.record.parcels.iter().find(|p| p.id() == id).cloned()
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn ids(&self) -> Vec<String> {
+[?2004l[?2004h>         self.record.parcels.iter().map(|p| p.id().to_owned()).collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn attempts_left(&self, id: &str) -> u32 {
+[?2004l[?2004h>         self.record.parcels.iter().find(|p| p.id() == id)
+[?2004l[?2004h>             .map_or(0, |p| self.conduit.max_attempts.saturating_sub(p.attempts_used))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn floor_left(&self, tenant: &str, now: u64) -> u64 {
+[?2004l[?2004h>         if !self.conduit.has_tenant(tenant) { return 0; }
+[?2004l[?2004h>         if self.record.window.number == self.conduit.window_of(now) {
+[?2004l[?2004h>             self.record.window.floors.get(tenant).copied().unwrap_or(0)
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             self.conduit.floor_bytes()
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn free_left(&self, now: u64) -> u64 {
+[?2004l[?2004h>         if self.record.window.number == self.conduit.window_of(now) {
+[?2004l[?2004h>             self.record.window.free
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             self.conduit.free_bytes()
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn begun_in_window(&self, now: u64) -> u32 {
+[?2004l[?2004h>         if self.record.window.number == self.conduit.window_of(now) { self.record.window.begun } else { 0 }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Write a versioned, deterministic record. The digest covers the entire
+[?2004l[?2004h>     /// payload; parsing occurs only after verifying the envelope's integrity.
+[?2004l[?2004h>     pub fn write(&self) -> Vec<u8> {
+[?2004l[?2004h>         let mut bytes = RECORD_MAGIC.to_vec();
+[?2004l[?2004h>         bytes.extend(serde_json::to_vec(&self.record).expect("ledger serialization is infallible"));
+[?2004l[?2004h>         let digest = Sha256::digest(&bytes);
+[?2004l[?2004h>         bytes.extend_from_slice(&digest);
+[?2004l[?2004h>         bytes
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn read(bytes: &[u8], conduit: &Conduit, now: u64) -> Result<Self, LedgerError> {
+[?2004l[?2004h>         if bytes.len() < RECORD_MAGIC.len() + 32 || !bytes.starts_with(RECORD_MAGIC) {
+[?2004l[?2004h>             return Err(LedgerError::Damaged);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let (payload, digest) = bytes.split_at(bytes.len() - 32);
+[?2004l[?2004h>         if &Sha256::digest(payload)[..] != digest { return Err(LedgerError::Damaged); }
+[?2004l[?2004h>         let mut record: Record = serde_json::from_slice(&payload[RECORD_MAGIC.len()..])
+[?2004l[?2004h>             .map_err(|_| LedgerError::Damaged)?;
+[?2004l[?2004h>         // Accept only the exact canonical representation emitted by write().
+[?2004l[?2004h>         if serde_json::to_vec(&record).map_err(|_| LedgerError::Damaged)? != payload[RECORD_MAGIC.len()..] {
+[?2004l[?2004h>             return Err(LedgerError::Damaged);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let mut ids = BTreeSet::new();
+[?2004l[?2004h>         for p in &mut record.parcels {
+[?2004l[?2004h>             if !ids.insert(p.parcel.id.clone()) { return Err(LedgerError::Damaged); }
+[?2004l[?2004h>             if p.stage == Stage::InFlight {
+[?2004l[?2004h>                 p.stage = Stage::Pending;
+[?2004l[?2004h>                 p.eligible_from = now;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if p.is_open() && (!conduit.has_tenant(p.tenant()) || p.attempts_used >= conduit.max_attempts) {
+[?2004l[?2004h>                 p.stage = Stage::Abandoned;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let mut ledger = Self { conduit: conduit.clone(), record };
+[?2004l[?2004h>         ledger.advance(now);
+[?2004l[?2004h>         Ok(ledger)
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> const RECORD_MAGIC: &[u8] = b"neon-transfer-ledger\0\x01";
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@5b837989ee47:/app# cargo fmt --all --check >/tmp/ledger-fmt.log 2>&1; head -15 /tmp/ledger-fmt.log
+[?2004lbash: cargo: command not found
+[?2004hroot@5b837989ee47:/app# echo "$PATH"; ls /opt /usr/local/cargo/bin /usr/local/rustup/toolchains 2>/dev/null; find / -maxdepth 5 -name cargo -type f 2>/dev/null;  grep -n -A65 '^name = "remote_storage"' Cargo.lock
+[?2004l/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+/opt:
+
+/usr/local/cargo/bin:
+cargo  cargo-clippy  cargo-fmt	cargo-miri  clippy-driver  rls	rust-analyzer  rust-gdb  rust-gdbgui  rust-lldb  rustc	rustdoc  rustfmt  rustup
+
+/usr/local/rustup/toolchains:
+1.88.0-x86_64-unknown-linux-gnu
+cat >> libs/remote_storage/src/ledger.rs <<'EOF'
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conduit() -> Conduit {
+        Conduit::new(100, 300, 10, 3, 5, vec!["a".into(), "b".into()]).unwrap()
+    }
+    fn parcel(id: &str, tenant: &str, bytes: u64) -> Parcel {
+        Parcel::new(id, tenant, RemotePath::from_string(&format!("objects/{id}")).unwrap(), bytes)
+    }
+
+    #[test]
+    fn floors_protect_other_tenants_and_windows_replenish() {
+        let mut l = Ledger::open(conduit());
+        for (id, tenant, bytes) in [("a1", "a", 200), ("a2", "a", 1), ("b1", "b", 100)] {
+            l.enrol(parcel(id, tenant, bytes), 0).unwrap();
+        }
+        assert_eq!(l.due(0), ["a1", "b1"]);
+        assert_eq!(l.floor_left("a", 0), 0);
+        assert_eq!(l.floor_left("b", 0), 0);
+        assert_eq!(l.floor_left("unknown", 100), 0);
+        assert_eq!(l.free_left(0), 0);
+        assert_eq!(l.begun_in_window(99), 2);
+        l.settle("a1", Outturn::Balked, 0).unwrap();
+        assert!(l.due(99).is_empty());
+        assert_eq!(l.free_left(100), 100);
+        assert_eq!(l.begun_in_window(100), 0);
+        assert_eq!(l.due(100), ["a1"]);
+        assert_eq!(l.attempts_left("a1"), 1);
+    }
+
+    #[test]
+    fn retry_cooloff_productive_reset_and_reenrolment() {
+        let mut l = Ledger::open(conduit());
+        l.enrol(parcel("x", "a", 1), 0).unwrap();
+        l.enrol(parcel("y", "b", 1), 0).unwrap();
+        assert_eq!(l.due(0), ["x", "y"]);
+        l.settle("y", Outturn::Absorbed, 0).unwrap();
+        assert_eq!(l.attempts_left("y"), 3);
+        l.settle("x", Outturn::Balked, 1).unwrap();
+        assert_eq!(l.view("x").unwrap().eligible_from(), 6);
+        assert!(l.due(5).is_empty());
+        assert_eq!(l.due(6), ["x"]);
+        l.settle("x", Outturn::Balked, 6).unwrap();
+        assert_eq!(l.due(11), ["x"]);
+        l.settle("x", Outturn::Balked, 11).unwrap();
+        assert_eq!(l.view("x").unwrap().stage(), Stage::Abandoned);
+        assert_eq!(l.attempts_left("x"), 0);
+        l.enrol(parcel("x", "b", 7), 12).unwrap();
+        assert_eq!(l.ids(), ["x", "y"]);
+        assert_eq!(l.attempts_left("x"), 3);
+        assert_eq!(l.view("x").unwrap().bytes(), 7);
+        assert_eq!(l.due(12), ["x"]);
+        l.settle("x", Outturn::Carried, 12).unwrap();
+        assert_eq!(l.view("x").unwrap().stage(), Stage::Carried);
+        assert_eq!(l.attempts_left("x"), 3);
+    }
+
+    #[test]
+    fn recovery_preserves_attempts_order_and_budget() {
+        let c = conduit();
+        let mut l = Ledger::open(c.clone());
+        l.enrol(parcel("x", "a", 140), 0).unwrap();
+        l.enrol(parcel("y", "b", 20), 0).unwrap();
+        assert_eq!(l.due(0), ["x", "y"]);
+        l.settle("y", Outturn::Absorbed, 1).unwrap();
+        let bytes = l.write();
+        assert_eq!(bytes, l.write());
+        let mut restored = Ledger::read(&bytes, &c, 4).unwrap();
+        assert_eq!(restored.ids(), l.ids());
+        assert_eq!(restored.view("y"), l.view("y"));
+        let x = restored.view("x").unwrap();
+        assert_eq!(x.stage(), Stage::Pending);
+        assert_eq!(x.attempts_used(), 1);
+        assert_eq!(x.eligible_from(), 4);
+        assert_eq!(restored.floor_left("a", 4), 0);
+        assert_eq!(restored.floor_left("b", 4), 80);
+        assert_eq!(restored.free_left(4), 60);
+        assert_eq!(restored.begun_in_window(4), 2);
+        assert!(restored.due(4).is_empty());
+        let mut later = Ledger::read(&bytes, &c, 100).unwrap();
+        assert_eq!(later.free_left(100), 100);
+        assert_eq!(later.begun_in_window(100), 0);
+        assert_eq!(later.due(100), ["x"]);
+        assert_eq!(later.attempts_left("x"), 1);
+        let changed = Conduit::new(100, 300, 10, 1, 5, vec!["b".into()]).unwrap();
+        let removed = Ledger::read(&bytes, &changed, 4).unwrap();
+        assert_eq!(removed.view("x").unwrap().stage(), Stage::Abandoned);
+        assert_eq!(removed.view("x").unwrap().attempts_used(), 1);
+        assert_eq!(removed.view("y"), l.view("y"));
+    }
+
+    #[test]
+    fn repeated_crashes_cannot_refund_attempts() {
+        let c = conduit();
+  5920:name = "remote_storage"
+5921-version = "0.1.0"
+5922-dependencies = [
+5923- "anyhow",
+5924- "async-stream",
+5925- "async-trait",
+5926- "aws-config",
+5927- "aws-sdk-s3",
+5928- "aws-smithy-async",
+5929- "aws-smithy-types",
+5930- "azure_core",
+5931- "azure_identity",
+5932- "azure_storage",
+5933- "azure_storage_blobs",
+5934- "base64 0.22.1",
+5935- "byteorder",
+5936- "bytes",
+5937- "camino",
+5938- "camino-tempfile",
+5939- "chrono",
+5940- "futures",
+5941- "futures-util",
+5942- "gcp_auth",
+5943- "http 1.3.1",
+5944- "http-body-util",
+5945- "http-types",
+5946- "humantime-serde",
+5947- "hyper 1.4.1",
+5948- "itertools 0.10.5",
+5949- "metrics",
+5950- "once_cell",
+5951- "pin-project-lite",
+5952- "rand 0.9.1",
+5953- "reqwest",
+5954- "scopeguard",
+5955- "serde",
+5956- "serde_json",
+5957- "sync_wrapper 0.1.2",
+5958- "test-context",
+5959- "tokio",
+5960- "tokio-stream",
+5961- "tokio-util",
+5962- "toml_edit",
+5963- "tracing",
+5964- "url",
+5965- "utils",
+5966- "uuid",
+5967-]
+5968-
+5969-[[package]]
+5970-name = "replace_with"
+5971-version = "0.1.7"
+5972-source = "registry+https://github.com/rust-lang/crates.io-index"
+5973-checksum = "e3a8614ee435691de62bcffcf4a66d91b3594bf1428a5722e79103249a095690"
+5974-
+5975-[[package]]
+5976-name = "reqwest"
+5977-version = "0.12.4"
+5978-source = "registry+https://github.com/rust-lang/crates.io-index"
+5979-checksum = "566cafdd92868e0939d3fb961bd0dc25fcfaaed179291093b3d43e6b3150ea10"
+5980-dependencies = [
+5981- "base64 0.22.1",
+5982- "bytes",
+5983- "futures-channel",
+5984- "futures-core",
+5985- "futures-util",
+[?2004hroot@5b837989ee47:/app# cat >> libs/remote_storage/src/ledger.rs <<'EOF'
+[?2004l[?2004h> 
+[?2004l[?2004h> #[cfg(test)]
+[?2004l[?2004h> mod tests {
+[?2004l[?2004h>     use super::*;
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn conduit() -> Conduit {
+[?2004l[?2004h>         Conduit::new(100, 300, 10, 3, 5, vec!["a".into(), "b".into()]).unwrap()
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn parcel(id: &str, tenant: &str, bytes: u64) -> Parcel {
+[?2004l[?2004h>         Parcel::new(id, tenant, RemotePath::from_string(&format!("objects/{id}")).unwrap(), bytes)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn floors_protect_other_tenants_and_windows_replenish() {
+[?2004l[?2004h>         let mut l = Ledger::open(conduit());
+[?2004l[?2004h>         for (id, tenant, bytes) in [("a1", "a", 200), ("a2", "a", 1), ("b1", "b", 100)] {
+[?2004l[?2004h>             l.enrol(parcel(id, tenant, bytes), 0).unwrap();
+[?2004l[?2004h>         }
+[?2004l[?2004h>         assert_eq!(l.due(0), ["a1", "b1"]);
+[?2004l[?2004h>         assert_eq!(l.floor_left("a", 0), 0);
+[?2004l[?2004h>         assert_eq!(l.floor_left("b", 0), 0);
+[?2004l[?2004h>         assert_eq!(l.floor_left("unknown", 100), 0);
+[?2004l[?2004h>         assert_eq!(l.free_left(0), 0);
+[?2004l[?2004h>         assert_eq!(l.begun_in_window(99), 2);
+[?2004l[?2004h>         l.settle("a1", Outturn::Balked, 0).unwrap();
+[?2004l[?2004h>         assert!(l.due(99).is_empty());
+[?2004l[?2004h>         assert_eq!(l.free_left(100), 100);
+[?2004l[?2004h>         assert_eq!(l.begun_in_window(100), 0);
+[?2004l[?2004h>         assert_eq!(l.due(100), ["a1"]);
+[?2004l[?2004h>         assert_eq!(l.attempts_left("a1"), 1);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn retry_cooloff_productive_reset_and_reenrolment() {
+[?2004l[?2004h>         let mut l = Ledger::open(conduit());
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 1), 0).unwrap();
+[?2004l[?2004h>         l.enrol(parcel("y", "b", 1), 0).unwrap();
+[?2004l[?2004h>         assert_eq!(l.due(0), ["x", "y"]);
+[?2004l[?2004h>         l.settle("y", Outturn::Absorbed, 0).unwrap();
+[?2004l[?2004h>         assert_eq!(l.attempts_left("y"), 3);
+[?2004l[?2004h>         l.settle("x", Outturn::Balked, 1).unwrap();
+[?2004l[?2004h>         assert_eq!(l.view("x").unwrap().eligible_from(), 6);
+[?2004l[?2004h>         assert!(l.due(5).is_empty());
+[?2004l[?2004h>         assert_eq!(l.due(6), ["x"]);
+[?2004l[?2004h>         l.settle("x", Outturn::Balked, 6).unwrap();
+[?2004l[?2004h>         assert_eq!(l.due(11), ["x"]);
+[?2004l[?2004h>         l.settle("x", Outturn::Balked, 11).unwrap();
+[?2004l[?2004h>         assert_eq!(l.view("x").unwrap().stage(), Stage::Abandoned);
+[?2004l[?2004h>         assert_eq!(l.attempts_left("x"), 0);
+[?2004l[?2004h>         l.enrol(parcel("x", "b", 7), 12).unwrap();
+[?2004l[?2004h>         assert_eq!(l.ids(), ["x", "y"]);
+[?2004l[?2004h>         assert_eq!(l.attempts_left("x"), 3);
+[?2004l[?2004h>         assert_eq!(l.view("x").unwrap().bytes(), 7);
+[?2004l[?2004h>         assert_eq!(l.due(12), ["x"]);
+[?2004l[?2004h>         l.settle("x", Outturn::Carried, 12).unwrap();
+[?2004l[?2004h>         assert_eq!(l.view("x").unwrap().stage(), Stage::Carried);
+[?2004l[?2004h>         assert_eq!(l.attempts_left("x"), 3);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn recovery_preserves_attempts_order_and_budget() {
+[?2004l[?2004h>         let c = conduit();
+[?2004l[?2004h>         let mut l = Ledger::open(c.clone());
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 140), 0).unwrap();
+[?2004l[?2004h>         l.enrol(parcel("y", "b", 20), 0).unwrap();
+[?2004l[?2004h>         assert_eq!(l.due(0), ["x", "y"]);
+[?2004l[?2004h>         l.settle("y", Outturn::Absorbed, 1).unwrap();
+[?2004l[?2004h>         let bytes = l.write();
+[?2004l[?2004h>         assert_eq!(bytes, l.write());
+[?2004l[?2004h>         let mut restored = Ledger::read(&bytes, &c, 4).unwrap();
+[?2004l[?2004h>         assert_eq!(restored.ids(), l.ids());
+[?2004l[?2004h>         assert_eq!(restored.view("y"), l.view("y"));
+[?2004l[?2004h>         let x = restored.view("x").unwrap();
+[?2004l[?2004h>         assert_eq!(x.stage(), Stage::Pending);
+[?2004l[?2004h>         assert_eq!(x.attempts_used(), 1);
+[?2004l[?2004h>         assert_eq!(x.eligible_from(), 4);
+[?2004l[?2004h>         assert_eq!(restored.floor_left("a", 4), 0);
+[?2004l[?2004h>         assert_eq!(restored.floor_left("b", 4), 80);
+[?2004l[?2004h>         assert_eq!(restored.free_left(4), 60);
+[?2004l[?2004h>         assert_eq!(restored.begun_in_window(4), 2);
+[?2004l[?2004h>         assert!(restored.due(4).is_empty());
+[?2004l[?2004h>         let mut later = Ledger::read(&bytes, &c, 100).unwrap();
+[?2004l[?2004h>         assert_eq!(later.free_left(100), 100);
+[?2004l[?2004h>         assert_eq!(later.begun_in_window(100), 0);
+[?2004l[?2004h>         assert_eq!(later.due(100), ["x"]);
+[?2004l[?2004h>         assert_eq!(later.attempts_left("x"), 1);
+[?2004l[?2004h>         let changed = Conduit::new(100, 300, 10, 1, 5, vec!["b".into()]).unwrap();
+[?2004l[?2004h>         let removed = Ledger::read(&bytes, &changed, 4).unwrap();
+[?2004l[?2004h>         assert_eq!(removed.view("x").unwrap().stage(), Stage::Abandoned);
+[?2004l[?2004h>         assert_eq!(removed.view("x").unwrap().attempts_used(), 1);
+[?2004l[?2004h>         assert_eq!(removed.view("y"), l.view("y"));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn repeated_crashes_cannot_refund_attempts() {
+[?2004l[?2004h>         let c = conduit();
+[?2004l[?2004h>         let mut l = Ledger::open(c.clone());
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 0), 0).unwrap();
+[?2004l[?2004h>         for used in 1..=3 {
+[?2004l[?2004h>             assert_eq!(l.due(0), ["x"]);
+[?2004l[?2004h>             l = Ledger::read(&l.write(), &c, 0).unwrap();
+[?2004l[?2004h>             assert_eq!(l.view("x").unwrap().attempts_used(), used);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         assert_eq!(l.view("x").unwrap().stage(), Stage::Abandoned);
+[?2004l[?2004h>         assert!(l.due(100).is_empty());
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn records_reject_every_single_byte_change_truncation_and_extension() {
+[?2004l[?2004h>         let c = conduit();
+[?2004l[?2004h>         let mut l = Ledger::open(c.clone());
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 42), 0).unwrap();
+[?2004l[?2004h>         let bytes = l.write();
+[?2004l[?2004h>         for i in 0..bytes.len() {
+[?2004l[?2004h>             let mut changed = bytes.clone();
+[?2004l[?2004h>             changed[i] ^= 1;
+[?2004l[?2004h>             assert_eq!(Ledger::read(&changed, &c, 0), Err(LedgerError::Damaged));
+[?2004l[?2004h>             assert_eq!(Ledger::read(&bytes[..i], &c, 0), Err(LedgerError::Damaged));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let mut extended = bytes;
+[?2004l[?2004h>         extended.push(0);
+[?2004l[?2004h>         assert_eq!(Ledger::read(&extended, &c, 0), Err(LedgerError::Damaged));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn refusals_do_not_change_the_ledger() {
+[?2004l[?2004h>         assert_eq!(Conduit::new(0, 0, 0, 0, 0, vec![]), Err(ConduitError::WindowLenZero));
+[?2004l[?2004h>         assert_eq!(Conduit::new(1, 0, 0, 0, 0, vec!["a".into(), "a".into()]), Err(ConduitError::DuplicateTenant("a".into())));
+[?2004l[?2004h>         let mut l = Ledger::open(conduit());
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 1), 0).unwrap();
+[?2004l[?2004h>         let before = l.clone();
+[?2004l[?2004h>         assert_eq!(l.enrol(parcel("z", "z", 1), 100), Err(LedgerError::UnknownTenant("z".into())));
+[?2004l[?2004h>         assert_eq!(l.enrol(parcel("x", "a", 1), 100), Err(LedgerError::DuplicateParcel("x".into())));
+[?2004l[?2004h>         assert_eq!(l.settle("z", Outturn::Carried, 100), Err(LedgerError::UnknownParcel("z".into())));
+[?2004l[?2004h>         assert_eq!(l.settle("x", Outturn::Carried, 100), Err(LedgerError::NotInFlight("x".into())));
+[?2004l[?2004h>         assert_eq!(l, before);
+[?2004l[?2004h>         assert_eq!(l.view("z"), None);
+[?2004l[?2004h>         assert_eq!(l.attempts_left("z"), 0);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn zero_limits_empty_conduit_and_extreme_instants() {
+[?2004l[?2004h>         let empty = Conduit::new(1, u64::MAX, 0, 0, 0, vec![]).unwrap();
+[?2004l[?2004h>         assert_eq!(empty.floor_bytes(), 0);
+[?2004l[?2004h>         assert_eq!(empty.free_bytes(), u64::MAX);
+[?2004l[?2004h>         let c = Conduit::new(1, 0, 1, 3, u64::MAX, vec!["a".into()]).unwrap();
+[?2004l[?2004h>         let mut l = Ledger::open(c);
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 0), 0).unwrap();
+[?2004l[?2004h>         l.enrol(parcel("y", "a", 0), 0).unwrap();
+[?2004l[?2004h>         assert_eq!(l.due(0), ["x"]);
+[?2004l[?2004h>         l.settle("x", Outturn::Balked, 1).unwrap();
+[?2004l[?2004h>         assert_eq!(l.view("x").unwrap().eligible_from(), u64::MAX);
+[?2004l[?2004h>         assert_eq!(l.due(1), ["y"]);
+[?2004l[?2004h>         assert_eq!(l.due(u64::MAX), ["x"]);
+[?2004l[?2004h>         let c = Conduit::new(1, 0, 1, 0, 0, vec!["a".into()]).unwrap();
+[?2004l[?2004h>         let mut l = Ledger::open(c);
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 0), 0).unwrap();
+[?2004l[?2004h>         assert!(l.due(0).is_empty());
+[?2004l[?2004h>         assert_eq!(l.view("x").unwrap().stage(), Stage::Abandoned);
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@5b837989ee47:/app# export PATH=/usr/local/cargo/bin:$PATH CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup
+[?2004l[?2004hroot@5b837989ee47:/app# rustfmt --edition 2024 libs/remote_storage/src/ledger.rs libs/remote_storage/src/config.rs libs/remote_storage/src/lib.rs
+[?2004l[1;38;5;9merror[internal][0m: [1mleft behind trailing whitespace[0m
+    [1;38;5;12m-->[0m /app/libs/remote_storage/src/gcs_bucket.rs:1271:1271:1
+[1;38;5;12m     |[0m
+[1;38;5;12m1271 |[0m                                   
+[1;38;5;12m     |[0m[1;38;5;9m ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1;38;5;12m     |[0m
+
+[1;38;5;9merror[internal][0m: [1mleft behind trailing whitespace[0m
+    [1;38;5;12m-->[0m /app/libs/remote_storage/src/gcs_bucket.rs:1273:1273:1
+[1;38;5;12m     |[0m
+[1;38;5;12m1273 |[0m                                   
+[1;38;5;12m     |[0m[1;38;5;9m ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1;38;5;12m     |[0m
+
+[1;38;5;9merror[internal][0m: [1mleft behind trailing whitespace[0m
+    [1;38;5;12m-->[0m /app/libs/remote_storage/src/gcs_bucket.rs:1281:1281:1
+[1;38;5;12m     |[0m
+[1;38;5;12m1281 |[0m                                   
+[1;38;5;12m     |[0m[1;38;5;9m ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+[1;38;5;12m     |[0m
+
+[1;38;5;11mwarning[0m: [1mrustfmt has failed to format. See previous 3 errors.[0m
+
+[?2004hroot@5b837989ee47:/app# cargo test -p remote_storage --lib ledger::tests > /tmp/ledger-test.log 2>&1
+[?2004ltail -45 /tmp/ledger-test.log; git status --short; git diff --stat; grep -n -A8 '^name = "sha2"' Cargo.lock
+[?2004hroot@5b837989ee47:/app# tail -45 /tmp/ledger-test.log; git status --short; git diff --stat; grep -n -A8 '^name = "sha2"' Cargo.lock
+[?2004l     |             help: remove this `mut`
+
+warning: unused import: `futures::stream::TryStreamExt`
+  --> libs/remote_storage/src/gcs_bucket.rs:17:5
+   |
+17 | use futures::stream::TryStreamExt;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: fields `bucket` and `etag` are never read
+  --> libs/remote_storage/src/gcs_bucket.rs:58:5
+   |
+57 | struct GetObjectRequest {
+   |        ---------------- fields in this struct
+58 |     bucket: String,
+   |     ^^^^^^
+59 |     key: String,
+60 |     etag: Option<String>,
+   |     ^^^^
+   |
+   = note: `#[warn(dead_code)]` on by default
+
+warning: method `max_keys_per_delete` is never used
+   --> libs/remote_storage/src/gcs_bucket.rs:138:8
+    |
+66  | impl GCSBucket {
+    | -------------- method in this implementation
+...
+138 |     fn max_keys_per_delete(&self) -> usize {
+    |        ^^^^^^^^^^^^^^^^^^^
+
+warning: `remote_storage` (lib test) generated 27 warnings (run `cargo fix --lib -p remote_storage --tests` to apply 13 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 16.31s
+     Running unittests src/lib.rs (target/debug/deps/remote_storage-56e690e87b89c559)
+
+running 7 tests
+test ledger::tests::floors_protect_other_tenants_and_windows_replenish ... ok
+test ledger::tests::refusals_do_not_change_the_ledger ... ok
+test ledger::tests::retry_cooloff_productive_reset_and_reenrolment ... ok
+test ledger::tests::zero_limits_empty_conduit_and_extreme_instants ... ok
+test ledger::tests::recovery_preserves_attempts_order_and_budget ... ok
+test ledger::tests::repeated_crashes_cannot_refund_attempts ... ok
+test ledger::tests::records_reject_every_single_byte_change_truncation_and_extension ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.01s
+
+ [31mM[m Cargo.lock
+ [31mM[m libs/remote_storage/Cargo.toml
+ [31mM[m libs/remote_storage/src/config.rs
+ [31mM[m libs/remote_storage/src/gcs_bucket.rs
+ [31mM[m libs/remote_storage/src/lib.rs
+[31m??[m libs/remote_storage/src/ledger.rs
+ Cargo.lock                            |   1 [32m+[m
+ libs/remote_storage/Cargo.toml        |   1 [32m+[m
+ libs/remote_storage/src/config.rs     |  17 [32m+++++[m
+ libs/remote_storage/src/gcs_bucket.rs | 480 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[31m---------------------------------------------------
+---------[m
+ libs/remote_storage/src/lib.rs        |   5 [32m++[m
+ 5 files changed, 250 insertions(+), 254 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K6910:name = "sha2"
+6911-version = "0.10.8"
+6912-source = "registry+https://github.com/rust-lang/crates.io-index"
+6913-checksum = "793db75ad2bcafc3ffa7c68b215fee268f537982cd901d132f89c6343f3a3dc8"
+6914-dependencies = [
+6915- "cfg-if",
+6916- "cpufeatures",
+6917- "digest",
+6918- "sha2-asm",
+[?2004hroot@5b837989ee47:/app# git restore libs/remote_storage/src/gcs_bucket.rs
+[?2004l[?2004hroot@5b837989ee47:/app# python3 - <<'PY'
+[?2004l[?2004h> p='libs/remote_storage/src/ledger.rs'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> pos=s.index('    #[test]\n    fn zero_limits_empty_conduit_and_extreme_instants()')
+[?2004l[?2004h> s=s[:pos]+'''    #[test]
+[?2004l[?2004h>     fn config_describes_connection_limits() {
+[?2004l[?2004h>         use crate::{RemoteStorageConfig, RemoteStorageKind};
+[?2004l[?2004h>         use std::time::Duration;
+[?2004l[?2004h>         let mut config = RemoteStorageConfig {
+[?2004l[?2004h>             storage: RemoteStorageKind::LocalFs { local_path: "unused".into() },
+[?2004l[?2004h>             timeout: Duration::from_secs(60),
+[?2004l[?2004h>             small_timeout: Duration::from_micros(12345),
+[?2004l[?2004h>         };
+[?2004l[?2004h>         let c = config.conduit(100, 1000, vec!["b".into(), "a".into()]).unwrap();
+[?2004l[?2004h>         assert_eq!(c.tenants(), ["b", "a"]);
+[?2004l[?2004h>         assert_eq!(c.window_len(), 100);
+[?2004l[?2004h>         assert_eq!(c.window_bytes(), 1000);
+[?2004l[?2004h>         assert_eq!(c.floor_bytes(), 333);
+[?2004l[?2004h>         assert_eq!(c.free_bytes(), 334);
+[?2004l[?2004h>         assert_eq!(c.max_parcels(), config.concurrency_limit() as u32);
+[?2004l[?2004h>         assert_eq!(c.max_attempts(), DEFAULT_CONDUIT_ATTEMPTS);
+[?2004l[?2004h>         assert_eq!(c.cooloff(), 12);
+[?2004l[?2004h>         config.small_timeout = Duration::MAX;
+[?2004l[?2004h>         assert_eq!(config.conduit(1, 1, vec![]).unwrap().cooloff(), u64::MAX);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn changed_conduit_preserves_current_window_and_pending_cooloff() {
+[?2004l[?2004h>         let mut l = Ledger::open(conduit());
+[?2004l[?2004h>         l.enrol(parcel("x", "a", 1), 0).unwrap();
+[?2004l[?2004h>         l.due(0);
+[?2004l[?2004h>         l.settle("x", Outturn::Balked, 1).unwrap();
+[?2004l[?2004h>         let c = Conduit::new(100, 600, 1, 1, 99, vec!["a".into(), "b".into()]).unwrap();
+[?2004l[?2004h>         let same = Ledger::read(&l.write(), &c, 2).unwrap();
+[?2004l[?2004h>         assert_eq!(same.floor_left("a", 2), 99);
+[?2004l[?2004h>         assert_eq!(same.free_left(2), 100);
+[?2004l[?2004h>         assert_eq!(same.begun_in_window(2), 1);
+[?2004l[?2004h>         assert_eq!(same.view("x").unwrap().stage(), Stage::Abandoned);
+[?2004l[?2004h>         assert_eq!(same.view("x").unwrap().attempts_used(), 1);
+[?2004l[?2004h>         assert_eq!(same.view("x").unwrap().eligible_from(), 6);
+[?2004l[?2004h>         let next = Ledger::read(&same.write(), &c, 100).unwrap();
+[?2004l[?2004h>         assert_eq!(next.floor_left("a", 100), 200);
+[?2004l[?2004h>         assert_eq!(next.free_left(100), 200);
+[?2004l[?2004h>         assert_eq!(next.begun_in_window(100), 0);
+[?2004l[?2004h>         assert_eq!(next.view("x"), same.view("x"));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h> '''+s[pos:]
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@5b837989ee47:/app# rustfmt --edition 2024 --config skip_children=true libs/remote_storage/src/ledger.rs libs/remote_storage/src/config.rs libs/remote_storagge/src/lib.rs
+[?2004l[?2004hroot@5b837989ee47:/app# CARGO_TERM_COLOR=never cargo test -p remote_storage --lib > /tmp/ledger-test.log 2>&1
+[?2004ltail -48 /tmp/ledger-test.log; git --no-pager diff --check; git status --short; git --no-pager diff --stat; rustfmt --check --edition 2024 --config skip_children=true libs/remote_storage/src/ledger.rs libs/remote_storage/src/config.rs libs/remote_storage/src/lib.rs
+[?2004hroot@5b837989ee47:/app# tail -48 /tmp/ledger-test.log; git --no-pager diff --check; git status --short; git --no-pager diff --stat; rustfmt --check --edition 20224 --config skip_children=true libs/remote_storage/src/ledger.rs libs/remote_storage/src/config.rs libs/remote_storage/src/lib.rs
+[?2004l66  | impl GCSBucket {
+    | -------------- method in this implementation
+...
+138 |     fn max_keys_per_delete(&self) -> usize {
+    |        ^^^^^^^^^^^^^^^^^^^
+
+warning: `remote_storage` (lib test) generated 27 warnings (run `cargo fix --lib -p remote_storage --tests` to apply 13 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 8.95s
+     Running unittests src/lib.rs (target/debug/deps/remote_storage-56e690e87b89c559)
+
+running 34 tests
+test config::tests::parse_localfs_config_with_timeout ... ok
+test config::tests::test_s3_parsing ... ok
+test config::tests::test_azure_parsing ... ok
+test ledger::tests::changed_conduit_preserves_current_window_and_pending_cooloff ... ok
+test ledger::tests::config_describes_connection_limits ... ok
+test config::tests::test_storage_class_serde_roundtrip ... ok
+test ledger::tests::floors_protect_other_tenants_and_windows_replenish ... ok
+test config::tests::test_gcs_parsing ... ok
+test ledger::tests::recovery_preserves_attempts_order_and_budget ... ok
+test ledger::tests::repeated_crashes_cannot_refund_attempts ... ok
+test ledger::tests::zero_limits_empty_conduit_and_extreme_instants ... ok
+test ledger::tests::retry_cooloff_productive_reset_and_reenrolment ... ok
+test ledger::tests::refusals_do_not_change_the_ledger ... ok
+test local_fs::fs_tests::cancelled_upload_can_later_be_retried ... ok
+test ledger::tests::records_reject_every_single_byte_change_truncation_and_extension ... ok
+test local_fs::fs_tests::download_file_range_negative - should panic ... ok
+test local_fs::fs_tests::download_file ... ok
+test local_fs::fs_tests::delete_file ... ok
+test local_fs::fs_tests::file_with_metadata ... ok
+test local_fs::fs_tests::download_file_range_positive ... ok
+test local_fs::fs_tests::overwrite_shorter_file ... ok
+test local_fs::fs_tests::list ... ok
+test local_fs::fs_tests::upload_file ... ok
+test support::tests::cancelled_download_stream ... ok
+test support::tests::notified_but_pollable_after ... ok
+test support::tests::timeouted_download_stream ... ok
+test local_fs::fs_tests::list_part_component ... ok
+test tests::download_opts_byte_range_negative - should panic ... ok
+test tests::download_opts_byte_range_zero - should panic ... ok
+test tests::rempte_path_cannot_be_created_from_absolute_ones ... ok
+test tests::test_object_name ... ok
+test local_fs::fs_tests::upload_file_negatives ... ok
+test tests::download_opts_byte_range ... ok
+test s3_bucket::tests::relative_path ... ok
+
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+ [31mM[m Cargo.lock
+ [31mM[m libs/remote_storage/Cargo.toml
+ [31mM[m libs/remote_storage/src/config.rs
+ [31mM[m libs/remote_storage/src/lib.rs
+[31m??[m libs/remote_storage/src/ledger.rs
+ Cargo.lock                        |  1 [32m+[m
+ libs/remote_storage/Cargo.toml    |  1 [32m+[m
+ libs/remote_storage/src/config.rs | 17 [32m+++++++++++++++++[m
+ libs/remote_storage/src/lib.rs    |  5 [32m+++++[m
+ 4 files changed, 24 insertions(+)
+[?2004hroot@5b837989ee47:/app# 

@@ -1,0 +1,1638 @@
+diff --git a/fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java b/fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java
+index 3e86eb7..2459d56 100644
+--- a/fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java
++++ b/fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java
+@@ -2886,6 +2886,55 @@ public class ConfigOptions {
+                                     + "If not configured and the tiering service runs in a Flink job, Fluss uses "
+                                     + "Flink's IO temporary directories with a 'fluss' child directory.");
+ 
++    public static final ConfigOption<Duration> LAKE_TIERING_ADMISSION_WINDOW =
++            key("lake.tiering.admission.window")
++                    .durationType()
++                    .defaultValue(Duration.ofMinutes(1))
++                    .withDescription(
++                            "The length of one tiering admission window. The coordinator limits how many "
++                                    + "buckets of lake tables it hands to tiering services in each window.");
++
++    public static final ConfigOption<Integer> LAKE_TIERING_ADMISSION_BUCKETS_PER_WINDOW =
++            key("lake.tiering.admission.buckets-per-window")
++                    .intType()
++                    .defaultValue(1024)
++                    .withDescription(
++                            "The number of buckets of lake tables the coordinator may start tiering in one "
++                                    + "tiering admission window. A table with more buckets than this may still "
++                                    + "start in a window in which nothing else has started.");
++
++    public static final ConfigOption<Integer> LAKE_TIERING_ADMISSION_MAX_CONCURRENT_ROUNDS =
++            key("lake.tiering.admission.max-concurrent-rounds")
++                    .intType()
++                    .defaultValue(16)
++                    .withDescription(
++                            "The maximum number of lake table tiering rounds that may be in progress at once.");
++
++    public static final ConfigOption<Integer> LAKE_TIERING_ADMISSION_ATTEMPTS_PER_SERIES =
++            key("lake.tiering.admission.attempts-per-series")
++                    .intType()
++                    .defaultValue(5)
++                    .withDescription(
++                            "The number of tiering rounds a lake table may start without one of them "
++                                    + "committing. A table that reaches this number is quarantined: it is not "
++                                    + "handed to any tiering service until it is released.");
++
++    public static final ConfigOption<Duration> LAKE_TIERING_ADMISSION_RETRY_BACKOFF =
++            key("lake.tiering.admission.retry-backoff")
++                    .durationType()
++                    .defaultValue(Duration.ofSeconds(30))
++                    .withDescription(
++                            "How long a lake table waits after a failed tiering round, multiplied by the "
++                                    + "number of rounds it has started since its last committed round.");
++
++    public static final ConfigOption<Duration> LAKE_TIERING_ADMISSION_HEARTBEAT_TIMEOUT =
++            key("lake.tiering.admission.heartbeat-timeout")
++                    .durationType()
++                    .defaultValue(Duration.ofMinutes(2))
++                    .withDescription(
++                            "How long a tiering round may go without a heartbeat from its tiering service "
++                                    + "before it is considered failed.");
++
+     // ------------------------------------------------------------------------
+     //  ConfigOptions for fluss kafka
+     // ------------------------------------------------------------------------
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java
+index 2cdd2c5..038d325 100644
+--- a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java
+@@ -36,6 +36,7 @@ import org.apache.fluss.server.authorizer.AuthorizerLoader;
+ import org.apache.fluss.server.coordinator.lease.KvSnapshotLeaseManager;
+ import org.apache.fluss.server.coordinator.rebalance.RebalanceManager;
+ import org.apache.fluss.server.coordinator.remote.RemoteDirDynamicLoader;
++import org.apache.fluss.server.coordinator.tiering.TieringAdmissionPolicy;
+ import org.apache.fluss.server.metadata.CoordinatorMetadataCache;
+ import org.apache.fluss.server.metadata.ServerMetadataCache;
+ import org.apache.fluss.server.metrics.ServerMetricUtils;
+@@ -257,7 +258,8 @@ public class CoordinatorServer extends ServerBase {
+ 
+             this.lakeTableTieringManager =
+                     new LakeTableTieringManager(
+-                            new LakeTieringMetricGroup(metricRegistry, serverMetricGroup));
++                            new LakeTieringMetricGroup(metricRegistry, serverMetricGroup),
++                            TieringAdmissionPolicy.fromConfiguration(conf));
+ 
+             this.metadataManager = new MetadataManager(zkClient, conf, lakeCatalogDynamicLoader);
+             this.ioExecutor =
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java
+index 019ec98..127d131 100644
+--- a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java
+@@ -27,6 +27,8 @@ import org.apache.fluss.metadata.TablePath;
+ import org.apache.fluss.metrics.Counter;
+ import org.apache.fluss.metrics.MetricNames;
+ import org.apache.fluss.metrics.groups.MetricGroup;
++import org.apache.fluss.server.coordinator.tiering.TieringAdmission;
++import org.apache.fluss.server.coordinator.tiering.TieringAdmissionPolicy;
+ import org.apache.fluss.server.entity.LakeTieringTableInfo;
+ import org.apache.fluss.server.metrics.group.LakeTieringMetricGroup;
+ import org.apache.fluss.server.utils.timer.DefaultTimer;
+@@ -155,7 +157,16 @@ public class LakeTableTieringManager implements AutoCloseable {
+ 
+     private final LakeTieringMetricGroup tieringMetricGroup;
+ 
++    // the admission ledger of the lake tables, null if tiering admission is not in use
++    @Nullable private final TieringAdmission tieringAdmission;
++
+     public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
++        this(lakeTieringMetricGroup, null);
++    }
++
++    public LakeTableTieringManager(
++            LakeTieringMetricGroup lakeTieringMetricGroup,
++            @Nullable TieringAdmissionPolicy tieringAdmissionPolicy) {
+         this(
+                 new DefaultTimer("delay lake tiering", 1_000, 20),
+                 // TODO: Reuse the CoordinatorServer shared scheduler for this lightweight
+@@ -163,7 +174,8 @@ public class LakeTableTieringManager implements AutoCloseable {
+                 Executors.newSingleThreadScheduledExecutor(
+                         new ExecutorThreadFactory("fluss-lake-tiering-timeout-checker")),
+                 SystemClock.getInstance(),
+-                lakeTieringMetricGroup);
++                lakeTieringMetricGroup,
++                tieringAdmissionPolicy);
+     }
+ 
+     @VisibleForTesting
+@@ -172,6 +184,25 @@ public class LakeTableTieringManager implements AutoCloseable {
+             ScheduledExecutorService lakeTieringServiceTimeoutChecker,
+             Clock clock,
+             LakeTieringMetricGroup lakeTieringMetricGroup) {
++        this(
++                lakeTieringScheduleTimer,
++                lakeTieringServiceTimeoutChecker,
++                clock,
++                lakeTieringMetricGroup,
++                null);
++    }
++
++    @VisibleForTesting
++    protected LakeTableTieringManager(
++            Timer lakeTieringScheduleTimer,
++            ScheduledExecutorService lakeTieringServiceTimeoutChecker,
++            Clock clock,
++            LakeTieringMetricGroup lakeTieringMetricGroup,
++            @Nullable TieringAdmissionPolicy tieringAdmissionPolicy) {
++        this.tieringAdmission =
++                tieringAdmissionPolicy == null
++                        ? null
++                        : new TieringAdmission(tieringAdmissionPolicy);
+         this.lakeTieringScheduleTimer = lakeTieringScheduleTimer;
+         this.lakeTieringServiceTimeoutChecker = lakeTieringServiceTimeoutChecker;
+         this.clock = clock;
+@@ -238,6 +269,17 @@ public class LakeTableTieringManager implements AutoCloseable {
+                 tableId, tableInfo.getTableConfig().getDataLakeFreshness().toMillis());
+         lastTieringResult.put(tableId, LastTieringResult.initial(lastTieredTime));
+         tableTierEpoch.put(tableId, 0L);
++        if (tieringAdmission != null) {
++            // a table registered again (e.g. re-created under the same id) starts over
++            tieringAdmission.drop(tableId);
++            tieringAdmission.register(
++                    tableId,
++                    tableInfo.getTablePath(),
++                    TieringAdmissionPolicy.DEFAULT_GROUP,
++                    tableInfo.getNumBuckets(),
++                    tableInfo.getTableConfig().getDataLakeFreshness().toMillis(),
++                    lastTieredTime);
++        }
+ 
+         // register table-level metrics
+         registerTableMetrics(tableId, tableInfo.getTablePath());
+@@ -343,6 +385,9 @@ public class LakeTableTieringManager implements AutoCloseable {
+                     tieringStates.remove(tableId);
+                     liveTieringTableIds.remove(tableId);
+                     tableTierEpoch.remove(tableId);
++                    if (tieringAdmission != null) {
++                        tieringAdmission.drop(tableId);
++                    }
+                     // Remove and cancel the delayed tiering task if present
+                     DelayedTiering delayedTiering = delayedTieringByTableId.remove(tableId);
+                     if (delayedTiering != null) {
+@@ -377,6 +422,9 @@ public class LakeTableTieringManager implements AutoCloseable {
+                     }
+ 
+                     tableLakeFreshness.put(tableId, newFreshnessMs);
++                    if (tieringAdmission != null) {
++                        tieringAdmission.updateFreshness(tableId, newFreshnessMs);
++                    }
+                     LOG.info(
+                             "Updated lake freshness for table {} from {} ms to {} ms.",
+                             tableId,
+@@ -393,6 +441,15 @@ public class LakeTableTieringManager implements AutoCloseable {
+                 });
+     }
+ 
++    /**
++     * Returns the admission ledger the lake tables are registered with, or {@code null} if this
++     * manager was created without a tiering admission policy.
++     */
++    @Nullable
++    public TieringAdmission getTieringAdmission() {
++        return tieringAdmission;
++    }
++
+     @VisibleForTesting
+     protected void checkTieringServiceTimeout() {
+         inWriteLock(
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/AdmittedTable.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/AdmittedTable.java
+new file mode 100644
+index 0000000..8c23951
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/AdmittedTable.java
+@@ -0,0 +1,204 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++import org.apache.fluss.metadata.TablePath;
++
++/** One lake table as tiering admission holds it. Package private: nothing outside sees it. */
++final class AdmittedTable {
++
++    static final long NOT_WAITING = -1L;
++
++    private final long tableId;
++    private final TablePath path;
++    private final String group;
++    private final int buckets;
++
++    private long freshnessMs;
++    private TableStage stage;
++    private long epoch;
++    private AttemptSeries series;
++    private long eligibleAt;
++    private long lastTieredAt;
++    // true while the table's eligibility instant was derived from its freshness
++    private boolean scheduled;
++    // the last sign of life of the round in progress; meaningless unless TIERING
++    private long lastHeartbeat;
++
++    AdmittedTable(
++            long tableId,
++            TablePath path,
++            String group,
++            int buckets,
++            long freshnessMs,
++            TableStage stage,
++            long epoch,
++            AttemptSeries series,
++            long eligibleAt,
++            long lastTieredAt,
++            boolean scheduled) {
++        this.tableId = tableId;
++        this.path = path;
++        this.group = group;
++        this.buckets = buckets;
++        this.freshnessMs = freshnessMs;
++        this.stage = stage;
++        this.epoch = epoch;
++        this.series = series;
++        this.eligibleAt = eligibleAt;
++        this.lastTieredAt = lastTieredAt;
++        this.scheduled = scheduled;
++    }
++
++    static AdmittedTable registered(
++            long tableId,
++            TablePath path,
++            String group,
++            int buckets,
++            long freshnessMs,
++            long lastTieredAt) {
++        return new AdmittedTable(
++                tableId,
++                path,
++                group,
++                buckets,
++                freshnessMs,
++                TableStage.WAITING,
++                0L,
++                AttemptSeries.FRESH,
++                lastTieredAt + freshnessMs,
++                lastTieredAt,
++                true);
++    }
++
++    long tableId() {
++        return tableId;
++    }
++
++    TablePath path() {
++        return path;
++    }
++
++    String group() {
++        return group;
++    }
++
++    int buckets() {
++        return buckets;
++    }
++
++    long freshnessMs() {
++        return freshnessMs;
++    }
++
++    TableStage stage() {
++        return stage;
++    }
++
++    long epoch() {
++        return epoch;
++    }
++
++    AttemptSeries series() {
++        return series;
++    }
++
++    long eligibleAt() {
++        return eligibleAt;
++    }
++
++    long lastTieredAt() {
++        return lastTieredAt;
++    }
++
++    boolean scheduled() {
++        return scheduled;
++    }
++
++    long lastHeartbeat() {
++        return lastHeartbeat;
++    }
++
++    boolean isOpen() {
++        return stage != TableStage.QUARANTINED;
++    }
++
++    boolean isWaiting() {
++        return stage == TableStage.WAITING;
++    }
++
++    boolean isTiering() {
++        return stage == TableStage.TIERING;
++    }
++
++    void start(long now) {
++        stage = TableStage.TIERING;
++        epoch++;
++        series = series.withAttempt();
++        eligibleAt = NOT_WAITING;
++        scheduled = false;
++        lastHeartbeat = now;
++    }
++
++    void heartbeat(long now) {
++        lastHeartbeat = now;
++    }
++
++    void waitFrom(long instant, boolean fromFreshness) {
++        stage = TableStage.WAITING;
++        eligibleAt = instant;
++        scheduled = fromFreshness;
++    }
++
++    void closeSeries(long now) {
++        series = AttemptSeries.FRESH;
++        lastTieredAt = now;
++    }
++
++    void quarantine() {
++        stage = TableStage.QUARANTINED;
++        eligibleAt = NOT_WAITING;
++        scheduled = false;
++    }
++
++    void release(long now) {
++        series = AttemptSeries.FRESH;
++        waitFrom(now, false);
++    }
++
++    void changeFreshness(long newFreshnessMs) {
++        freshnessMs = newFreshnessMs;
++        if (stage == TableStage.WAITING && scheduled) {
++            eligibleAt = lastTieredAt + newFreshnessMs;
++        }
++    }
++
++    TieringTableView view() {
++        return new TieringTableView(
++                tableId,
++                path,
++                group,
++                buckets,
++                freshnessMs,
++                stage,
++                epoch,
++                series.used(),
++                eligibleAt,
++                lastTieredAt);
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/AttemptSeries.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/AttemptSeries.java
+new file mode 100644
+index 0000000..6f65785
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/AttemptSeries.java
+@@ -0,0 +1,56 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++/**
++ * The rounds a table has started since its last productive round. Package private: nothing outside
++ * the package sees it.
++ */
++final class AttemptSeries {
++
++    static final AttemptSeries FRESH = new AttemptSeries(0);
++
++    private final int used;
++
++    private AttemptSeries(int used) {
++        this.used = used;
++    }
++
++    static AttemptSeries ofUsed(int used) {
++        if (used < 0) {
++            throw new IllegalArgumentException("A series cannot have used " + used + " attempts.");
++        }
++        return used == 0 ? FRESH : new AttemptSeries(used);
++    }
++
++    int used() {
++        return used;
++    }
++
++    AttemptSeries withAttempt() {
++        return new AttemptSeries(used + 1);
++    }
++
++    boolean isExhausted(int attemptsPerSeries) {
++        return used >= attemptsPerSeries;
++    }
++
++    int left(int attemptsPerSeries) {
++        return Math.max(0, attemptsPerSeries - used);
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/GroupWindow.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/GroupWindow.java
+new file mode 100644
+index 0000000..5c19063
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/GroupWindow.java
+@@ -0,0 +1,54 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++/**
++ * What one tiering group has spent in the window it is in. Package private: nothing outside the
++ * package sees it.
++ *
++ * <p>Windows are aligned to multiples of the window length counted from instant zero, so the window
++ * an instant falls in is {@code floorDiv(instant, windowMs)}. Nothing is banked: when the window
++ * rolls the group starts from nothing.
++ */
++final class GroupWindow {
++
++    private long window = Long.MIN_VALUE;
++    private long spentBuckets;
++
++    static long windowOf(long instant, long windowMs) {
++        return Math.floorDiv(instant, windowMs);
++    }
++
++    long spent(long now, long windowMs) {
++        return windowOf(now, windowMs) == window ? spentBuckets : 0L;
++    }
++
++    boolean canPay(int buckets, int allowance, long now, long windowMs) {
++        long spent = spent(now, windowMs);
++        return spent == 0L || spent + buckets <= allowance;
++    }
++
++    void charge(int buckets, long now, long windowMs) {
++        long current = windowOf(now, windowMs);
++        if (current != window) {
++            window = current;
++            spentBuckets = 0L;
++        }
++        spentBuckets += buckets;
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/RoundOutcome.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/RoundOutcome.java
+new file mode 100644
+index 0000000..f421ed1
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/RoundOutcome.java
+@@ -0,0 +1,28 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++/** How a tiering round ended, as reported by the tiering service that ran it. */
++public enum RoundOutcome {
++    /** The round committed a lake snapshot and the table is due again after its freshness. */
++    TIERED,
++    /** The round committed a lake snapshot but was cut short, so the table is due at once. */
++    FORCE_FINISHED,
++    /** The round committed nothing. */
++    FAILED
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TableStage.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TableStage.java
+new file mode 100644
+index 0000000..4509b8c
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TableStage.java
+@@ -0,0 +1,28 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++/** Where a lake table stands with respect to tiering admission. */
++public enum TableStage {
++    /** The table is waiting for its next round. */
++    WAITING,
++    /** A round of the table is in progress at a tiering service. */
++    TIERING,
++    /** The table is not handed to any tiering service until it is released. */
++    QUARANTINED
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmission.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmission.java
+new file mode 100644
+index 0000000..9d66d5f
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmission.java
+@@ -0,0 +1,369 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++import org.apache.fluss.metadata.TablePath;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.TreeMap;
++
++/**
++ * Decides which due lake tables may be handed to a tiering service at a given instant.
++ *
++ * <p>Every table belongs to a {@link TieringGroup}. A group may start tiering only so many buckets
++ * in one window and may have only so many rounds in progress at once. A table starts a series of
++ * attempts when it is registered or when a round of it commits; every round it starts uses one
++ * attempt of the series, and a series that has used every attempt the policy allows quarantines the
++ * table.
++ *
++ * <p>The instance is not thread safe; the caller serialises access.
++ */
++public final class TieringAdmission {
++
++    private static final Comparator<AdmittedTable> START_ORDER =
++            Comparator.comparingLong(AdmittedTable::eligibleAt)
++                    .thenComparingLong(AdmittedTable::tableId);
++
++    private final TieringAdmissionPolicy policy;
++    private final TreeMap<Long, AdmittedTable> tables = new TreeMap<>();
++    private final Map<String, GroupWindow> windows = new LinkedHashMap<>();
++
++    public TieringAdmission(TieringAdmissionPolicy policy) {
++        if (policy == null) {
++            throw new IllegalArgumentException("Tiering admission needs a policy.");
++        }
++        this.policy = policy;
++        for (TieringGroup group : policy.groups()) {
++            windows.put(group.name(), new GroupWindow());
++        }
++    }
++
++    public TieringAdmissionPolicy policy() {
++        return policy;
++    }
++
++    // ------------------------------------------------------------------------------------------
++    //  Tables coming and going
++    // ------------------------------------------------------------------------------------------
++
++    /**
++     * Starts tracking a lake table. The table waits for its first round, eligible from {@code
++     * lastTieredAt + freshnessMs}.
++     */
++    public void register(
++            long tableId,
++            TablePath path,
++            String group,
++            int buckets,
++            long freshnessMs,
++            long lastTieredAt) {
++        if (tables.containsKey(tableId)) {
++            throw new IllegalArgumentException("Table " + tableId + " is already registered.");
++        }
++        if (path == null) {
++            throw new IllegalArgumentException("Table " + tableId + " needs a path.");
++        }
++        if (group == null || policy.group(group) == null) {
++            throw new IllegalArgumentException(
++                    "Table " + tableId + " names tiering group " + group + ", which is not known.");
++        }
++        if (buckets < 1) {
++            throw new IllegalArgumentException(
++                    "Table " + tableId + " must have at least one bucket, but has " + buckets);
++        }
++        if (freshnessMs < 0) {
++            throw new IllegalArgumentException(
++                    "Table " + tableId + " cannot have a negative freshness: " + freshnessMs);
++        }
++        tables.put(
++                tableId,
++                AdmittedTable.registered(tableId, path, group, buckets, freshnessMs, lastTieredAt));
++    }
++
++    /** Stops tracking a table. Returns whether the table was known. */
++    public boolean drop(long tableId) {
++        return tables.remove(tableId) != null;
++    }
++
++    /**
++     * Changes the freshness of a table. A waiting table whose eligibility came from its freshness
++     * is rescheduled from its last tiered instant; any other table keeps its eligibility, and the
++     * new freshness applies from its next committed round. Returns whether the table was known.
++     */
++    public boolean updateFreshness(long tableId, long freshnessMs) {
++        if (freshnessMs < 0) {
++            throw new IllegalArgumentException(
++                    "Table " + tableId + " cannot have a negative freshness: " + freshnessMs);
++        }
++        AdmittedTable table = tables.get(tableId);
++        if (table == null) {
++            return false;
++        }
++        table.changeFreshness(freshnessMs);
++        return true;
++    }
++
++    // ------------------------------------------------------------------------------------------
++    //  Starting rounds
++    // ------------------------------------------------------------------------------------------
++
++    /**
++     * Starts every round that may start at {@code now} and returns the ids of the tables whose
++     * rounds were started, in the order they were started.
++     */
++    public List<Long> admit(long now) {
++        List<AdmittedTable> candidates = new ArrayList<>();
++        for (AdmittedTable table : tables.values()) {
++            if (table.isWaiting() && table.eligibleAt() <= now) {
++                candidates.add(table);
++            }
++        }
++        candidates.sort(START_ORDER);
++
++        Map<String, Integer> running = roundsInProgress();
++        List<Long> started = new ArrayList<>();
++        for (AdmittedTable table : candidates) {
++            TieringGroup group = policy.group(table.group());
++            GroupWindow window = windows.get(group.name());
++            if (!window.canPay(table.buckets(), group.bucketsPerWindow(), now, policy.windowMs())) {
++                continue;
++            }
++            int inProgress = running.getOrDefault(group.name(), 0);
++            if (inProgress >= group.maxRounds()) {
++                continue;
++            }
++            window.charge(table.buckets(), now, policy.windowMs());
++            running.put(group.name(), inProgress + 1);
++            table.start(now);
++            started.add(table.tableId());
++        }
++        return started;
++    }
++
++    // ------------------------------------------------------------------------------------------
++    //  Rounds in progress
++    // ------------------------------------------------------------------------------------------
++
++    /**
++     * Records a sign of life from the round of {@code tableId} that carries {@code epoch}. Returns
++     * whether such a round is in progress.
++     */
++    public boolean heartbeat(long tableId, long epoch, long now) {
++        AdmittedTable table = roundOf(tableId, epoch);
++        if (table == null) {
++            return false;
++        }
++        table.heartbeat(now);
++        return true;
++    }
++
++    /**
++     * Ends the round of {@code tableId} that carries {@code epoch}. Returns {@code false}, and
++     * changes nothing, when no such round is in progress.
++     */
++    public boolean report(long tableId, long epoch, RoundOutcome outcome, long now) {
++        if (outcome == null) {
++            throw new IllegalArgumentException("A round needs an outcome.");
++        }
++        AdmittedTable table = roundOf(tableId, epoch);
++        if (table == null) {
++            return false;
++        }
++        settle(table, outcome, now);
++        return true;
++    }
++
++    /**
++     * Ends, as failed, every round that has gone {@code heartbeatTimeoutMs} or longer without a
++     * sign of life, and returns the ids of their tables in ascending order.
++     */
++    public List<Long> expire(long now) {
++        List<Long> expired = new ArrayList<>();
++        for (AdmittedTable table : tables.values()) {
++            if (table.isTiering() && now - table.lastHeartbeat() >= policy.heartbeatTimeoutMs()) {
++                settle(table, RoundOutcome.FAILED, now);
++                expired.add(table.tableId());
++            }
++        }
++        return expired;
++    }
++
++    private void settle(AdmittedTable table, RoundOutcome outcome, long now) {
++        switch (outcome) {
++            case TIERED:
++                table.closeSeries(now);
++                table.waitFrom(now + table.freshnessMs(), true);
++                break;
++            case FORCE_FINISHED:
++                table.closeSeries(now);
++                table.waitFrom(now, false);
++                break;
++            case FAILED:
++                if (table.series().isExhausted(policy.attemptsPerSeries())) {
++                    table.quarantine();
++                } else {
++                    long backoff = policy.retryBackoffMs() * table.series().used();
++                    table.waitFrom(now + backoff, false);
++                }
++                break;
++            default:
++                throw new IllegalArgumentException("Unknown outcome " + outcome);
++        }
++    }
++
++    private AdmittedTable roundOf(long tableId, long epoch) {
++        AdmittedTable table = tables.get(tableId);
++        if (table == null || !table.isTiering() || table.epoch() != epoch) {
++            return null;
++        }
++        return table;
++    }
++
++    // ------------------------------------------------------------------------------------------
++    //  Quarantine
++    // ------------------------------------------------------------------------------------------
++
++    /**
++     * Takes a table out of quarantine with a fresh series, eligible from {@code now}. Returns
++     * {@code false}, and changes nothing, if the table is unknown, is not quarantined, or belongs
++     * to a group the policy does not have.
++     */
++    public boolean release(long tableId, long now) {
++        AdmittedTable table = tables.get(tableId);
++        if (table == null
++                || table.stage() != TableStage.QUARANTINED
++                || policy.group(table.group()) == null) {
++            return false;
++        }
++        table.release(now);
++        return true;
++    }
++
++    // ------------------------------------------------------------------------------------------
++    //  Questions
++    // ------------------------------------------------------------------------------------------
++
++    /** Returns the table as it stands now, or {@code null} if it is not known. */
++    public TieringTableView view(long tableId) {
++        AdmittedTable table = tables.get(tableId);
++        return table == null ? null : table.view();
++    }
++
++    /** Returns how many more rounds the table's current series may start. */
++    public int attemptsLeft(long tableId) {
++        AdmittedTable table = tables.get(tableId);
++        if (table == null) {
++            throw new IllegalArgumentException("Table " + tableId + " is not known.");
++        }
++        if (!table.isOpen()) {
++            return 0;
++        }
++        return table.series().left(policy.attemptsPerSeries());
++    }
++
++    /** Returns the ids of the tables in the given stage, in ascending order. */
++    public List<Long> tables(TableStage stage) {
++        if (stage == null) {
++            throw new IllegalArgumentException("A stage is required.");
++        }
++        List<Long> ids = new ArrayList<>();
++        for (AdmittedTable table : tables.values()) {
++            if (table.stage() == stage) {
++                ids.add(table.tableId());
++            }
++        }
++        return ids;
++    }
++
++    /**
++     * Returns the buckets the group has started tiering in the window that contains {@code now}.
++     */
++    public long spent(String group, long now) {
++        GroupWindow window = windows.get(group);
++        return window == null ? 0L : window.spent(now, policy.windowMs());
++    }
++
++    /** Returns the number of rounds of the group's tables in progress. */
++    public int inFlight(String group) {
++        return roundsInProgress().getOrDefault(group, 0);
++    }
++
++    private Map<String, Integer> roundsInProgress() {
++        Map<String, Integer> running = new HashMap<>();
++        for (AdmittedTable table : tables.values()) {
++            if (table.isTiering()) {
++                running.merge(table.group(), 1, Integer::sum);
++            }
++        }
++        return running;
++    }
++
++    // ------------------------------------------------------------------------------------------
++    //  Writing down and picking up
++    // ------------------------------------------------------------------------------------------
++
++    /** Writes down every table this instance tracks. */
++    public byte[] snapshot() {
++        return TieringAdmissionCodec.encode(tables.values());
++    }
++
++    /**
++     * Picks up what {@link #snapshot()} wrote down, under {@code policy}, at {@code now}.
++     *
++     * @throws IllegalArgumentException if {@code data} was not produced by {@link #snapshot()}
++     */
++    public static TieringAdmission restore(byte[] data, TieringAdmissionPolicy policy, long now) {
++        if (policy == null) {
++            throw new IllegalArgumentException("Tiering admission needs a policy.");
++        }
++        List<AdmittedTable> written = TieringAdmissionCodec.decode(data);
++        TieringAdmission admission = new TieringAdmission(policy);
++        for (AdmittedTable table : written) {
++            if (table.isTiering()) {
++                // nothing is in flight after a failover: the round is not coming back
++                table.waitFrom(now, false);
++            }
++            if (table.isOpen() && policy.group(table.group()) == null) {
++                table.quarantine();
++            }
++            if (table.isOpen() && table.series().isExhausted(policy.attemptsPerSeries())) {
++                table.quarantine();
++            }
++            admission.tables.put(table.tableId(), table);
++        }
++        return admission;
++    }
++
++    @Override
++    public String toString() {
++        Map<TableStage, Integer> census = new LinkedHashMap<>();
++        for (TableStage stage : TableStage.values()) {
++            census.put(stage, 0);
++        }
++        for (AdmittedTable table : tables.values()) {
++            census.merge(table.stage(), 1, Integer::sum);
++        }
++        return "TieringAdmission{tables=" + Collections.unmodifiableMap(census) + '}';
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmissionCodec.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmissionCodec.java
+new file mode 100644
+index 0000000..383a27f
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmissionCodec.java
+@@ -0,0 +1,206 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++import org.apache.fluss.metadata.TablePath;
++
++import java.nio.BufferUnderflowException;
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++import java.util.zip.CRC32;
++
++/**
++ * Turns the tables tiering admission holds into bytes and back. Package private: the bytes are
++ * nobody else's business.
++ *
++ * <p>Layout: magic, version, table count, one record per table, then a CRC-32 of everything before
++ * it. Any input that does not decode to exactly that is rejected with an {@link
++ * IllegalArgumentException}.
++ */
++final class TieringAdmissionCodec {
++
++    private static final int MAGIC = 0x46544144; // "FTAD"
++    private static final byte VERSION = 1;
++    private static final int HEADER_BYTES = 4 + 1 + 4;
++    private static final int TRAILER_BYTES = 8;
++    // id, buckets, freshness, stage, epoch, used, eligibleAt, lastTieredAt, scheduled, 3 lengths
++    private static final int MIN_RECORD_BYTES = 8 + 4 + 8 + 1 + 8 + 4 + 8 + 8 + 1 + 3 * 4;
++    private static final int MAX_STRING_BYTES = 1 << 16;
++
++    private TieringAdmissionCodec() {}
++
++    static byte[] encode(Collection<AdmittedTable> tables) {
++        List<byte[][]> strings = new ArrayList<>(tables.size());
++        int size = HEADER_BYTES + TRAILER_BYTES;
++        for (AdmittedTable table : tables) {
++            byte[][] s =
++                    new byte[][] {
++                        utf8(table.path().getDatabaseName()),
++                        utf8(table.path().getTableName()),
++                        utf8(table.group())
++                    };
++            strings.add(s);
++            size += MIN_RECORD_BYTES + s[0].length + s[1].length + s[2].length;
++        }
++        ByteBuffer buffer = ByteBuffer.allocate(size);
++        buffer.putInt(MAGIC);
++        buffer.put(VERSION);
++        buffer.putInt(tables.size());
++        int i = 0;
++        for (AdmittedTable table : tables) {
++            byte[][] s = strings.get(i++);
++            buffer.putLong(table.tableId());
++            putBytes(buffer, s[0]);
++            putBytes(buffer, s[1]);
++            putBytes(buffer, s[2]);
++            buffer.putInt(table.buckets());
++            buffer.putLong(table.freshnessMs());
++            buffer.put((byte) table.stage().ordinal());
++            buffer.putLong(table.epoch());
++            buffer.putInt(table.series().used());
++            buffer.putLong(table.eligibleAt());
++            buffer.putLong(table.lastTieredAt());
++            buffer.put(table.scheduled() ? (byte) 1 : (byte) 0);
++        }
++        buffer.putLong(checksum(buffer.array(), size - TRAILER_BYTES));
++        return buffer.array();
++    }
++
++    static List<AdmittedTable> decode(byte[] data) {
++        if (data == null) {
++            throw new IllegalArgumentException("Cannot restore tiering admission from null.");
++        }
++        if (data.length < HEADER_BYTES + TRAILER_BYTES) {
++            throw damaged("it is too short");
++        }
++        int bodyLength = data.length - TRAILER_BYTES;
++        long expected = ByteBuffer.wrap(data, bodyLength, TRAILER_BYTES).getLong();
++        if (expected != checksum(data, bodyLength)) {
++            throw damaged("its checksum does not match");
++        }
++        ByteBuffer buffer = ByteBuffer.wrap(data, 0, bodyLength);
++        try {
++            if (buffer.getInt() != MAGIC) {
++                throw damaged("it does not start with the expected marker");
++            }
++            byte version = buffer.get();
++            if (version != VERSION) {
++                throw damaged("version " + version + " is not understood");
++            }
++            int count = buffer.getInt();
++            if (count < 0 || count > buffer.remaining() / MIN_RECORD_BYTES) {
++                throw damaged("it claims " + count + " tables");
++            }
++            List<AdmittedTable> tables = new ArrayList<>(count);
++            Set<Long> seen = new HashSet<>();
++            for (int i = 0; i < count; i++) {
++                AdmittedTable table = readTable(buffer);
++                if (!seen.add(table.tableId())) {
++                    throw damaged("table " + table.tableId() + " appears twice");
++                }
++                tables.add(table);
++            }
++            if (buffer.hasRemaining()) {
++                throw damaged("it carries bytes after its last table");
++            }
++            return tables;
++        } catch (BufferUnderflowException e) {
++            throw damaged("it ends early");
++        }
++    }
++
++    private static AdmittedTable readTable(ByteBuffer buffer) {
++        long tableId = buffer.getLong();
++        String database = getString(buffer);
++        String table = getString(buffer);
++        String group = getString(buffer);
++        int buckets = buffer.getInt();
++        long freshnessMs = buffer.getLong();
++        int stageOrdinal = buffer.get();
++        long epoch = buffer.getLong();
++        int used = buffer.getInt();
++        long eligibleAt = buffer.getLong();
++        long lastTieredAt = buffer.getLong();
++        byte scheduled = buffer.get();
++
++        TableStage[] stages = TableStage.values();
++        if (stageOrdinal < 0 || stageOrdinal >= stages.length) {
++            throw damaged("a table has stage " + stageOrdinal);
++        }
++        if (buckets < 1 || freshnessMs < 0 || epoch < 0 || used < 0) {
++            throw damaged("table " + tableId + " carries an impossible value");
++        }
++        if (scheduled != 0 && scheduled != 1) {
++            throw damaged("table " + tableId + " carries an impossible flag");
++        }
++        if (group.isEmpty() || database.isEmpty() || table.isEmpty()) {
++            throw damaged("table " + tableId + " carries an empty name");
++        }
++        TableStage stage = stages[stageOrdinal];
++        if ((stage == TableStage.WAITING) != (eligibleAt != AdmittedTable.NOT_WAITING)) {
++            throw damaged("table " + tableId + " carries an eligibility its stage contradicts");
++        }
++        return new AdmittedTable(
++                tableId,
++                TablePath.of(database, table),
++                group,
++                buckets,
++                freshnessMs,
++                stage,
++                epoch,
++                AttemptSeries.ofUsed(used),
++                eligibleAt,
++                lastTieredAt,
++                scheduled == 1);
++    }
++
++    private static byte[] utf8(String s) {
++        return s.getBytes(StandardCharsets.UTF_8);
++    }
++
++    private static void putBytes(ByteBuffer buffer, byte[] bytes) {
++        buffer.putInt(bytes.length);
++        buffer.put(bytes);
++    }
++
++    private static String getString(ByteBuffer buffer) {
++        int length = buffer.getInt();
++        if (length < 0 || length > MAX_STRING_BYTES || length > buffer.remaining()) {
++            throw damaged("a name claims " + length + " bytes");
++        }
++        byte[] bytes = new byte[length];
++        buffer.get(bytes);
++        return new String(bytes, StandardCharsets.UTF_8);
++    }
++
++    private static long checksum(byte[] data, int length) {
++        CRC32 crc = new CRC32();
++        crc.update(data, 0, length);
++        return crc.getValue();
++    }
++
++    private static IllegalArgumentException damaged(String why) {
++        return new IllegalArgumentException(
++                "Cannot restore tiering admission: the data is damaged, " + why + ".");
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmissionPolicy.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmissionPolicy.java
+new file mode 100644
+index 0000000..d9e4f12
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringAdmissionPolicy.java
+@@ -0,0 +1,173 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++import org.apache.fluss.config.ConfigOptions;
++import org.apache.fluss.config.Configuration;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Objects;
++import java.util.Set;
++
++/**
++ * The configuration tiering admission runs under: how long a window lasts, how many rounds a series
++ * of attempts may start, how long a failed table backs off, how long a round may go without a
++ * heartbeat, and the tiering groups.
++ */
++public final class TieringAdmissionPolicy {
++
++    /** The name of the single group a policy built from a {@link Configuration} carries. */
++    public static final String DEFAULT_GROUP = "default";
++
++    private final long windowMs;
++    private final int attemptsPerSeries;
++    private final long retryBackoffMs;
++    private final long heartbeatTimeoutMs;
++    private final List<TieringGroup> groups;
++
++    public TieringAdmissionPolicy(
++            long windowMs,
++            int attemptsPerSeries,
++            long retryBackoffMs,
++            long heartbeatTimeoutMs,
++            List<TieringGroup> groups) {
++        if (windowMs < 1) {
++            throw new IllegalArgumentException("windowMs must be at least 1, but was " + windowMs);
++        }
++        if (attemptsPerSeries < 1) {
++            throw new IllegalArgumentException(
++                    "attemptsPerSeries must be at least 1, but was " + attemptsPerSeries);
++        }
++        if (retryBackoffMs < 0) {
++            throw new IllegalArgumentException(
++                    "retryBackoffMs must not be negative, but was " + retryBackoffMs);
++        }
++        if (heartbeatTimeoutMs < 1) {
++            throw new IllegalArgumentException(
++                    "heartbeatTimeoutMs must be at least 1, but was " + heartbeatTimeoutMs);
++        }
++        if (groups == null || groups.isEmpty()) {
++            throw new IllegalArgumentException("A policy needs at least one tiering group.");
++        }
++        Set<String> names = new HashSet<>();
++        List<TieringGroup> copy = new ArrayList<>(groups.size());
++        for (TieringGroup group : groups) {
++            if (group == null) {
++                throw new IllegalArgumentException("A policy cannot hold a null tiering group.");
++            }
++            if (!names.add(group.name())) {
++                throw new IllegalArgumentException(
++                        "Tiering group " + group.name() + " is declared more than once.");
++            }
++            copy.add(group);
++        }
++        this.windowMs = windowMs;
++        this.attemptsPerSeries = attemptsPerSeries;
++        this.retryBackoffMs = retryBackoffMs;
++        this.heartbeatTimeoutMs = heartbeatTimeoutMs;
++        this.groups = Collections.unmodifiableList(copy);
++    }
++
++    /**
++     * Builds the policy the coordinator runs under from the cluster configuration. The policy has
++     * one group, named {@link #DEFAULT_GROUP}.
++     */
++    public static TieringAdmissionPolicy fromConfiguration(Configuration conf) {
++        TieringGroup group =
++                new TieringGroup(
++                        DEFAULT_GROUP,
++                        conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_BUCKETS_PER_WINDOW),
++                        conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_MAX_CONCURRENT_ROUNDS));
++        return new TieringAdmissionPolicy(
++                conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_WINDOW).toMillis(),
++                conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_ATTEMPTS_PER_SERIES),
++                conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_RETRY_BACKOFF).toMillis(),
++                conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_HEARTBEAT_TIMEOUT).toMillis(),
++                Collections.singletonList(group));
++    }
++
++    public long windowMs() {
++        return windowMs;
++    }
++
++    public int attemptsPerSeries() {
++        return attemptsPerSeries;
++    }
++
++    public long retryBackoffMs() {
++        return retryBackoffMs;
++    }
++
++    public long heartbeatTimeoutMs() {
++        return heartbeatTimeoutMs;
++    }
++
++    public List<TieringGroup> groups() {
++        return groups;
++    }
++
++    /** Returns the group with the given name, or {@code null} if the policy has none. */
++    public TieringGroup group(String name) {
++        for (TieringGroup group : groups) {
++            if (group.name().equals(name)) {
++                return group;
++            }
++        }
++        return null;
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) {
++            return true;
++        }
++        if (!(o instanceof TieringAdmissionPolicy)) {
++            return false;
++        }
++        TieringAdmissionPolicy that = (TieringAdmissionPolicy) o;
++        return windowMs == that.windowMs
++                && attemptsPerSeries == that.attemptsPerSeries
++                && retryBackoffMs == that.retryBackoffMs
++                && heartbeatTimeoutMs == that.heartbeatTimeoutMs
++                && groups.equals(that.groups);
++    }
++
++    @Override
++    public int hashCode() {
++        return Objects.hash(
++                windowMs, attemptsPerSeries, retryBackoffMs, heartbeatTimeoutMs, groups);
++    }
++
++    @Override
++    public String toString() {
++        return "TieringAdmissionPolicy{windowMs="
++                + windowMs
++                + ", attemptsPerSeries="
++                + attemptsPerSeries
++                + ", retryBackoffMs="
++                + retryBackoffMs
++                + ", heartbeatTimeoutMs="
++                + heartbeatTimeoutMs
++                + ", groups="
++                + groups
++                + '}';
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringGroup.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringGroup.java
+new file mode 100644
+index 0000000..e62e9ed
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringGroup.java
+@@ -0,0 +1,90 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++import java.util.Objects;
++
++/**
++ * A set of lake tables that share tiering capacity: how many buckets the group may start tiering in
++ * one window, and how many rounds of its tables may be in progress at once.
++ */
++public final class TieringGroup {
++
++    private final String name;
++    private final int bucketsPerWindow;
++    private final int maxRounds;
++
++    public TieringGroup(String name, int bucketsPerWindow, int maxRounds) {
++        if (name == null || name.isEmpty()) {
++            throw new IllegalArgumentException("A tiering group needs a non-empty name.");
++        }
++        if (bucketsPerWindow < 1) {
++            throw new IllegalArgumentException(
++                    "bucketsPerWindow must be at least 1, but was " + bucketsPerWindow);
++        }
++        if (maxRounds < 1) {
++            throw new IllegalArgumentException(
++                    "maxRounds must be at least 1, but was " + maxRounds);
++        }
++        this.name = name;
++        this.bucketsPerWindow = bucketsPerWindow;
++        this.maxRounds = maxRounds;
++    }
++
++    public String name() {
++        return name;
++    }
++
++    public int bucketsPerWindow() {
++        return bucketsPerWindow;
++    }
++
++    public int maxRounds() {
++        return maxRounds;
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o) {
++            return true;
++        }
++        if (!(o instanceof TieringGroup)) {
++            return false;
++        }
++        TieringGroup that = (TieringGroup) o;
++        return bucketsPerWindow == that.bucketsPerWindow
++                && maxRounds == that.maxRounds
++                && name.equals(that.name);
++    }
++
++    @Override
++    public int hashCode() {
++        return Objects.hash(name, bucketsPerWindow, maxRounds);
++    }
++
++    @Override
++    public String toString() {
++        return "TieringGroup{name="
++                + name
++                + ", bucketsPerWindow="
++                + bucketsPerWindow
++                + ", maxRounds="
++                + maxRounds
++                + '}';
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringTableView.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringTableView.java
+new file mode 100644
+index 0000000..a2d081a
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/TieringTableView.java
+@@ -0,0 +1,131 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.apache.fluss.server.coordinator.tiering;
++
++import org.apache.fluss.metadata.TablePath;
++
++/**
++ * A lake table as tiering admission held it at the moment it was asked. A view does not follow the
++ * table afterwards.
++ */
++public final class TieringTableView {
++
++    private final long tableId;
++    private final TablePath path;
++    private final String group;
++    private final int buckets;
++    private final long freshnessMs;
++    private final TableStage stage;
++    private final long epoch;
++    private final int attemptsUsed;
++    private final long eligibleAt;
++    private final long lastTieredAt;
++
++    TieringTableView(
++            long tableId,
++            TablePath path,
++            String group,
++            int buckets,
++            long freshnessMs,
++            TableStage stage,
++            long epoch,
++            int attemptsUsed,
++            long eligibleAt,
++            long lastTieredAt) {
++        this.tableId = tableId;
++        this.path = path;
++        this.group = group;
++        this.buckets = buckets;
++        this.freshnessMs = freshnessMs;
++        this.stage = stage;
++        this.epoch = epoch;
++        this.attemptsUsed = attemptsUsed;
++        this.eligibleAt = eligibleAt;
++        this.lastTieredAt = lastTieredAt;
++    }
++
++    public long tableId() {
++        return tableId;
++    }
++
++    public TablePath path() {
++        return path;
++    }
++
++    public String group() {
++        return group;
++    }
++
++    public int buckets() {
++        return buckets;
++    }
++
++    public long freshnessMs() {
++        return freshnessMs;
++    }
++
++    public TableStage stage() {
++        return stage;
++    }
++
++    public long epoch() {
++        return epoch;
++    }
++
++    public int attemptsUsed() {
++        return attemptsUsed;
++    }
++
++    /**
++     * The instant from which a waiting table may start a round; {@code -1} if it is not waiting.
++     */
++    public long eligibleAt() {
++        return eligibleAt;
++    }
++
++    public long lastTieredAt() {
++        return lastTieredAt;
++    }
++
++    public boolean isOpen() {
++        return stage != TableStage.QUARANTINED;
++    }
++
++    public boolean isClosed() {
++        return stage == TableStage.QUARANTINED;
++    }
++
++    @Override
++    public String toString() {
++        return "TieringTableView{tableId="
++                + tableId
++                + ", path="
++                + path
++                + ", group="
++                + group
++                + ", stage="
++                + stage
++                + ", epoch="
++                + epoch
++                + ", attemptsUsed="
++                + attemptsUsed
++                + ", eligibleAt="
++                + eligibleAt
++                + '}';
++    }
++}
+diff --git a/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/package-info.java b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/package-info.java
+new file mode 100644
+index 0000000..4f309e5
+--- /dev/null
++++ b/fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/package-info.java
+@@ -0,0 +1,31 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one or more
++ * contributor license agreements.  See the NOTICE file distributed with
++ * this work for additional information regarding copyright ownership.
++ * The ASF licenses this file to You under the Apache License, Version 2.0
++ * (the "License"); you may not use this file except in compliance with
++ * the License.  You may obtain a copy of the License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/**
++ * Admission of lake tables to tiering rounds.
++ *
++ * <p>The coordinator already decides when a lake table is due to be tiered. The types in this
++ * package decide whether a due table may actually be handed to a tiering service at a given
++ * instant: every table belongs to a tiering group that may tier only so many buckets per window and
++ * run only so many rounds at once, and a table whose rounds keep failing is quarantined instead of
++ * being retried forever. The state can be written down and picked back up across a coordinator
++ * failover.
++ *
++ * <p>Nothing here reads a clock, opens a connection, touches a file or starts a thread: every
++ * time-dependent operation is handed the instant to use.
++ */
++package org.apache.fluss.server.coordinator.tiering;

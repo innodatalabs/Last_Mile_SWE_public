@@ -1,0 +1,784 @@
+[?2004hroot@0c9dbabb595b:/app# cd /app && git status && git log --oneline | head -3 && ls && ls src src/alerts && wc -l src/alerts/*.rs && grep -n 'datafusion\|^serde\||chrono\|humantime' Cargo.toml
+[?2004l[31mHEAD detached at [m0f35674
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	[31mmodified:   Cargo.lock[m
+
+no changes added to commit (use "git add" and/or "git commit -a")
+0f35674 bugfix: schema updation issue (#1686)
+7d1d9a9 dashboard: allow optional fields in dashboard json (#1684)
+653c303 chore: Update deps (#1683)
+CITATION.cff	    Cross.toml	      Makefile	  docker-compose-distributed-test-with-kafka.yaml  helm				 scripts
+CNAME		    Dockerfile	      README.md   docker-compose-distributed-test.yaml		   helm-reindex.sh		 src
+CODE_OF_CONDUCT.md  Dockerfile.debug  USERS.md	  docker-compose-gcs-distributed-test.yaml	   helm-releases		 systemd
+CONTRIBUTING.md     Dockerfile.dev    about.hbs   docker-compose-local.yaml			   index.yaml			 target
+Cargo.lock	    Dockerfile.kafka  about.toml  docker-compose-test-with-kafka.yaml		   parseable-ingest-haproxy.cfg
+Cargo.toml	    LICENSE	      build.rs	  docker-compose-test.yaml			   resources
+src:
+about.rs      banner.rs   correlation.rs  hottier.rs	  main.rs      migration  otel	     query	  static_schema.rs  telemetry.rs  validator.rs
+alerts	      catalog	  enterprise	  interactive.rs  metadata.rs  oauth	  otel.rs    rbac	  stats.rs	    tenants
+analytics.rs  cli.rs	  event		  lib.rs	  metastore    oidc.rs	  parseable  response.rs  storage	    users
+apikeys.rs    connectors  handlers	  livetail.rs	  metrics      option.rs  prism      sse	  sync.rs	    utils
+
+src/alerts:
+alert_enums.rs	alert_structs.rs  alert_traits.rs  alert_types.rs  alerts_utils.rs  mod.rs  target.rs
+   302 src/alerts/alert_enums.rs
+   911 src/alerts/alert_structs.rs
+   128 src/alerts/alert_traits.rs
+   513 src/alerts/alert_types.rs
+   579 src/alerts/alerts_utils.rs
+  1598 src/alerts/mod.rs
+   654 src/alerts/target.rs
+  4685 total
+22:datafusion = "53.0.0"
+76:serde = { version = "1.0.228", features = ["rc", "derive"] }
+77:serde_json = "1.0.150"
+78:serde_repr = "0.1.20"
+133:chrono = "0.4"
+134:chrono-humanize = "0.2"
+135:humantime = "2.1.0"
+136:humantime-serde = "1.1"
+[?2004hroot@0c9dbabb595b:/app# sed -n 1,80p src/alerts/mod.rs; grep -n 'pub struct\|pub enum\|Mttr\|mttr' src/alerts/*.rs | head -80
+[?2004l/*
+ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
+use actix_web::http::StatusCode;
+use actix_web::http::header::ContentType;
+use arrow_schema::{ArrowError, DataType, Schema};
+use async_trait::async_trait;
+use chrono::Utc;
+use datafusion::logical_expr::{LogicalPlan, Projection};
+use datafusion::prelude::Expr;
+use datafusion::sql::sqlparser::parser::ParserError;
+use derive_more::FromStrError;
+use serde_json::{Error as SerdeError, Value as JsonValue};
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::sync::Arc;
+use std::thread;
+// use std::time::Duration;
+use tokio::sync::oneshot::{Receiver, Sender};
+use tokio::sync::{RwLock, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{error, trace, warn};
+use ulid::Ulid;
+
+pub mod alert_enums;
+pub mod alert_structs;
+pub mod alert_traits;
+pub mod alert_types;
+pub mod alerts_utils;
+pub mod target;
+
+pub use crate::alerts::alert_enums::{
+    AggregateFunction, AlertOperator, AlertState, AlertTask, AlertType, AlertVersion, EvalConfig,
+    LogicalOperator, NotificationState, Severity, WhereConfigOperator,
+};
+pub use crate::alerts::alert_structs::{
+    AlertConfig, AlertInfo, AlertRequest, AlertStateEntry, Alerts, AlertsInfo, AlertsInfoByState,
+    AlertsSummary, BasicAlertFields, Context, DeploymentInfo, RollingWindow, StateTransition,
+    ThresholdConfig,
+};
+use crate::alerts::alert_traits::{AlertManagerTrait, AlertTrait};
+use crate::alerts::alert_types::ThresholdAlert;
+use crate::alerts::target::{NotificationConfig, TARGETS};
+use crate::handlers::http::fetch_schema;
+use crate::metastore::MetastoreError;
+use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
+use crate::query::{QUERY_SESSION, resolve_stream_names};
+use crate::rbac::map::{SessionKey, sessions};
+use crate::sse::{SSE_HANDLER, SSEAlertInfo, SSEEvent};
+use crate::storage;
+use crate::storage::ObjectStorageError;
+use crate::sync::alert_runtime;
+use crate::utils::{get_tenant_id_from_key, user_auth_for_query};
+
+// these types describe the scheduled task for an alert
+pub type ScheduledTaskHandlers = (JoinHandle<()>, Receiver<()>, Sender<()>);
+
+pub const CURRENT_ALERTS_VERSION: &str = "v2";
+
+pub static ALERTS: RwLock<Option<Arc<dyn AlertManagerTrait>>> = RwLock::const_new(None);
+
+pub async fn get_alert_manager() -> Arc<dyn AlertManagerTrait> {
+    let guard = ALERTS.read().await;
+    if let Some(manager) = guard.as_ref() {
+        manager.clone()
+src/alerts/alert_enums.rs:30:pub enum AlertTask {
+src/alerts/alert_enums.rs:37:pub enum AlertVersion {
+src/alerts/alert_enums.rs:66:pub enum Severity {
+src/alerts/alert_enums.rs:87:pub enum LogicalOperator {
+src/alerts/alert_enums.rs:103:pub enum AlertType {
+src/alerts/alert_enums.rs:121:pub enum AlertOperator {
+src/alerts/alert_enums.rs:151:pub enum WhereConfigOperator {
+src/alerts/alert_enums.rs:216:pub enum AggregateFunction {
+src/alerts/alert_enums.rs:240:pub enum EvalConfig {
+src/alerts/alert_enums.rs:258:pub enum AlertState {
+src/alerts/alert_enums.rs:278:pub enum NotificationState {
+src/alerts/alert_structs.rs:39:    storage::object_storage::{alert_json_path, alert_state_json_path, mttr_json_path},
+src/alerts/alert_structs.rs:72:pub struct BasicAlertFields {
+src/alerts/alert_structs.rs:81:pub struct Alerts {
+src/alerts/alert_structs.rs:87:pub struct Context {
+src/alerts/alert_structs.rs:122:pub struct AlertInfo {
+src/alerts/alert_structs.rs:151:pub struct DeploymentInfo {
+src/alerts/alert_structs.rs:168:pub struct OperationConfig {
+src/alerts/alert_structs.rs:176:pub struct FilterConfig {
+src/alerts/alert_structs.rs:181:pub struct ConditionConfig {
+src/alerts/alert_structs.rs:192:pub struct Conditions {
+src/alerts/alert_structs.rs:246:pub struct GroupBy {
+src/alerts/alert_structs.rs:252:pub struct ThresholdConfig {
+src/alerts/alert_structs.rs:259:pub struct RollingWindow {
+src/alerts/alert_structs.rs:280:pub struct AlertRequest {
+src/alerts/alert_structs.rs:389:pub struct AlertConfig {
+src/alerts/alert_structs.rs:416:pub struct AlertConfigResponse {
+src/alerts/alert_structs.rs:505:pub struct AlertsSummary {
+src/alerts/alert_structs.rs:514:pub struct AlertsInfoByState {
+src/alerts/alert_structs.rs:521:pub struct AlertsInfo {
+src/alerts/alert_structs.rs:529:pub struct ForecastConfig {
+src/alerts/alert_structs.rs:558:pub struct AnomalyConfig {
+src/alerts/alert_structs.rs:586:pub struct AlertQueryResult {
+src/alerts/alert_structs.rs:595:pub struct GroupResult {
+src/alerts/alert_structs.rs:614:pub struct NotificationStateRequest {
+src/alerts/alert_structs.rs:621:pub struct MTTRStats {
+src/alerts/alert_structs.rs:697:pub struct AggregatedMTTRStats {
+src/alerts/alert_structs.rs:711:pub struct DailyMTTRStats {
+src/alerts/alert_structs.rs:721:pub struct MTTRHistory {
+src/alerts/alert_structs.rs:730:pub struct MTTRQueryParams {
+src/alerts/alert_structs.rs:743:            let alert_stats = alert_state.get_mttr_stats();
+src/alerts/alert_structs.rs:766:pub struct StateTransition {
+src/alerts/alert_structs.rs:774:pub struct AlertStateEntry {
+src/alerts/alert_structs.rs:877:    pub fn get_mttr_stats(&self) -> MTTRStats {
+src/alerts/alert_structs.rs:905:        "mttr".to_string()
+src/alerts/alert_structs.rs:909:        mttr_json_path(&self.tenant_id).to_string()
+src/alerts/alert_types.rs:54:pub struct ThresholdAlert {
+src/alerts/mod.rs:970:pub enum AlertError {
+src/alerts/target.rs:52:pub struct TargetConfigs {
+src/alerts/target.rs:174:pub enum Retry {
+src/alerts/target.rs:188:pub struct Target {
+src/alerts/target.rs:405:pub struct NotificationConfigVerifier {
+src/alerts/target.rs:412:pub struct TargetVerifier {
+src/alerts/target.rs:459:pub enum TargetType {
+src/alerts/target.rs:483:pub struct SlackWebHook {
+src/alerts/target.rs:514:pub struct OtherWebHook {
+src/alerts/target.rs:552:pub struct AlertManager {
+src/alerts/target.rs:625:pub struct NotificationConfig {
+src/alerts/target.rs:644:pub struct TimeoutState {
+src/alerts/target.rs:651:pub struct Auth {
+[?2004hroot@0c9dbabb595b:/app# sed -n 115,150p src/alerts/alert_enums.rs; sed -n 236,260p src/alerts/alert_enums.rs; sed -n 244,280p src/alerts/alert_structs.rs; sed -nn 615,700p src/alerts/alert_structs.rs
+[?2004l        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub enum AlertOperator {
+    #[serde(rename = ">")]
+    GreaterThan,
+    #[serde(rename = "<")]
+    LessThan,
+    #[serde(rename = "=")]
+    Equal,
+    #[serde(rename = "!=")]
+    NotEqual,
+    #[serde(rename = ">=")]
+    GreaterThanOrEqual,
+    #[serde(rename = "<=")]
+    LessThanOrEqual,
+}
+
+impl Display for AlertOperator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AlertOperator::GreaterThan => write!(f, ">"),
+            AlertOperator::LessThan => write!(f, "<"),
+            AlertOperator::Equal => write!(f, "="),
+            AlertOperator::NotEqual => write!(f, "!="),
+            AlertOperator::GreaterThanOrEqual => write!(f, ">="),
+            AlertOperator::LessThanOrEqual => write!(f, "<="),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, FromStr, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub enum EvalConfig {
+    RollingWindow(RollingWindow),
+}
+
+#[derive(
+    Debug,
+    serde::Serialize,
+    serde::Deserialize,
+    Clone,
+    Copy,
+    PartialEq,
+    Default,
+    FromStr,
+    Eq,
+    PartialOrd,
+    Ord,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum AlertState {
+    Triggered,
+    #[default]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupBy {
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ThresholdConfig {
+    pub operator: AlertOperator,
+    pub value: f64,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RollingWindow {
+    // x minutes (25m)
+    pub eval_start: String,
+    // should always be "now"
+    pub eval_end: String,
+    // x minutes (5m)
+    pub eval_frequency: u64,
+}
+
+impl Default for RollingWindow {
+    fn default() -> Self {
+        Self {
+            eval_start: "10m".into(),
+            eval_end: "now".into(),
+            eval_frequency: 10,
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertRequest {
+    pub state: String,
+}
+
+/// MTTR (Mean Time To Recovery) statistics
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MTTRStats {
+    /// Total number of incidents (triggered -> not-triggered cycles)
+    pub total_incidents: usize,
+    /// Mean recovery time in seconds
+    pub mean_seconds: f64,
+    /// Median recovery time in seconds
+    pub median_seconds: f64,
+    /// Minimum recovery time in seconds
+    pub min_seconds: f64,
+    /// Maximum recovery time in seconds
+    pub max_seconds: f64,
+    /// All individual recovery times in seconds
+    pub recovery_times_seconds: Vec<i64>,
+}
+
+impl MTTRStats {
+    /// Check if there are no incidents recorded
+    pub fn is_empty(&self) -> bool {
+        self.total_incidents == 0
+    }
+
+    /// Create MTTRStats from a list of recovery times
+    pub fn from_recovery_times(recovery_times: Vec<i64>) -> MTTRStats {
+        if recovery_times.is_empty() {
+            return MTTRStats::default();
+        }
+
+        let total_incidents = recovery_times.len();
+        let total_recovery_time: i64 = recovery_times.iter().sum();
+        let mean_seconds = total_recovery_time as f64 / total_incidents as f64;
+
+        let min_seconds = *recovery_times.iter().min().unwrap() as f64;
+        let max_seconds = *recovery_times.iter().max().unwrap() as f64;
+
+        // Calculate median
+        let median_seconds = if total_incidents == 1 {
+            recovery_times[0] as f64
+        } else {
+            let mut sorted_times = recovery_times.clone();
+            sorted_times.sort_unstable();
+
+            if total_incidents.is_multiple_of(2) {
+                let mid = total_incidents / 2;
+                (sorted_times[mid - 1] + sorted_times[mid]) as f64 / 2.0
+            } else {
+                sorted_times[total_incidents / 2] as f64
+            }
+        };
+
+        MTTRStats {
+            total_incidents,
+            mean_seconds,
+            median_seconds,
+            min_seconds,
+            max_seconds,
+            recovery_times_seconds: recovery_times,
+        }
+    }
+}
+
+impl Default for MTTRStats {
+    fn default() -> Self {
+        Self {
+            total_incidents: 0,
+            mean_seconds: 0.0,
+            median_seconds: 0.0,
+            min_seconds: 0.0,
+            max_seconds: 0.0,
+            recovery_times_seconds: Vec::new(),
+        }
+    }
+}
+
+/// Aggregated MTTR statistics across multiple alerts
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregatedMTTRStats {
+    /// Overall MTTR statistics
+    pub overall: MTTRStats,
+    /// Number of alerts included in the calculation
+[?2004hroot@0c9dbabb595b:/app# grep -rn 'alerts' src/handlers/http/modal/server.rs | head -30; ls src/handlers/http; grep -n 'pub async fn\|pub fn' src/handlers/http/allerts.rs | head -40
+[?2004l24:use crate::handlers::http::alerts;
+97:                    .service(Self::get_alerts_webscope())
+255:    pub fn get_alerts_webscope() -> Scope {
+256:        web::scope("/alerts")
+259:                    .route(web::get().to(alerts::list).authorize(Action::GetAlert))
+260:                    .route(web::post().to(alerts::post).authorize(Action::PutAlert)),
+265:                        .to(alerts::list_tags)
+271:                    .route(web::get().to(alerts::get).authorize(Action::GetAlert))
+274:                            .to(alerts::modify_alert)
+279:                            .to(alerts::delete)
+286:                        .to(alerts::disable_alert)
+293:                        .to(alerts::enable_alert)
+300:                        .to(alerts::update_notification_state)
+307:                        .to(alerts::evaluate_alert)
+about.rs   cluster	   demo_data.rs     ingest.rs	llm.rs	      middleware.rs  modal    prism_home.rs	  query.rs  resource_check.rs  targets.rs
+alerts.rs  correlation.rs  health_check.rs  kinesis.rs	logstream.rs  mod.rs	     oidc.rs  prism_logstream.rs  rbac.rs   role.rs	       users
+209:pub async fn list(req: HttpRequest) -> Result<impl Responder, AlertError> {
+247:pub async fn post(
+333:pub async fn get(req: HttpRequest, alert_id: Path<Ulid>) -> Result<impl Responder, AlertError> {
+353:pub async fn delete(req: HttpRequest, alert_id: Path<Ulid>) -> Result<impl Responder, AlertError> {
+394:pub async fn update_notification_state(
+452:pub async fn disable_alert(
+482:pub async fn enable_alert(
+525:pub async fn modify_alert(
+610:pub async fn evaluate_alert(
+639:pub async fn list_tags(req: HttpRequest) -> Result<impl Responder, AlertError> {
+[?2004hroot@0c9dbabb595b:/app# grep -rn 'sqlparser' src --include=*.rs | head -20; grep -n 'pub fn user_auth_for_query\|pub async fn user_auth_for_query\|pub fn resolvee_stream_names' -r src | head
+[?2004lsrc/alerts/mod.rs:26:use datafusion::sql::sqlparser::parser::ParserError;
+src/handlers/http/query.rs:34:use datafusion::sql::sqlparser::parser::ParserError;
+src/query/mod.rs:44:use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+src/query/mod.rs:698:pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
+src/utils/mod.rs:146:pub async fn user_auth_for_query(
+[?2004hroot@0c9dbabb595b:/app# sed -n 247,300p src/handlers/http/alerts.rs; sed -n 255,315p src/handlers/http/modal/server.rs
+[?2004lpub async fn post(
+    req: HttpRequest,
+    Json(alert): Json<AlertRequest>,
+) -> Result<impl Responder, AlertError> {
+    let tenant_id = get_tenant_id_from_request(&req);
+    let mut alert: AlertConfig = alert.into(tenant_id.clone()).await?;
+
+    if alert.notification_config.interval > alert.get_eval_frequency() {
+        return Err(AlertError::ValidationFailure(
+            "Notification interval cannot exceed evaluation frequency".into(),
+        ));
+    }
+
+    if alert.get_eval_frequency().eq(&0) {
+        return Err(AlertError::ValidationFailure(
+            "Eval frequency cannot be 0".into(),
+        ));
+    }
+    if alert.notification_config.interval.eq(&0) {
+        return Err(AlertError::ValidationFailure(
+            "Notification interval cannot be 0".into(),
+        ));
+    }
+
+    // calculate the `times` for notification config
+    let eval_freq = alert.get_eval_frequency();
+    let notif_freq = alert.notification_config.interval;
+    let times = if (eval_freq / notif_freq) == 0 {
+        1
+    } else {
+        (eval_freq / notif_freq) as usize
+    };
+
+    alert.notification_config.times = Retry::Finite(times);
+
+    let threshold_alert;
+    let alert: &dyn AlertTrait = match &alert.alert_type {
+        AlertType::Threshold => {
+            threshold_alert = ThresholdAlert::from(alert);
+            &threshold_alert
+        }
+        AlertType::Anomaly(_) => {
+            return Err(AlertError::NotPresentInOSS("anomaly"));
+        }
+        AlertType::Forecast(_) => {
+            return Err(AlertError::NotPresentInOSS("forecast"));
+        }
+    };
+
+    let guard = ALERTS.write().await;
+    let alerts = if let Some(alerts) = guard.as_ref() {
+        alerts
+    } else {
+        return Err(AlertError::CustomError("No AlertManager set".into()));
+    pub fn get_alerts_webscope() -> Scope {
+        web::scope("/alerts")
+            .service(
+                web::resource("")
+                    .route(web::get().to(alerts::list).authorize(Action::GetAlert))
+                    .route(web::post().to(alerts::post).authorize(Action::PutAlert)),
+            )
+            .service(
+                web::resource("/list_tags").route(
+                    web::get()
+                        .to(alerts::list_tags)
+                        .authorize(Action::ListDashboard),
+                ),
+            )
+            .service(
+                web::resource("/{alert_id}")
+                    .route(web::get().to(alerts::get).authorize(Action::GetAlert))
+                    .route(
+                        web::put()
+                            .to(alerts::modify_alert)
+                            .authorize(Action::PutAlert),
+                    )
+                    .route(
+                        web::delete()
+                            .to(alerts::delete)
+                            .authorize(Action::DeleteAlert),
+                    ),
+            )
+            .service(
+                web::resource("/{alert_id}/disable").route(
+                    web::patch()
+                        .to(alerts::disable_alert)
+                        .authorize(Action::PutAlert),
+                ),
+            )
+            .service(
+                web::resource("/{alert_id}/enable").route(
+                    web::patch()
+                        .to(alerts::enable_alert)
+                        .authorize(Action::PutAlert),
+                ),
+            )
+            .service(
+                web::resource("/{alert_id}/update_notification_state").route(
+                    web::patch()
+                        .to(alerts::update_notification_state)
+                        .authorize(Action::PutAlert),
+                ),
+            )
+            .service(
+                web::resource("/{alert_id}/evaluate_alert").route(
+                    web::put()
+                        .to(alerts::evaluate_alert)
+                        .authorize(Action::PutAlert),
+                ),
+            )
+    }
+
+    pub fn get_targets_webscope() -> Scope {
+        web::scope("/targets")
+            .service(
+[?2004hroot@0c9dbabb595b:/app# sed -n 690,740p src/query/mod.rs; sed -n 140,190p src/utils/mod.rs; grep -n 'QUERY_SESSION' src/query/mod.rs | head -5
+[?2004l#[derive(Debug, Serialize, Clone, Deserialize)]
+pub struct CountsResponse {
+    /// Fields in the log stream
+    pub fields: Vec<String>,
+    /// Records in the response
+    pub records: Vec<CountsRecord>,
+}
+
+pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
+    let normalized_sql = sql.replace('`', "\"");
+    let dialect = &PostgreSqlDialect {};
+    let statement = DFParser::parse_sql_with_dialect(&normalized_sql, dialect)?
+        .pop_back()
+        .ok_or(anyhow::anyhow!("Failed to parse sql"))?;
+    let (table_refs, _) = resolve_table_references(&statement, true)?;
+    let mut tables = Vec::new();
+    for table in table_refs {
+        tables.push(table.table().to_string());
+    }
+    Ok(tables)
+}
+
+pub async fn get_manifest_list(
+    stream_name: &str,
+    time_range: &TimeRange,
+    tenant_id: &Option<String>,
+) -> Result<Vec<Manifest>, QueryError> {
+    // get object store
+    let object_store_format: ObjectStoreFormat = serde_json::from_slice(
+        &PARSEABLE
+            .metastore
+            .get_stream_json(stream_name, false, tenant_id)
+            .await?,
+    )?;
+
+    // all the manifests will go here
+    let mut merged_snapshot: Snapshot = Snapshot::default();
+
+    // get a list of manifests
+    if PARSEABLE.options.mode == Mode::Query || PARSEABLE.options.mode == Mode::Prism {
+        let obs = PARSEABLE
+            .metastore
+            .get_all_stream_jsons(stream_name, None, tenant_id)
+            .await;
+        if let Ok(obs) = obs {
+            for ob in obs {
+                if let Ok(object_store_format) = serde_json::from_slice::<ObjectStoreFormat>(&ob) {
+                    let snapshot = object_store_format.snapshot;
+                    for manifest in snapshot.manifest_list {
+                        merged_snapshot.manifest_list.push(manifest);
+                    }
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    let result = format!("{:x}", hasher.finalize());
+    result
+}
+
+pub async fn user_auth_for_query(
+    session_key: &SessionKey,
+    query: &str,
+) -> Result<(), actix_web::error::Error> {
+    let tables = resolve_stream_names(query).map_err(|e| {
+        actix_web::error::ErrorBadRequest(format!("Failed to extract table names: {e}"))
+    })?;
+    let tenant_id = get_tenant_id_from_key(session_key);
+    let permissions = Users.get_permissions(session_key);
+    user_auth_for_datasets(&permissions, &tables, &tenant_id).await
+}
+
+pub async fn user_auth_for_datasets(
+    permissions: &[Permission],
+    tables: &[String],
+    tenant_id: &Option<String>,
+) -> Result<(), actix_web::error::Error> {
+    for table_name in tables {
+        let mut authorized = false;
+
+        // in permission check if user can run query on the stream.
+        // also while iterating add any filter tags for this stream
+        for permission in permissions.iter() {
+            match permission {
+                Permission::Resource(Action::All, _) => {
+                    authorized = true;
+                    break;
+                }
+                Permission::Resource(
+                    Action::Query,
+                    Some(ParseableResourceType::Stream(stream)),
+                ) => {
+                    if !PARSEABLE.check_or_load_stream(stream, tenant_id).await {
+                        return Err(actix_web::error::ErrorUnauthorized(format!(
+                            "Stream not found: {table_name}"
+                        )));
+                    }
+                    let is_internal =
+                        PARSEABLE
+                            .get_stream(table_name, tenant_id)
+                            .is_ok_and(|stream| {
+                                stream
+                                    .get_stream_type()
+                                    .eq(&crate::storage::StreamType::Internal)
+                            });
+84:// pub static QUERY_SESSION: Lazy<SessionContext> =
+87:pub static QUERY_SESSION_STATE: Lazy<SessionState> =
+94:pub static QUERY_SESSION: Lazy<InMemorySessionContext> = Lazy::new(|| {
+282:        let df = QUERY_SESSION
+299:        let plan = QUERY_SESSION
+[?2004hroot@0c9dbabb595b:/app# sed -n 80,130p src/query/mod.rs; sed -n 275,305p src/query/mod.rs; grep -rn 'struct InMemorySessionContext' -A15 src | head -30
+[?2004l
+/// Result type returned by query execution: either collected batches or a streaming adapter, plus field names.
+type QueryResult = Result<(Either<Vec<RecordBatch>, BoxedBatchStream>, Vec<String>), ExecuteError>;
+
+// pub static QUERY_SESSION: Lazy<SessionContext> =
+//     Lazy::new(|| Query::create_session_context(PARSEABLE.storage()));
+
+pub static QUERY_SESSION_STATE: Lazy<SessionState> =
+    Lazy::new(|| Query::create_session_state(PARSEABLE.storage()));
+
+/// Dedicated multi-threaded runtime to run all queries on
+pub static QUERY_RUNTIME: Lazy<Runtime> =
+    Lazy::new(|| Runtime::new().expect("Runtime should be constructible"));
+
+pub static QUERY_SESSION: Lazy<InMemorySessionContext> = Lazy::new(|| {
+    let ctx = Query::create_session_context(PARSEABLE.storage());
+    InMemorySessionContext {
+        session_context: Arc::new(RwLock::new(ctx)),
+    }
+});
+
+pub struct InMemorySessionContext {
+    session_context: Arc<RwLock<SessionContext>>,
+}
+
+impl InMemorySessionContext {
+    pub fn get_ctx(&self) -> SessionContext {
+        let ctx = self
+            .session_context
+            .read()
+            .expect("SessionContext should be readable");
+        ctx.clone()
+    }
+
+    pub fn add_schema(&self, tenant_id: &str) {
+        self.session_context
+            .write()
+            .expect("SessionContext should be writeable")
+            .catalog("datafusion")
+            .expect("Default catalog should be available")
+            .register_schema(
+                tenant_id,
+                Arc::new(GlobalSchemaProvider {
+                    storage: PARSEABLE.storage().get_object_store(),
+                    tenant_id: Some(tenant_id.to_owned()),
+                }),
+            )
+            .expect("Should be able to register new schema");
+    }
+
+    pub fn remove_schema(&self, tenant_id: &str) {
+        skip(self, is_streaming, tenant_id),
+        fields(
+            db.system.name = "datafusion",
+            db.operation.name = "SELECT",
+        )
+    )]
+    pub async fn execute(&self, is_streaming: bool, tenant_id: &Option<String>) -> QueryResult {
+        let df = QUERY_SESSION
+            .get_ctx()
+            .execute_logical_plan(self.final_logical_plan(tenant_id))
+            .await?;
+        let tenant = tenant_id.as_deref().unwrap_or(DEFAULT_TENANT);
+        let fields = df
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name())
+            .cloned()
+            .collect_vec();
+
+        if fields.is_empty() && !is_streaming {
+            return Ok((Either::Left(vec![]), fields));
+        }
+
+        let plan = QUERY_SESSION
+            .get_ctx()
+            .state()
+            .create_physical_plan(df.logical_plan())
+            .await?;
+
+        let results = if !is_streaming {
+src/query/mod.rs:101:pub struct InMemorySessionContext {
+src/query/mod.rs-102-    session_context: Arc<RwLock<SessionContext>>,
+src/query/mod.rs-103-}
+src/query/mod.rs-104-
+src/query/mod.rs-105-impl InMemorySessionContext {
+src/query/mod.rs-106-    pub fn get_ctx(&self) -> SessionContext {
+src/query/mod.rs-107-        let ctx = self
+src/query/mod.rs-108-            .session_context
+src/query/mod.rs-109-            .read()
+src/query/mod.rs-110-            .expect("SessionContext should be readable");
+src/query/mod.rs-111-        ctx.clone()
+src/query/mod.rs-112-    }
+src/query/mod.rs-113-
+src/query/mod.rs-114-    pub fn add_schema(&self, tenant_id: &str) {
+src/query/mod.rs-115-        self.session_context
+src/query/mod.rs-116-            .write()
+[?2004hroot@0c9dbabb595b:/app# grep -rn 'extract_session_key_from_req' src/handlers/http/alerts.rs | head -3; sed -n 1,60p src/handlers/http/alerts.rs | grep -n 'use'
+[?2004l32:    utils::{actix::extract_session_key_from_req, get_tenant_id_from_request, user_auth_for_query},
+210:    let session_key = extract_session_key_from_req(&req)?;
+305:    let session_key = extract_session_key_from_req(&req)?;
+9: * This program is distributed in the hope that it will be useful,
+19:use std::{collections::HashMap, str::FromStr};
+21:use crate::{
+32:    utils::{actix::extract_session_key_from_req, get_tenant_id_from_request, user_auth_for_query},
+34:use actix_web::{
+38:use chrono::{DateTime, Utc};
+39:use ulid::Ulid;
+[?2004hroot@0c9dbabb595b:/app# grep -n 'DFParser\|resolve_table_references\|^use datafusion' src/query/mod.rs | head -20; grep -rn 'get_alerts_webscope' src | head
+[?2004l27:use datafusion::arrow::record_batch::RecordBatch;
+28:use datafusion::common::tree_node::Transformed;
+29:use datafusion::execution::disk_manager::DiskManager;
+30:use datafusion::execution::{
+33:use datafusion::logical_expr::expr::Alias;
+34:use datafusion::logical_expr::{
+37:use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+38:use datafusion::physical_plan::{
+41:use datafusion::prelude::*;
+42:use datafusion::sql::parser::DFParser;
+43:use datafusion::sql::resolve::resolve_table_references;
+44:use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+701:    let statement = DFParser::parse_sql_with_dialect(&normalized_sql, dialect)?
+704:    let (table_refs, _) = resolve_table_references(&statement, true)?;
+src/handlers/http/modal/query_server.rs:75:                    .service(Server::get_alerts_webscope())
+src/handlers/http/modal/server.rs:97:                    .service(Self::get_alerts_webscope())
+src/handlers/http/modal/server.rs:255:    pub fn get_alerts_webscope() -> Scope {
+[?2004hroot@0c9dbabb595b:/app# ls ~/.cargo/registry/src/*/ | grep -E '^(sqlparser|datafusion-sql)-' ; grep -n 'sqlparser' ~/.cargo/registry/src/*/datafusion-sql-53*/Carrgo.toml
+[?2004lls: cannot access '/root/.cargo/registry/src/*/': No such file or directory
+grep: /root/.cargo/registry/src/*/datafusion-sql-53*/Cargo.toml: No such file or directory
+[?2004hroot@0c9dbabb595b:/app# echo CARGO_HOME=$CARGO_HOME; ls -a /app/.cargo 2>/dev/null; cat /app/.cargo/config* 2>/dev/null | head -20; find / -maxdepth 6 -type d -nname 'sqlparser-0*' 2>/dev/null | head
+[?2004lCARGO_HOME=/usr/local/cargo
+[?2004hroot@0c9dbabb595b:/app# ls /usr/local/cargo/registry/src/*/ | grep -E '^(sqlparser|datafusion-sql)-'; grep -n -A3 'sqlparser' /usr/local/cargo/registry/src/*/dattafusion-sql-53*/Cargo.toml | head -20
+[?2004ldatafusion-sql-53.1.0
+sqlparser-0.61.0
+103:[dependencies.sqlparser]
+104-version = "0.61.0"
+105-features = [
+106-    "std",
+[?2004hroot@0c9dbabb595b:/app# sed -n 100,115p /usr/local/cargo/registry/src/*/datafusion-sql-53.1.0/Cargo.toml; grep -n 'visitor' /usr/local/cargo/registry/src/*/sqlpaarser-0.61.0/Cargo.toml
+[?2004l[dependencies.regex]
+version = "1.12"
+
+[dependencies.sqlparser]
+version = "0.61.0"
+features = [
+    "std",
+    "visitor",
+]
+default-features = false
+
+[dev-dependencies.ctor]
+version = "0.6.3"
+
+[dev-dependencies.datafusion-functions]
+version = "53.1.0"
+44:    "visitor",
+63:visitor = ["sqlparser_derive"]
+[?2004hroot@0c9dbabb595b:/app# 

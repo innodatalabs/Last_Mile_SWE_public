@@ -1,0 +1,1258 @@
+diff --git a/quickwit/Cargo.lock b/quickwit/Cargo.lock
+index 4c929de6..44a8c5f6 100644
+--- a/quickwit/Cargo.lock
++++ b/quickwit/Cargo.lock
+@@ -8059,6 +8059,7 @@ dependencies = [
+  "tracing",
+  "tracing-opentelemetry",
+  "tracing-subscriber",
++ "ulid",
+  "utoipa",
+  "warp",
+  "zstd 0.14.0",
+diff --git a/quickwit/quickwit-serve/Cargo.toml b/quickwit/quickwit-serve/Cargo.toml
+index 0d554ffc..fb1d5c99 100644
+--- a/quickwit/quickwit-serve/Cargo.toml
++++ b/quickwit/quickwit-serve/Cargo.toml
+@@ -52,6 +52,7 @@ tower = { workspace = true, features = ["limit"] }
+ tower-http = { workspace = true }
+ tracing = { workspace = true }
+ tracing-opentelemetry = { workspace = true }
++ulid = { workspace = true }
+ utoipa = { workspace = true }
+ warp = { workspace = true, features = ["server"] }
+ zstd = { workspace = true }
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/async_search/metrics.rs b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/metrics.rs
+new file mode 100644
+index 00000000..9739c4e6
+--- /dev/null
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/metrics.rs
+@@ -0,0 +1,50 @@
++// Copyright 2021-Present Datadog, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! What an operator needs to see about searches nobody is connected to.
++//!
++//! A synchronous search is visible in the request metrics: it occupies a connection, so load
++//! shows up where load is already watched. An async search does not. Between the submit that
++//! started it and the fetch that collects it there is no request to count, and a node can be
++//! saturated by searches whose clients have all gone away.
++//!
++//! The two numbers that actually answer that are here: how many searches are being held right
++//! now, and how many submits have been refused because the node was full. A rising refusal count
++//! with a flat held count means clients are submitting faster than they are collecting.
++
++use quickwit_metrics::{LazyCounter, LazyGauge, lazy_counter, lazy_gauge};
++
++/// Searches currently held: running, or finished and still fetchable.
++pub(crate) static HELD_ASYNC_SEARCHES: LazyGauge = lazy_gauge!(
++        name: "held_async_searches",
++        description: "Number of async searches currently running or retained for collection.",
++        subsystem: "elasticsearch_api",
++);
++
++/// Submits refused because the node was already holding as many as it will.
++pub(crate) static REFUSED_ASYNC_SEARCHES_TOTAL: LazyCounter = lazy_counter!(
++        name: "refused_async_searches_total",
++        description: "Total number of async search submits refused because the node was full.",
++        subsystem: "elasticsearch_api",
++);
++
++/// Searches dropped because their retention elapsed before anyone collected them.
++///
++/// Distinct from a delete on purpose: a delete is a client saying it is done, an expiry is a
++/// client that never came back. Only the second is worth alerting on.
++pub(crate) static EXPIRED_ASYNC_SEARCHES_TOTAL: LazyCounter = lazy_counter!(
++        name: "expired_async_searches_total",
++        description: "Total number of async searches discarded without ever being collected.",
++        subsystem: "elasticsearch_api",
++);
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/async_search/mod.rs b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/mod.rs
+new file mode 100644
+index 00000000..9176654d
+--- /dev/null
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/mod.rs
+@@ -0,0 +1,325 @@
++// Copyright 2021-Present Datadog, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! The async search endpoints.
++//!
++//! A submit starts the search and then races it against the budget the client gave. Whichever
++//! wins decides the shape of the answer, and - this is the part that is easy to lose - the loser
++//! must not change it. A search that is still going when the budget runs out does not get to
++//! finish first just because finishing is close.
++
++mod metrics;
++mod registry;
++mod search_id;
++
++use std::str::FromStr;
++use std::sync::Arc;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use quickwit_search::SearchService;
++use tokio::time::timeout;
++
++use self::registry::{AdmissionError, Outcome, duration_as_millis};
++pub(crate) use self::registry::{AsyncSearchRegistry, SharedAsyncSearchRegistry};
++use self::search_id::AsyncSearchId;
++use super::model::{
++    AsyncSearchDeleteResponse, AsyncSearchResponse, AsyncSearchStatusResponse, DEFAULT_KEEP_ALIVE,
++    DEFAULT_WAIT_FOR_COMPLETION_TIMEOUT, ElasticException, ElasticsearchError, MAX_KEEP_ALIVE,
++    MAX_WAIT_FOR_COMPLETION_TIMEOUT, MIN_KEEP_ALIVE, SearchBody, SearchQueryParams,
++};
++use super::rest_handler::es_compat_index_search;
++
++/// Submits a search, and answers with whichever of the search and the budget finishes first.
++pub(crate) async fn es_compat_async_search(
++    index_id_patterns: Vec<String>,
++    search_params: SearchQueryParams,
++    search_body: SearchBody,
++    search_service: Arc<dyn SearchService>,
++    search_registry: SharedAsyncSearchRegistry,
++) -> Result<AsyncSearchResponse, ElasticsearchError> {
++    let wait_for_completion =
++        parse_wait_for_completion(search_params.wait_for_completion_timeout.as_deref())?;
++    let keep_alive = parse_keep_alive(search_params.keep_alive.as_deref())?;
++    let keep_on_completion = search_params.keep_on_completion.unwrap_or(false);
++
++    let start_time_in_millis = now_in_millis();
++    let search_id = AsyncSearchId::new().into_string();
++    let expires_at_in_millis = start_time_in_millis.saturating_add(duration_as_millis(keep_alive));
++    search_registry
++        .register(
++            search_id.clone(),
++            start_time_in_millis,
++            expires_at_in_millis,
++            start_time_in_millis,
++        )
++        .map_err(|error| match error {
++            AdmissionError::AtCapacity { limit } => ElasticsearchError::new(
++                warp::http::StatusCode::TOO_MANY_REQUESTS,
++                format!(
++                    "this node is already holding {limit} async searches; retry once one of them \
++                     has been deleted or has expired"
++                ),
++                Some(ElasticException::RateLimited),
++            ),
++        })?;
++
++    // The search runs in its own task so that it survives this request. `register` happened
++    // first on purpose: a search that started before anything could own it would keep running
++    // after a capacity refusal, and it is also what gives this submit something to wait on.
++    let task_registry = search_registry.clone();
++    let task_search_id = search_id.clone();
++    let task_handle = tokio::spawn(async move {
++        let outcome = match es_compat_index_search(
++            index_id_patterns,
++            search_params,
++            search_body,
++            search_service,
++        )
++        .await
++        {
++            Ok(response) => {
++                // `timed_out` is the synchronous endpoint's own word for "this answer is less
++                // than the query asked for", so it is also the right answer to `is_partial`.
++                let is_partial = response.timed_out;
++                match serde_json::to_value(response) {
++                    Ok(body) => Outcome::Answered {
++                        body: Box::new(body),
++                        is_partial,
++                    },
++                    Err(serde_error) => Outcome::Failed {
++                        error: Box::new(ElasticsearchError::new(
++                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
++                            format!("could not encode the search response: {serde_error}"),
++                            Some(ElasticException::Internal),
++                        )),
++                    },
++                }
++            }
++            Err(search_error) => Outcome::Failed {
++                error: Box::new(search_error),
++            },
++        };
++        task_registry.complete(&task_search_id, outcome, now_in_millis());
++    });
++    search_registry.attach_task(&search_id, task_handle);
++
++    // Answer at the deadline whether or not the search is close to finishing.
++    let finished_in_time =
++        await_completion(&search_registry, &search_id, wait_for_completion).await;
++    let Some(snapshot) = search_registry.read(&search_id, None, now_in_millis()) else {
++        // Only reachable if the search was deleted while this submit was waiting on it.
++        return Err(not_found(&search_id));
++    };
++
++    if finished_in_time && !keep_on_completion {
++        // The client is holding the whole answer, so there is nothing left to poll. Releasing the
++        // entry here is what makes `keep_on_completion` mean anything: kept otherwise, the
++        // identifier would be live and the registry would fill with results nobody asked to keep.
++        search_registry.delete(&search_id, now_in_millis());
++        let mut response = snapshot.into_response(search_id);
++        response.id = None;
++        return Ok(response);
++    }
++    Ok(snapshot.into_response(search_id))
++}
++
++/// Fetches a kept search, extending its life when asked.
++pub(crate) async fn es_compat_get_async_search(
++    search_id: String,
++    search_params: SearchQueryParams,
++    search_registry: SharedAsyncSearchRegistry,
++) -> Result<AsyncSearchResponse, ElasticsearchError> {
++    validate_search_id(&search_id)?;
++    let extend_by = parse_keep_alive_opt(search_params.keep_alive.as_deref())?;
++    // A fetch may wait too. A client that knows the search is nearly done would otherwise have
++    // to poll in a loop, and every poll it sends is a round trip spent to learn "not yet".
++    if search_params.wait_for_completion_timeout.is_some() {
++        let wait_for_completion =
++            parse_wait_for_completion(search_params.wait_for_completion_timeout.as_deref())?;
++        await_completion(&search_registry, &search_id, wait_for_completion).await;
++    }
++    let snapshot = search_registry
++        .read(&search_id, extend_by, now_in_millis())
++        .ok_or_else(|| not_found(&search_id))?;
++    if let Some(error) = snapshot.error {
++        // A search that failed is reported through the failure it produced, not as a missing
++        // identifier: the client asked what happened to its search, and this is what happened.
++        return Err(error);
++    }
++    Ok(snapshot.into_response(search_id))
++}
++
++/// Reports what a search is doing, without carrying what it found.
++pub(crate) async fn es_compat_async_search_status(
++    search_id: String,
++    search_params: SearchQueryParams,
++    search_registry: SharedAsyncSearchRegistry,
++) -> Result<AsyncSearchStatusResponse, ElasticsearchError> {
++    validate_search_id(&search_id)?;
++    let extend_by = parse_keep_alive_opt(search_params.keep_alive.as_deref())?;
++    let snapshot = search_registry
++        .read(&search_id, extend_by, now_in_millis())
++        .ok_or_else(|| not_found(&search_id))?;
++    Ok(AsyncSearchStatusResponse {
++        id: search_id,
++        is_partial: snapshot.is_partial,
++        is_running: snapshot.is_running,
++        start_time_in_millis: snapshot.start_time_in_millis,
++        expiration_time_in_millis: snapshot.expires_at_in_millis,
++        completion_time_in_millis: snapshot.completion_time_in_millis,
++        completion_status: snapshot.status_code,
++    })
++}
++
++/// Discards a search, stopping it if it is still running.
++pub(crate) async fn es_compat_delete_async_search(
++    search_id: String,
++    search_registry: SharedAsyncSearchRegistry,
++) -> Result<AsyncSearchDeleteResponse, ElasticsearchError> {
++    validate_search_id(&search_id)?;
++    if !search_registry.delete(&search_id, now_in_millis()) {
++        return Err(not_found(&search_id));
++    }
++    Ok(AsyncSearchDeleteResponse { acknowledged: true })
++}
++
++/// Waits up to `budget` for `search_id` to finish, and reports whether it did.
++///
++/// Returns immediately - true - for a search that has already finished, and false for one that
++/// is not there at all: a caller that cannot find the search has nothing to wait for, and
++/// blocking for the full budget before saying so would turn every stale identifier into a
++/// request that occupies a connection for as long as the client allowed.
++async fn await_completion(
++    search_registry: &SharedAsyncSearchRegistry,
++    search_id: &str,
++    budget: Duration,
++) -> bool {
++    let Some(mut completion_rx) = search_registry.subscribe(search_id) else {
++        return false;
++    };
++    if *completion_rx.borrow() {
++        return true;
++    }
++    // `changed()` resolves on the next send, and the sender is held by the entry for as long as
++    // the entry exists, so this cannot resolve spuriously on a dropped channel.
++    timeout(budget, completion_rx.changed()).await.is_ok()
++}
++
++/// The one answer an identifier that is not live gets.
++///
++/// Expired, deleted and never-issued are deliberately indistinguishable. Telling them apart would
++/// let a caller probe which identifiers this node has seen, and no client can act on the
++/// difference anyway: in all three cases the search it is asking about is not there.
++fn not_found(search_id: &str) -> ElasticsearchError {
++    ElasticsearchError::new(
++        warp::http::StatusCode::NOT_FOUND,
++        format!("no async search found for id `{search_id}`"),
++        Some(ElasticException::ResourceNotFound),
++    )
++}
++
++/// Refuses a value from the wire that this node could not have issued.
++///
++/// Deliberately a different answer from "no such search": a malformed identifier is the client's
++/// mistake and is worth telling it about, while a well-formed one that is simply not here is the
++/// expired-or-deleted case and must stay indistinguishable from never-existed.
++#[allow(clippy::result_large_err)]
++// `ElasticsearchError` is large and is what every endpoint here answers with; boxing it in
++// the helpers only to unbox it at the call site trades a lint for a worse signature.
++fn validate_search_id(search_id: &str) -> Result<(), ElasticsearchError> {
++    AsyncSearchId::from_str(search_id).map(|_| ()).map_err(|_| {
++        ElasticsearchError::new(
++            warp::http::StatusCode::BAD_REQUEST,
++            format!("`{search_id}` is not an async search id issued by this cluster"),
++            Some(ElasticException::IllegalArgument),
++        )
++    })
++}
++
++#[allow(clippy::result_large_err)]
++// `ElasticsearchError` is large and is what every endpoint here answers with; boxing it in
++// the helpers only to unbox it at the call site trades a lint for a worse signature.
++fn parse_keep_alive(keep_alive: Option<&str>) -> Result<Duration, ElasticsearchError> {
++    Ok(parse_keep_alive_opt(keep_alive)?.unwrap_or(DEFAULT_KEEP_ALIVE))
++}
++
++#[allow(clippy::result_large_err)]
++// `ElasticsearchError` is large and is what every endpoint here answers with; boxing it in
++// the helpers only to unbox it at the call site trades a lint for a worse signature.
++fn parse_keep_alive_opt(keep_alive: Option<&str>) -> Result<Option<Duration>, ElasticsearchError> {
++    let Some(keep_alive) = parse_duration_param(keep_alive, "keep_alive")? else {
++        return Ok(None);
++    };
++    if keep_alive < MIN_KEEP_ALIVE || keep_alive > MAX_KEEP_ALIVE {
++        return Err(ElasticsearchError::new(
++            warp::http::StatusCode::BAD_REQUEST,
++            format!(
++                "`keep_alive` must be between {}s and {}s",
++                MIN_KEEP_ALIVE.as_secs(),
++                MAX_KEEP_ALIVE.as_secs()
++            ),
++            Some(ElasticException::IllegalArgument),
++        ));
++    }
++    Ok(Some(keep_alive))
++}
++
++/// Reads a wait budget, refusing one that would hold a connection longer than this node allows.
++#[allow(clippy::result_large_err)]
++// `ElasticsearchError` is large and is what every endpoint here answers with; boxing it in
++// the helpers only to unbox it at the call site trades a lint for a worse signature.
++fn parse_wait_for_completion(value: Option<&str>) -> Result<Duration, ElasticsearchError> {
++    let Some(budget) = parse_duration_param(value, "wait_for_completion_timeout")? else {
++        return Ok(DEFAULT_WAIT_FOR_COMPLETION_TIMEOUT);
++    };
++    if budget > MAX_WAIT_FOR_COMPLETION_TIMEOUT {
++        return Err(ElasticsearchError::new(
++            warp::http::StatusCode::BAD_REQUEST,
++            format!(
++                "`wait_for_completion_timeout` may not exceed {}s; poll with the returned id \
++                 instead of holding the connection",
++                MAX_WAIT_FOR_COMPLETION_TIMEOUT.as_secs()
++            ),
++            Some(ElasticException::IllegalArgument),
++        ));
++    }
++    Ok(budget)
++}
++
++#[allow(clippy::result_large_err)]
++// `ElasticsearchError` is large and is what every endpoint here answers with; boxing it in
++// the helpers only to unbox it at the call site trades a lint for a worse signature.
++fn parse_duration_param(
++    value: Option<&str>,
++    param_name: &str,
++) -> Result<Option<Duration>, ElasticsearchError> {
++    let Some(value) = value else {
++        return Ok(None);
++    };
++    humantime::parse_duration(value).map(Some).map_err(|_| {
++        ElasticsearchError::new(
++            warp::http::StatusCode::BAD_REQUEST,
++            format!("`{param_name}` is not a valid duration: `{value}`"),
++            Some(ElasticException::IllegalArgument),
++        )
++    })
++}
++
++/// Wall clock, because the values on the wire are absolute times a client compares to its own.
++fn now_in_millis() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(duration_as_millis)
++        .unwrap_or(0)
++}
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/async_search/registry.rs b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/registry.rs
+new file mode 100644
+index 00000000..3ea6dd88
+--- /dev/null
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/registry.rs
+@@ -0,0 +1,344 @@
++// Copyright 2021-Present Datadog, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! Who owns a search that outlived its request.
++//!
++//! A synchronous search is owned by the connection that asked for it: when the connection goes,
++//! so does the work. An async search has no such owner, so this registry is it. It holds every
++//! search that is still running or whose result is still fetchable, and it is the only thing that
++//! can stop one.
++//!
++//! Two hidden contracts live here rather than in the handlers, because a handler that forgets
++//! either one is still correct on every happy path:
++//!
++//! 1. **Expiry is evaluated on read, not by a sweeper.** An entry whose deadline has passed is
++//!    indistinguishable from one that was never created, from the moment it passes - not from the
++//!    moment some background task next runs.
++//! 2. **A full registry refuses.** Capacity is never made by discarding another client's result.
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use serde_json::Value as JsonValue;
++use tokio::sync::watch;
++use tokio::task::JoinHandle;
++
++use super::super::model::{AsyncSearchResponse, MAX_KEPT_SEARCHES, empty_search_response};
++use super::metrics::{
++    EXPIRED_ASYNC_SEARCHES_TOTAL, HELD_ASYNC_SEARCHES, REFUSED_ASYNC_SEARCHES_TOTAL,
++};
++use crate::elasticsearch_api::model::ElasticsearchError;
++
++/// What a finished search left behind.
++#[derive(Debug)]
++pub(crate) enum Outcome {
++    /// The search answered. Held in the form it goes out in, so a fetch never re-derives it.
++    Answered {
++        body: Box<JsonValue>,
++        /// Whether the answer is less than the query asked for.
++        is_partial: bool,
++    },
++    /// The search failed. Kept rather than dropped: the client that submitted it is entitled to
++    /// learn why, and it is no longer connected to be told directly.
++    Failed { error: Box<ElasticsearchError> },
++}
++
++impl Outcome {
++    /// The status code the search itself answered with.
++    pub(crate) fn status_code(&self) -> u16 {
++        match self {
++            Self::Answered { .. } => 200,
++            Self::Failed { error } => error.status.as_u16(),
++        }
++    }
++
++    pub(crate) fn is_partial(&self) -> bool {
++        match self {
++            Self::Answered { is_partial, .. } => *is_partial,
++            // A search that failed produced nothing, which is by definition not everything that
++            // was asked for.
++            Self::Failed { .. } => true,
++        }
++    }
++}
++
++/// A search that is running, or one that has finished and is still fetchable.
++#[derive(Debug)]
++pub(crate) struct Entry {
++    pub(crate) start_time_in_millis: u64,
++    pub(crate) expires_at_in_millis: u64,
++    pub(crate) completion_time_in_millis: Option<u64>,
++    pub(crate) outcome: Option<Outcome>,
++    /// The task actually running the search, kept so that a delete can stop it.
++    ///
++    /// `None` once the search has finished. Aborting a finished task is harmless, but holding the
++    /// handle past completion keeps the task's allocation alive for as long as the result is
++    /// fetchable, which for a default `keep_alive` is five days.
++    task_handle: Option<JoinHandle<()>>,
++    /// Flipped once, when the search finishes.
++    ///
++    /// A watch rather than a notification: a caller that subscribes *after* the search has
++    /// already finished still observes the completion, because the value is the state rather
++    /// than the edge. With a notification such a caller would wait for a second completion that
++    /// never comes - a race lost only under load, when the search happens to finish between a
++    /// caller's read and its wait.
++    completion_tx: watch::Sender<bool>,
++}
++
++impl Entry {
++    pub(crate) fn is_running(&self) -> bool {
++        self.outcome.is_none()
++    }
++
++    pub(crate) fn is_partial(&self) -> bool {
++        match &self.outcome {
++            // Still running: whatever is being carried is not the whole answer yet.
++            None => true,
++            Some(outcome) => outcome.is_partial(),
++        }
++    }
++}
++
++/// Why a submit could not be registered.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum AdmissionError {
++    /// The registry already holds as many searches as it will.
++    AtCapacity { limit: usize },
++}
++
++/// Every async search this node is running or still holding a result for.
++#[derive(Debug, Default)]
++pub(crate) struct AsyncSearchRegistry {
++    entries: Mutex<HashMap<String, Entry>>,
++}
++
++impl AsyncSearchRegistry {
++    pub(crate) fn new() -> Self {
++        Self::default()
++    }
++
++    /// Registers a search that has just started.
++    ///
++    /// Refuses once the registry is full. It deliberately does not make room: evicting the oldest
++    /// entry would destroy a result another client may be in the middle of polling, and that
++    /// client's next fetch could not distinguish "discarded to admit someone else" from "never
++    /// existed".
++    ///
++    /// Expired entries are dropped first. They are already unreachable, so reclaiming them is not
++    /// eviction - nothing observable is destroyed.
++    pub(crate) fn register(
++        &self,
++        search_id: String,
++        start_time_in_millis: u64,
++        expires_at_in_millis: u64,
++        now_in_millis: u64,
++    ) -> Result<(), AdmissionError> {
++        let mut entries = self.entries.lock().expect("registry lock is not poisoned");
++        let before_prune = entries.len();
++        entries.retain(|_, entry| entry.expires_at_in_millis > now_in_millis);
++        let pruned = before_prune - entries.len();
++        if pruned > 0 {
++            EXPIRED_ASYNC_SEARCHES_TOTAL.inc_by(pruned as u64);
++        }
++        if entries.len() >= MAX_KEPT_SEARCHES {
++            let held = entries.len();
++            drop(entries);
++            HELD_ASYNC_SEARCHES.set(held as f64);
++            REFUSED_ASYNC_SEARCHES_TOTAL.inc();
++            return Err(AdmissionError::AtCapacity {
++                limit: MAX_KEPT_SEARCHES,
++            });
++        }
++        entries.insert(
++            search_id,
++            Entry {
++                start_time_in_millis,
++                expires_at_in_millis,
++                completion_time_in_millis: None,
++                outcome: None,
++                task_handle: None,
++                completion_tx: watch::channel(false).0,
++            },
++        );
++        let held = entries.len();
++        drop(entries);
++        HELD_ASYNC_SEARCHES.set(held as f64);
++        Ok(())
++    }
++
++    /// Attaches the task running `search_id`, so that a later delete can stop it.
++    ///
++    /// Silently does nothing when the entry is already gone: the search can finish, or be
++    /// deleted, before the spawning handler gets back here.
++    pub(crate) fn attach_task(&self, search_id: &str, task_handle: JoinHandle<()>) {
++        let mut entries = self.entries.lock().expect("registry lock is not poisoned");
++        match entries.get_mut(search_id) {
++            Some(entry) if entry.is_running() => entry.task_handle = Some(task_handle),
++            // Finished or deleted already. Dropping the handle here detaches the task rather than
++            // aborting it; it has nothing left to do either way.
++            _ => {}
++        }
++        drop(entries);
++    }
++
++    /// Records what a search produced.
++    ///
++    /// Returns false when the entry is gone - deleted or expired while the search ran. The result
++    /// is then discarded rather than resurrecting an identifier the client has been told no
++    /// longer exists.
++    pub(crate) fn complete(
++        &self,
++        search_id: &str,
++        outcome: Outcome,
++        completion_time_in_millis: u64,
++    ) -> bool {
++        let mut entries = self.entries.lock().expect("registry lock is not poisoned");
++        let Some(entry) = entries.get_mut(search_id) else {
++            drop(entries);
++            return false;
++        };
++        entry.outcome = Some(outcome);
++        entry.completion_time_in_millis = Some(completion_time_in_millis);
++        // The task is finishing as it writes this; keeping its handle would pin the allocation
++        // for the whole retention window.
++        entry.task_handle = None;
++        // Wakes every caller parked on this search, including the submit still racing its own
++        // budget. Ignored when nobody is waiting, which is the common case.
++        let _ = entry.completion_tx.send(true);
++        drop(entries);
++        true
++    }
++
++    /// A handle that resolves when `search_id` finishes.
++    ///
++    /// `None` when the search is not there to wait for. The receiver carries the current state,
++    /// so subscribing to an already-finished search does not block.
++    pub(crate) fn subscribe(&self, search_id: &str) -> Option<watch::Receiver<bool>> {
++        let entries = self.entries.lock().expect("registry lock is not poisoned");
++        let receiver = entries
++            .get(search_id)
++            .map(|entry| entry.completion_tx.subscribe());
++        drop(entries);
++        receiver
++    }
++
++    /// Reads an entry, extending its life first when the client asked.
++    ///
++    /// Returns `None` for an identifier that has expired, was deleted, or was never issued. Those
++    /// are one answer on purpose: distinguishing them tells a caller which identifiers this node
++    /// has seen.
++    pub(crate) fn read(
++        &self,
++        search_id: &str,
++        extend_by: Option<Duration>,
++        now_in_millis: u64,
++    ) -> Option<Snapshot> {
++        let mut entries = self.entries.lock().expect("registry lock is not poisoned");
++        let Some(entry) = entries.get_mut(search_id) else {
++            drop(entries);
++            return None;
++        };
++        if entry.expires_at_in_millis <= now_in_millis {
++            entries.remove(search_id);
++            let held = entries.len();
++            drop(entries);
++            // Counted as expired rather than deleted: nobody collected this one.
++            EXPIRED_ASYNC_SEARCHES_TOTAL.inc();
++            HELD_ASYNC_SEARCHES.set(held as f64);
++            return None;
++        }
++        if let Some(extend_by) = extend_by {
++            entry.expires_at_in_millis =
++                now_in_millis.saturating_add(duration_as_millis(extend_by));
++        }
++        let snapshot = Snapshot {
++            start_time_in_millis: entry.start_time_in_millis,
++            expires_at_in_millis: entry.expires_at_in_millis,
++            completion_time_in_millis: entry.completion_time_in_millis,
++            is_running: entry.is_running(),
++            is_partial: entry.is_partial(),
++            status_code: entry.outcome.as_ref().map(Outcome::status_code),
++            response: entry.outcome.as_ref().and_then(|outcome| match outcome {
++                Outcome::Answered { body, .. } => Some(body.as_ref().clone()),
++                Outcome::Failed { .. } => None,
++            }),
++            error: entry.outcome.as_ref().and_then(|outcome| match outcome {
++                Outcome::Failed { error } => Some(error.as_ref().clone()),
++                Outcome::Answered { .. } => None,
++            }),
++        };
++        drop(entries);
++        Some(snapshot)
++    }
++
++    /// Discards a search and stops it if it is still running.
++    ///
++    /// Returns false when there was nothing to discard, which is what makes a second delete
++    /// distinguishable from the first.
++    pub(crate) fn delete(&self, search_id: &str, now_in_millis: u64) -> bool {
++        let mut entries = self.entries.lock().expect("registry lock is not poisoned");
++        let Some(entry) = entries.remove(search_id) else {
++            drop(entries);
++            return false;
++        };
++        let held_after_removal = entries.len();
++        drop(entries);
++        HELD_ASYNC_SEARCHES.set(held_after_removal as f64);
++        let was_live = entry.expires_at_in_millis > now_in_millis;
++        // Stop the work, do not merely forget it. A search whose result nobody will ever read is
++        // a searcher occupied for nobody, and the leaves it is fanned out across are the scarce
++        // resource this is protecting.
++        if let Some(task_handle) = entry.task_handle {
++            task_handle.abort();
++        }
++        was_live
++    }
++}
++
++/// A read of one entry, taken under the lock so the caller never holds it across an await.
++#[derive(Debug)]
++pub(crate) struct Snapshot {
++    pub(crate) start_time_in_millis: u64,
++    pub(crate) expires_at_in_millis: u64,
++    pub(crate) completion_time_in_millis: Option<u64>,
++    pub(crate) is_running: bool,
++    pub(crate) is_partial: bool,
++    pub(crate) status_code: Option<u16>,
++    pub(crate) response: Option<JsonValue>,
++    pub(crate) error: Option<ElasticsearchError>,
++}
++
++impl Snapshot {
++    /// Builds the envelope a fetch answers with.
++    pub(crate) fn into_response(self, search_id: String) -> AsyncSearchResponse {
++        AsyncSearchResponse {
++            id: Some(search_id),
++            is_partial: self.is_partial,
++            is_running: self.is_running,
++            start_time_in_millis: self.start_time_in_millis,
++            expiration_time_in_millis: self.expires_at_in_millis,
++            completion_time_in_millis: self.completion_time_in_millis,
++            response: self.response.unwrap_or_else(empty_search_response),
++        }
++    }
++}
++
++/// Milliseconds, saturating rather than wrapping on a duration no clock will produce.
++pub(crate) fn duration_as_millis(duration: Duration) -> u64 {
++    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
++}
++
++/// A shared handle to one node's registry.
++pub(crate) type SharedAsyncSearchRegistry = Arc<AsyncSearchRegistry>;
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/async_search/search_id.rs b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/search_id.rs
+new file mode 100644
+index 00000000..51630c2f
+--- /dev/null
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/async_search/search_id.rs
+@@ -0,0 +1,79 @@
++// Copyright 2021-Present Datadog, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! The identifier a client polls with.
++//!
++//! A newtype rather than a `String`, because an identifier arriving from the wire and one this
++//! node issued are different things and only one of them may be used as a registry key. Parsing
++//! at the boundary is what keeps that distinction: past `FromStr`, every value is one this node
++//! could have issued.
++
++use std::fmt;
++use std::str::FromStr;
++
++use ulid::Ulid;
++
++/// The prefix every identifier this node issues carries.
++///
++/// Not a secret and not a checksum: it exists so that a value this node could not have issued is
++/// rejected before it is used to look anything up. Without it the fetch endpoint answers "not
++/// found" for arbitrary input, which is the same answer it gives for an identifier that has
++/// expired - and a caller could then walk the space to learn which identifiers a node has seen.
++const ASYNC_SEARCH_ID_PREFIX: &str = "qw-async-";
++
++/// An async search identifier issued by this node.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub(crate) struct AsyncSearchId(String);
++
++impl AsyncSearchId {
++    /// Issues a fresh identifier.
++    ///
++    /// ULID rather than a counter: identifiers are handed to clients, and a counter would tell
++    /// every client how many searches this node has run and let any of them address another
++    /// client's search by guessing a neighbouring value.
++    pub(crate) fn new() -> Self {
++        Self(format!("{ASYNC_SEARCH_ID_PREFIX}{}", Ulid::new()))
++    }
++
++    pub(crate) fn into_string(self) -> String {
++        self.0
++    }
++}
++
++impl fmt::Display for AsyncSearchId {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        formatter.write_str(&self.0)
++    }
++}
++
++/// Why a value from the wire is not an identifier this node issued.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct InvalidAsyncSearchId;
++
++impl FromStr for AsyncSearchId {
++    type Err = InvalidAsyncSearchId;
++
++    fn from_str(candidate: &str) -> Result<Self, Self::Err> {
++        let Some(suffix) = candidate.strip_prefix(ASYNC_SEARCH_ID_PREFIX) else {
++            return Err(InvalidAsyncSearchId);
++        };
++        // The suffix is parsed, not merely measured. A same-length string of arbitrary bytes is
++        // not something this node ever issued, and accepting it would put attacker-chosen text
++        // into log lines and error bodies that quote the identifier back.
++        if Ulid::from_string(suffix).is_err() {
++            return Err(InvalidAsyncSearchId);
++        }
++        Ok(Self(candidate.to_string()))
++    }
++}
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/filter.rs b/quickwit/quickwit-serve/src/elasticsearch_api/filter.rs
+index 79b990d7..a861c6d1 100644
+--- a/quickwit/quickwit-serve/src/elasticsearch_api/filter.rs
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/filter.rs
+@@ -231,6 +231,41 @@ pub(crate) fn elastic_index_search_filter()
+         .and(json_or_empty())
+ }
+ 
++#[utoipa::path(post, tag = "Search", path = "/{index}/_async_search")]
++pub(crate) fn elastic_index_async_search_filter()
++-> impl Filter<Extract = (Vec<String>, SearchQueryParams, SearchBody), Error = Rejection> + Clone {
++    warp::path!("_elastic" / String / "_async_search")
++        .and_then(extract_index_id_patterns)
++        .and(warp::post())
++        .and(warp::query())
++        .and(json_or_empty())
++}
++
++/// The status route is declared before the fetch route on purpose: `status/{id}` and `{id}` are
++/// the same shape to a path matcher, and a fetch filter placed first swallows every status
++/// request as a fetch for an identifier that happens to read `status`.
++#[utoipa::path(get, tag = "Search", path = "/_async_search/status/{id}")]
++pub(crate) fn elastic_async_search_status_filter()
++-> impl Filter<Extract = (String, SearchQueryParams), Error = Rejection> + Clone {
++    warp::path!("_elastic" / "_async_search" / "status" / String)
++        .and(warp::get())
++        .and(warp::query())
++}
++
++#[utoipa::path(get, tag = "Search", path = "/_async_search/{id}")]
++pub(crate) fn elastic_get_async_search_filter()
++-> impl Filter<Extract = (String, SearchQueryParams), Error = Rejection> + Clone {
++    warp::path!("_elastic" / "_async_search" / String)
++        .and(warp::get())
++        .and(warp::query())
++}
++
++#[utoipa::path(delete, tag = "Search", path = "/_async_search/{id}")]
++pub(crate) fn elastic_delete_async_search_filter()
++-> impl Filter<Extract = (String,), Error = Rejection> + Clone {
++    warp::path!("_elastic" / "_async_search" / String).and(warp::delete())
++}
++
+ #[utoipa::path(post, tag = "Search", path = "/_msearch")]
+ pub(crate) fn elastic_multi_search_filter()
+ -> impl Filter<Extract = (Bytes, MultiSearchQueryParams), Error = Rejection> + Clone {
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/mod.rs b/quickwit/quickwit-serve/src/elasticsearch_api/mod.rs
+index c3390134..6f53732b 100644
+--- a/quickwit/quickwit-serve/src/elasticsearch_api/mod.rs
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/mod.rs
+@@ -12,6 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++mod async_search;
+ mod bulk;
+ mod bulk_v2;
+ mod filter;
+@@ -20,6 +21,7 @@ pub(crate) mod rest_handler;
+ 
+ use std::sync::Arc;
+ 
++use async_search::{AsyncSearchRegistry, SharedAsyncSearchRegistry};
+ use bulk::{es_compat_bulk_handler, es_compat_index_bulk_handler};
+ pub use filter::ElasticCompatibleApi;
+ use quickwit_cluster::Cluster;
+@@ -29,6 +31,11 @@ use quickwit_ingest::IngestServiceClient;
+ use quickwit_proto::ingest::router::IngestRouterServiceClient;
+ use quickwit_proto::metastore::MetastoreServiceClient;
+ use quickwit_search::SearchService;
++use rest_handler::{
++    es_compat_async_search_status_handler, es_compat_cluster_health_handler,
++    es_compat_delete_async_search_handler, es_compat_get_async_search_handler,
++    es_compat_index_async_search_handler, es_compat_nodes_handler, es_compat_search_shards_handler,
++};
+ pub use rest_handler::{
+     es_compat_cat_indices_handler, es_compat_cluster_info_handler, es_compat_delete_index_handler,
+     es_compat_delete_scroll_handler, es_compat_index_cat_indices_handler,
+@@ -37,9 +44,6 @@ pub use rest_handler::{
+     es_compat_index_stats_handler, es_compat_resolve_index_handler, es_compat_scroll_handler,
+     es_compat_search_handler, es_compat_stats_handler,
+ };
+-use rest_handler::{
+-    es_compat_cluster_health_handler, es_compat_nodes_handler, es_compat_search_shards_handler,
+-};
+ use serde::{Deserialize, Serialize};
+ use warp::hyper::StatusCode;
+ use warp::{Filter, Rejection};
+@@ -69,6 +73,10 @@ pub fn elastic_api_handlers(
+     enable_ingest_v2: bool,
+ ) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
+     let ingest_content_length_limit = node_config.ingest_api_config.content_length_limit;
++    // One registry per node, built here because this is the only place every async search
++    // endpoint can be handed the same one. Two registries would make an identifier issued by the
++    // submit route unfetchable on the fetch route.
++    let async_search_registry: SharedAsyncSearchRegistry = Arc::new(AsyncSearchRegistry::new());
+     es_compat_cluster_info_handler(node_config.clone(), BuildInfo::get())
+         .or(es_compat_nodes_handler(node_config.clone()))
+         .or(es_compat_search_handler(search_service.clone()))
+@@ -89,6 +97,19 @@ pub fn elastic_api_handlers(
+         ))
+         .or(es_compat_index_search_handler(search_service.clone()))
+         .or(es_compat_index_count_handler(search_service.clone()))
++        .or(es_compat_index_async_search_handler(
++            search_service.clone(),
++            async_search_registry.clone(),
++        ))
++        .boxed()
++        // Status before fetch: the two routes are the same shape to the matcher.
++        .or(es_compat_async_search_status_handler(
++            async_search_registry.clone(),
++        ))
++        .or(es_compat_get_async_search_handler(
++            async_search_registry.clone(),
++        ))
++        .or(es_compat_delete_async_search_handler(async_search_registry))
+         .or(es_compat_scroll_handler(search_service.clone()))
+         .or(es_compat_delete_scroll_handler())
+         .or(es_compat_index_multi_search_handler(search_service.clone()))
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/model/async_search.rs b/quickwit/quickwit-serve/src/elasticsearch_api/model/async_search.rs
+new file mode 100644
+index 00000000..81851b95
+--- /dev/null
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/model/async_search.rs
+@@ -0,0 +1,136 @@
++// Copyright 2021-Present Datadog, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! Wire types for the async search API.
++//!
++//! The envelope below is what every async search endpoint answers with. It describes a search
++//! rather than carrying one: a client reads `is_running` to decide whether to poll again, and
++//! `is_partial` to decide whether what it is holding is the whole answer. The two are
++//! independent, which is the part that is easy to get wrong - see `is_partial`'s own docs.
++
++use std::time::Duration;
++
++use serde::{Deserialize, Serialize};
++use serde_json::Value as JsonValue;
++
++use super::ElasticsearchResponse;
++
++/// How long a submit waits for the search before answering with an identifier instead.
++pub const DEFAULT_WAIT_FOR_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
++
++/// The longest a client may make a request wait for its search.
++///
++/// `wait_for_completion_timeout` decides how long a connection is held, so without a ceiling a
++/// client can pin one connection per submit for as long as it likes - and the whole point of
++/// this API is that it does not need to. Past this, the answer comes back with an identifier.
++pub const MAX_WAIT_FOR_COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
++
++/// How long past now a kept search stays fetchable when the client does not say.
++pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(5 * 24 * 60 * 60);
++
++/// The longest a client may ask this gateway to keep a search.
++///
++/// A ceiling rather than a preference: `keep_alive` is attacker-controlled, and without one a
++/// single submit can pin a result until the process restarts.
++pub const MAX_KEEP_ALIVE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
++
++/// How many searches one node will hold at once, running or merely fetchable.
++///
++/// Every client may submit and none is obliged to come back for the result, so without a ceiling
++/// the only bound on this node's memory is how fast callers can POST. The number is far above
++/// what a dashboard or an alerting rule produces, and overflow refuses rather than evicts: see
++/// `AsyncSearchRegistry::register`.
++pub const MAX_KEPT_SEARCHES: usize = 100;
++
++/// The shortest a client may ask this gateway to keep a search.
++///
++/// A search kept for less time than it takes to round-trip a fetch is expired before the client
++/// that submitted it can read it, which reads to that client as data loss rather than as the
++/// expiry it asked for.
++pub const MIN_KEEP_ALIVE: Duration = Duration::from_secs(1);
++
++/// The envelope every async search endpoint answers with.
++#[derive(Debug, Serialize, Deserialize, PartialEq)]
++pub struct AsyncSearchResponse {
++    /// The identifier to poll with.
++    ///
++    /// Absent exactly when the search finished inside the submit's budget and the client did not
++    /// ask for the result to be kept: there is then nothing to poll, because the client is
++    /// already holding the whole answer.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub id: Option<String>,
++
++    /// Whether the results are less than the query asked for.
++    ///
++    /// NOT the negation of `is_running`. A search that has finished reading everything it could
++    /// reach, having failed to reach part of it, is `is_running: false` and `is_partial: true`
++    /// together: it is over, and what it produced is still not the whole answer.
++    pub is_partial: bool,
++
++    /// Whether the search is still going.
++    pub is_running: bool,
++
++    /// When the search was submitted, in milliseconds since the epoch.
++    pub start_time_in_millis: u64,
++
++    /// When the search stops being fetchable, in milliseconds since the epoch.
++    pub expiration_time_in_millis: u64,
++
++    /// When the search finished, in milliseconds since the epoch. Absent while it runs.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub completion_time_in_millis: Option<u64>,
++
++    /// The search itself, in the shape the synchronous endpoint answers with.
++    ///
++    /// Carried verbatim as it was produced, rather than re-derived: the envelope's job is to say
++    /// *about* a search, and re-deriving its body here would be a second place for the two
++    /// endpoints' answers to drift apart.
++    ///
++    /// Empty rather than absent while the search runs: a client decoding the envelope should not
++    /// have to special-case the field's existence to find out there are no hits yet.
++    pub response: JsonValue,
++}
++
++/// The same envelope without the results.
++///
++/// A client polling to find out *whether* to fetch should not have to carry the hits across the
++/// wire on every poll to learn that the search is still running.
++#[derive(Debug, Serialize, Deserialize, PartialEq)]
++pub struct AsyncSearchStatusResponse {
++    pub id: String,
++    pub is_partial: bool,
++    pub is_running: bool,
++    pub start_time_in_millis: u64,
++    pub expiration_time_in_millis: u64,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub completion_time_in_millis: Option<u64>,
++    /// The status code the search answered with, once it has finished.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub completion_status: Option<u16>,
++}
++
++/// The body a still-running search carries: the shape of a search answer, with nothing in it.
++///
++/// Built from the synchronous response type rather than hand-written, so a client parsing the
++/// running case with the same decoder it uses for the finished case does not need two decoders.
++pub fn empty_search_response() -> JsonValue {
++    serde_json::to_value(ElasticsearchResponse::default())
++        .expect("an empty search response is serializable")
++}
++
++/// The answer to a delete.
++#[derive(Debug, Serialize, Deserialize, PartialEq)]
++pub struct AsyncSearchDeleteResponse {
++    pub acknowledged: bool,
++}
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/model/error.rs b/quickwit/quickwit-serve/src/elasticsearch_api/model/error.rs
+index c11807fb..b9c5cf71 100644
+--- a/quickwit/quickwit-serve/src/elasticsearch_api/model/error.rs
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/model/error.rs
+@@ -151,6 +151,8 @@ pub enum ElasticException {
+     // This is an exception proper to Quickwit.
+     #[serde(rename = "rate_limited_exception")]
+     RateLimited,
++    #[serde(rename = "resource_not_found_exception")]
++    ResourceNotFound,
+     // This is an exception proper to Quickwit.
+     #[serde(rename = "source_not_found_exception")]
+     SourceNotFound,
+@@ -167,6 +169,7 @@ impl ElasticException {
+             Self::RateLimited => "rate_limited_exception",
+             Self::IllegalArgument => "illegal_argument_exception",
+             Self::IndexNotFound => "index_not_found_exception",
++            Self::ResourceNotFound => "resource_not_found_exception",
+             Self::SourceNotFound => "source_not_found_exception",
+             Self::Timeout => "timeout_exception",
+         }
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/model/mod.rs b/quickwit/quickwit-serve/src/elasticsearch_api/model/mod.rs
+index f64af3e5..d1a92fbb 100644
+--- a/quickwit/quickwit-serve/src/elasticsearch_api/model/mod.rs
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/model/mod.rs
+@@ -12,6 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++mod async_search;
+ mod bulk_body;
+ mod bulk_query_params;
+ mod cat_indices;
+@@ -26,6 +27,11 @@ mod search_query_params;
+ mod search_response;
+ mod stats;
+ 
++pub use async_search::{
++    AsyncSearchDeleteResponse, AsyncSearchResponse, AsyncSearchStatusResponse, DEFAULT_KEEP_ALIVE,
++    DEFAULT_WAIT_FOR_COMPLETION_TIMEOUT, MAX_KEEP_ALIVE, MAX_KEPT_SEARCHES,
++    MAX_WAIT_FOR_COMPLETION_TIMEOUT, MIN_KEEP_ALIVE, empty_search_response,
++};
+ pub use bulk_body::BulkAction;
+ pub use bulk_query_params::ElasticBulkOptions;
+ pub use cat_indices::{
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/model/search_query_params.rs b/quickwit/quickwit-serve/src/elasticsearch_api/model/search_query_params.rs
+index 32f3c9ad..d1e8a720 100644
+--- a/quickwit/quickwit-serve/src/elasticsearch_api/model/search_query_params.rs
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/model/search_query_params.rs
+@@ -29,6 +29,15 @@ use crate::simple_list::{from_simple_list, to_simple_list};
+ #[derive(Default, Debug, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct SearchQueryParams {
++    /// How long a submit waits for the search before answering with an identifier instead.
++    ///
++    /// Only meaningful on the async search endpoints; the synchronous ones ignore it, because a
++    /// synchronous search has no identifier to fall back to.
++    pub wait_for_completion_timeout: Option<String>,
++    /// How long past now a kept async search stays fetchable.
++    pub keep_alive: Option<String>,
++    /// Whether to keep the result of an async search that finished inside the budget.
++    pub keep_on_completion: Option<bool>,
+     #[serde(serialize_with = "to_simple_list")]
+     #[serde(deserialize_with = "from_simple_list")]
+     #[serde(default)]
+diff --git a/quickwit/quickwit-serve/src/elasticsearch_api/rest_handler.rs b/quickwit/quickwit-serve/src/elasticsearch_api/rest_handler.rs
+index 657668b5..41b70da0 100644
+--- a/quickwit/quickwit-serve/src/elasticsearch_api/rest_handler.rs
++++ b/quickwit/quickwit-serve/src/elasticsearch_api/rest_handler.rs
+@@ -44,15 +44,20 @@ use warp::hyper::StatusCode;
+ use warp::reply::with_status;
+ use warp::{Filter, Rejection};
+ 
++use super::async_search::{
++    SharedAsyncSearchRegistry, es_compat_async_search, es_compat_async_search_status,
++    es_compat_delete_async_search, es_compat_get_async_search,
++};
+ use super::filter::{
+-    elastic_aliases_filter, elastic_cat_indices_filter, elastic_cluster_health_filter,
+-    elastic_cluster_info_filter, elastic_delete_index_filter, elastic_delete_scroll_filter,
+-    elastic_field_capabilities_filter, elastic_index_cat_indices_filter,
+-    elastic_index_count_filter, elastic_index_field_capabilities_filter,
+-    elastic_index_mapping_filter, elastic_index_search_filter, elastic_index_stats_filter,
+-    elastic_multi_search_filter, elastic_nodes_filter, elastic_resolve_index_filter,
+-    elastic_scroll_filter, elastic_search_shards_filter, elastic_stats_filter,
+-    elasticsearch_filter,
++    elastic_aliases_filter, elastic_async_search_status_filter, elastic_cat_indices_filter,
++    elastic_cluster_health_filter, elastic_cluster_info_filter, elastic_delete_async_search_filter,
++    elastic_delete_index_filter, elastic_delete_scroll_filter, elastic_field_capabilities_filter,
++    elastic_get_async_search_filter, elastic_index_async_search_filter,
++    elastic_index_cat_indices_filter, elastic_index_count_filter,
++    elastic_index_field_capabilities_filter, elastic_index_mapping_filter,
++    elastic_index_search_filter, elastic_index_stats_filter, elastic_multi_search_filter,
++    elastic_nodes_filter, elastic_resolve_index_filter, elastic_scroll_filter,
++    elastic_search_shards_filter, elastic_stats_filter, elasticsearch_filter,
+ };
+ use super::model::{
+     CatIndexQueryParams, DeleteQueryParams, ElasticsearchCatIndexResponse, ElasticsearchError,
+@@ -409,6 +414,52 @@ pub fn es_compat_index_search_handler(
+         .boxed()
+ }
+ 
++/// POST _elastic/{index}/_async_search
++pub fn es_compat_index_async_search_handler(
++    search_service: Arc<dyn SearchService>,
++    search_registry: SharedAsyncSearchRegistry,
++) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
++    elastic_index_async_search_filter()
++        .and(with_arg(search_service))
++        .and(with_arg(search_registry))
++        .then(es_compat_async_search)
++        .map(|result| make_elastic_api_response(result, BodyFormat::default()))
++        .boxed()
++}
++
++/// GET _elastic/_async_search/{id}
++pub fn es_compat_get_async_search_handler(
++    search_registry: SharedAsyncSearchRegistry,
++) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
++    elastic_get_async_search_filter()
++        .and(with_arg(search_registry))
++        .then(es_compat_get_async_search)
++        .map(|result| make_elastic_api_response(result, BodyFormat::default()))
++        .boxed()
++}
++
++/// GET _elastic/_async_search/status/{id}
++pub fn es_compat_async_search_status_handler(
++    search_registry: SharedAsyncSearchRegistry,
++) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
++    elastic_async_search_status_filter()
++        .and(with_arg(search_registry))
++        .then(es_compat_async_search_status)
++        .map(|result| make_elastic_api_response(result, BodyFormat::default()))
++        .boxed()
++}
++
++/// DELETE _elastic/_async_search/{id}
++pub fn es_compat_delete_async_search_handler(
++    search_registry: SharedAsyncSearchRegistry,
++) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
++    elastic_delete_async_search_filter()
++        .and(with_arg(search_registry))
++        .then(es_compat_delete_async_search)
++        .map(|result| make_elastic_api_response(result, BodyFormat::default()))
++        .boxed()
++}
++
+ /// GET or POST _elastic/{index}/_count
+ pub fn es_compat_index_count_handler(
+     search_service: Arc<dyn SearchService>,

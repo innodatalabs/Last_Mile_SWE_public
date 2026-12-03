@@ -1,0 +1,3253 @@
+[?2004hroot@f2feb26278f8:/app# cd /app && git log --oneline | head -3 && ls src/sinks/file/ && wc -l src/sinks/file/*.rs src/internal_events/file.rs && cat src/sinks/fiile/mod.rs | head -500
+[?2004l7fdabce base 5ea3b63dad
+bytes_path.rs  mod.rs
+   39 src/sinks/file/bytes_path.rs
+ 1456 src/sinks/file/mod.rs
+  752 src/internal_events/file.rs
+ 2247 total
+use std::{
+    convert::TryFrom,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use async_compression::tokio::write::{GzipEncoder, ZstdEncoder};
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use futures::{
+    FutureExt, future,
+    stream::{BoxStream, StreamExt},
+};
+use serde_with::serde_as;
+use tokio::{
+    fs::{self, File},
+    io::AsyncWriteExt,
+};
+use tokio_util::{codec::Encoder as _, time::delay_queue::Expired};
+use vector_lib::{
+    EstimatedJsonEncodedSizeOf, TimeZone,
+    codecs::{
+        TextSerializerConfig,
+        encoding::{Framer, FramingConfig},
+    },
+    configurable::configurable_component,
+    internal_event::{CountByteSize, EventsSent, InternalEventHandle as _, Output, Registered},
+};
+
+use crate::{
+    codecs::{Encoder, EncodingConfigWithFraming, SinkType, Transformer},
+    config::{
+        AcknowledgementsConfig, GenerateConfig, Input, SinkConfig, SinkContext, ValidatedSink,
+    },
+    event::{Event, EventStatus, Finalizable},
+    expiring_hash_map::ExpiringHashMap,
+    internal_events::{
+        FileBytesSent, FileInternalMetricsConfig, FileIoError, FileOpen,
+        FilePathOutsideBaseDirError, TemplateRenderingError,
+    },
+    sinks::util::{
+        StreamSink,
+        path_confinement::{ConfineError, PathConfinement},
+        timezone_to_offset,
+    },
+    template::{ConfinementConfig, UnconfinedTemplate},
+};
+
+mod bytes_path;
+
+use bytes_path::BytesPath;
+
+/// Configuration for the `file` sink.
+#[serde_as]
+#[configurable_component(sink("file", "Output observability events into files."))]
+#[derive(Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct FileSinkConfig {
+    /// File path to write events to.
+    ///
+    /// Compression format extension must be explicit.
+    #[configurable(metadata(docs::examples = "/var/log/vector/vector-%Y-%m-%d.log"))]
+    #[configurable(metadata(
+        docs::examples = "/tmp/application-{{ application_id }}-%Y-%m-%d.log"
+    ))]
+    #[configurable(metadata(docs::examples = "/tmp/vector-%Y-%m-%d.log.zst"))]
+    #[configurable(metadata(
+        docs::warnings = "Rendered paths are confined to `base_dir` (derived from the literal prefix of `path` when unset). See the `base_dir` option."
+    ))]
+    pub path: UnconfinedTemplate,
+
+    /// Directory under which all rendered `path` values must resolve.
+    ///
+    /// When `path` contains event-field references (`{{ field }}`), Vector
+    /// confines every rendered path to this directory. If unset, the base
+    /// directory is derived from the literal prefix of `path` (the portion
+    /// before the first `{{` or `%`). Configuration fails if `path`
+    /// references event fields and no non-root base directory can be
+    /// derived.
+    #[configurable(metadata(docs::examples = "/var/log/vector"))]
+    #[serde(default)]
+    pub base_dir: Option<PathBuf>,
+
+    #[serde(flatten)]
+    pub confinement: ConfinementConfig,
+
+    /// The amount of time that a file can be idle and stay open.
+    ///
+    /// After not receiving any events in this amount of time, the file is flushed and closed.
+    #[serde(default = "default_idle_timeout")]
+    #[serde_as(as = "serde_with::DurationSeconds<u64>")]
+    #[serde(rename = "idle_timeout_secs")]
+    #[configurable(metadata(docs::examples = 600))]
+    #[configurable(metadata(docs::human_name = "Idle Timeout"))]
+    pub idle_timeout: Duration,
+
+    #[serde(flatten)]
+    pub encoding: EncodingConfigWithFraming,
+
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub compression: Compression,
+
+    #[serde(
+        default,
+        deserialize_with = "crate::serde::bool_or_struct",
+        skip_serializing_if = "crate::serde::is_default"
+    )]
+    pub acknowledgements: AcknowledgementsConfig,
+
+    #[serde(default)]
+    pub timezone: Option<TimeZone>,
+
+    #[serde(default)]
+    pub internal_metrics: FileInternalMetricsConfig,
+
+    #[serde(default)]
+    pub truncate: FileTruncateConfig,
+}
+
+/// Configuration for truncating files.
+#[configurable_component]
+#[derive(Clone, Debug, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FileTruncateConfig {
+    /// If this is set, files will be truncated after being closed for a set amount of seconds.
+    #[serde(default)]
+    pub after_close_time_secs: Option<NonZeroU64>,
+    /// If this is set, files will be truncated after set amount of seconds of no modifications.
+    #[serde(default)]
+    pub after_modified_time_secs: Option<NonZeroU64>,
+    /// If this is set, files will be truncated after set amount of seconds regardless of the state.
+    #[serde(default)]
+    pub after_secs: Option<NonZeroU64>,
+}
+
+impl GenerateConfig for FileSinkConfig {
+    fn generate_config() -> serde_json::Value {
+        serde_json::to_value(Self {
+            path: UnconfinedTemplate::try_from("/tmp/vector-%Y-%m-%d.log").unwrap(),
+            idle_timeout: default_idle_timeout(),
+            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
+            compression: Default::default(),
+            acknowledgements: Default::default(),
+            timezone: Default::default(),
+            internal_metrics: Default::default(),
+            truncate: Default::default(),
+            base_dir: None,
+            confinement: ConfinementConfig::default(),
+        })
+        .unwrap()
+    }
+}
+
+const fn default_idle_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// Compression configuration.
+// TODO: Why doesn't this already use `crate::sinks::util::Compression`
+// `crate::sinks::util::Compression` doesn't support zstd yet
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Compression {
+    /// [Gzip][gzip] compression.
+    ///
+    /// [gzip]: https://www.gzip.org/
+    Gzip,
+
+    /// [Zstandard][zstd] compression.
+    ///
+    /// [zstd]: https://facebook.github.io/zstd/
+    Zstd,
+
+    /// No compression.
+    #[default]
+    None,
+}
+
+struct OutFile {
+    created_at: Instant,
+    inner: OutFileInner,
+}
+
+enum OutFileInner {
+    Regular(File),
+    Gzip(GzipEncoder<File>),
+    Zstd(ZstdEncoder<File>),
+}
+
+impl OutFile {
+    fn new(file: File, compression: Compression) -> Self {
+        Self {
+            created_at: Instant::now(),
+            inner: match compression {
+                Compression::None => OutFileInner::Regular(file),
+                Compression::Gzip => OutFileInner::Gzip(GzipEncoder::new(file)),
+                Compression::Zstd => OutFileInner::Zstd(ZstdEncoder::new(file)),
+            },
+        }
+    }
+
+    async fn sync_all(&mut self) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.sync_all().await,
+            OutFileInner::Gzip(gzip) => gzip.get_mut().sync_all().await,
+            OutFileInner::Zstd(zstd) => zstd.get_mut().sync_all().await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.shutdown().await,
+            OutFileInner::Gzip(gzip) => gzip.shutdown().await,
+            OutFileInner::Zstd(zstd) => zstd.shutdown().await,
+        }
+    }
+
+    async fn write_all(&mut self, src: &[u8]) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.write_all(src).await,
+            OutFileInner::Gzip(gzip) => gzip.write_all(src).await,
+            OutFileInner::Zstd(zstd) => zstd.write_all(src).await,
+        }
+    }
+
+    const fn created_at(&self) -> Instant {
+        self.created_at
+    }
+
+    /// Shutdowns by flushing data, writing headers, and syncing all of that
+    /// data and metadata to the filesystem.
+    async fn close(&mut self) -> Result<(), std::io::Error> {
+        self.shutdown().await?;
+        self.sync_all().await
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "file")]
+impl SinkConfig for FileSinkConfig {
+    fn confinement_config(&self) -> Option<&crate::template::ConfinementConfig> {
+        Some(&self.confinement)
+    }
+
+    fn input(&self) -> Input {
+        Input::new(self.encoding.config().1.input_type())
+    }
+
+    fn acknowledgements(&self) -> &AcknowledgementsConfig {
+        &self.acknowledgements
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidatedFileSink {
+    transformer: Transformer,
+}
+
+#[async_trait::async_trait]
+impl ValidatedSink for FileSinkConfig {
+    type Validated = ValidatedFileSink;
+
+    fn validate(&self) -> crate::Result<ValidatedFileSink> {
+        self.encoding.validate()?;
+        let transformer = self.encoding.transformer();
+
+        // Pure path-confinement checks. `PathConfinement` itself is not
+        // retained (it is not `Clone`), so `build` reconstructs it from the
+        // same inputs; running the checks here lets `vector validate
+        // --no-environment` catch invalid routing paths and relative
+        // `base_dir`s.
+        if let Some(base) = self.base_dir.as_ref()
+            && base.is_relative()
+        {
+            return Err(Box::new(
+                crate::sinks::util::path_confinement::BuildError::BaseNotAbsolute {
+                    path: base.clone(),
+                },
+            ));
+        }
+        if !self
+            .confinement
+            .dangerously_allow_unconfined_template_resolution
+        {
+            PathConfinement::for_template(&self.path, self.base_dir.as_deref())
+                .map_err(Box::new)?;
+        }
+
+        Ok(ValidatedFileSink { transformer })
+    }
+
+    async fn build(
+        &self,
+        validated: &ValidatedFileSink,
+        cx: SinkContext,
+    ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
+        let sink = FileSink::from_validated(self, validated, cx)?;
+        Ok((
+            super::VectorSink::from_event_streamsink(sink),
+            future::ok(()).boxed(),
+        ))
+    }
+}
+
+pub struct FileSink {
+    path: UnconfinedTemplate,
+    transformer: Transformer,
+    encoder: Encoder<Framer>,
+    idle_timeout: Duration,
+    files: ExpiringHashMap<Bytes, OutFile>,
+    compression: Compression,
+    events_sent: Registered<EventsSent>,
+    include_file_metric_tag: bool,
+    truncation_config: FileTruncateConfig,
+    confinement: Option<PathConfinement>,
+}
+
+impl FileSink {
+    pub fn new(config: &FileSinkConfig, cx: SinkContext) -> crate::Result<Self> {
+        let validated = config.validate()?;
+        Self::from_validated(config, &validated, cx)
+    }
+
+    /// Constructs the sink from the validated state, performing only the
+    /// environment-dependent (non-`validate`) work: timezone offset resolution
+    /// and path confinement construction.
+    fn from_validated(
+        config: &FileSinkConfig,
+        validated: &ValidatedFileSink,
+        cx: SinkContext,
+    ) -> crate::Result<Self> {
+        let offset = config
+            .timezone
+            .or(cx.globals.timezone)
+            .and_then(timezone_to_offset);
+
+        // Config validation runs regardless of the opt-out: a relative
+        // `base_dir` is a syntactic error, not a confinement decision.
+        if let Some(base) = config.base_dir.as_ref()
+            && base.is_relative()
+        {
+            return Err(Box::new(
+                crate::sinks::util::path_confinement::BuildError::BaseNotAbsolute {
+                    path: base.clone(),
+                },
+            ));
+        }
+
+        let confinement = if config
+            .confinement
+            .dangerously_allow_unconfined_template_resolution
+        {
+            ConfinementConfig::warn_unconfined_template("sink", "file", "path");
+            None
+        } else {
+            PathConfinement::for_template(&config.path, config.base_dir.as_deref())
+                .map_err(Box::new)?
+        };
+
+        let (framer, serializer) = config.encoding.build(SinkType::StreamBased)?;
+        let encoder = Encoder::<Framer>::new(framer, serializer);
+
+        Ok(Self {
+            path: config.path.clone().with_tz_offset(offset),
+            transformer: validated.transformer.clone(),
+            encoder,
+            idle_timeout: config.idle_timeout,
+            files: ExpiringHashMap::default(),
+            compression: config.compression,
+            events_sent: register!(EventsSent::from(Output(None))),
+            include_file_metric_tag: config.internal_metrics.include_file_tag,
+            truncation_config: config.truncate.clone(),
+            confinement,
+        })
+    }
+
+    /// Uses pass the `event` to `self.path` template to obtain the file path
+    /// to store the event as.
+    fn partition_event(&mut self, event: &Event) -> Option<bytes::Bytes> {
+        let bytes = match self.path.render(event) {
+            Ok(b) => b,
+            Err(error) => {
+                emit!(TemplateRenderingError {
+                    error,
+                    field: Some("path"),
+                    drop_event: true,
+                });
+                return None;
+            }
+        };
+
+        if let Some(confinement) = self.confinement.as_ref() {
+            let rendered_path = bytes_to_path(&bytes);
+            match confinement.confine(&rendered_path) {
+                Ok(normalized) => Some(path_to_bytes(&normalized)),
+                Err(error) => {
+                    emit!(FilePathOutsideBaseDirError {
+                        path: &rendered_path,
+                        base_dir: confinement.base_dir(),
+                        error,
+                    });
+                    None
+                }
+            }
+        } else {
+            Some(bytes)
+        }
+    }
+
+    fn deadline_at(&self) -> Instant {
+        Instant::now()
+            .checked_add(self.idle_timeout)
+            .expect("unable to compute next deadline")
+    }
+
+    async fn run(&mut self, mut input: BoxStream<'_, Event>) -> crate::Result<()> {
+        loop {
+            tokio::select! {
+                event = input.next() => {
+                    match event {
+                        Some(event) => self.process_event(event).await,
+                        None => {
+                            // If we got `None` - terminate the processing.
+                            debug!(message = "Receiver exhausted, terminating the processing loop.");
+
+                            // Close all the open files.
+                            debug!(message = "Closing all the open files.");
+                            for (path, file) in self.files.iter_mut() {
+                                if let Err(error) = file.close().await {
+                                    emit!(FileIoError {
+                                        error,
+                                        code: "failed_closing_file",
+                                        message: "Failed to close file.",
+                                        path,
+                                        dropped_events: 0,
+                                    });
+                                } else{
+                                    trace!(message = "Successfully closed file.", path = ?path);
+                                }
+                            }
+
+                            emit!(FileOpen {
+                                count: 0
+                            });
+
+                            break;
+                        }
+                    }
+                }
+                result = self.files.next_expired(), if !self.files.is_empty() => {
+                    match result {
+                        // We do not poll map when it's empty, so we should
+                        // never reach this branch.
+                        None => unreachable!(),
+                        Some((expired_file, path)) => {
+                            // We got an expired file. All we really want is to
+                            // flush and close it.
+                            self.close_file(expired_file, path).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn process_event(&mut self, mut event: Event) {
+        let path = match self.partition_event(&event) {
+            Some(path) => path,
+            None => {
+                // We weren't able to find the path to use for the
+                // file.
+                // The error is already handled at `partition_event`, so
+                // here we just skip the event.
+                event.metadata().update_status(EventStatus::Errored);
+                return;
+            }
+        };
+
+        let next_deadline = self.deadline_at();
+        trace!(message = "Computed next deadline.", next_deadline = ?next_deadline, path = ?path);
+
+        let bytes_path = BytesPath::new(path.clone());
+        let truncate = self.should_truncate(&bytes_path, &path).await;
+        let file = if !truncate && let Some(file) = self.files.reset_at(&path, next_deadline) {
+            trace!(message = "Working with an already opened file.", path = ?path);
+            file
+        } else {
+            trace!(message = "Opening new file.", ?path);
+            let file = match open_file(bytes_path, truncate, self.confinement.as_mut()).await {
+                Ok(file) => file,
+                Err(OpenError::Io(error)) => {
+                    // We couldn't open the file for this event.
+                    // Maybe other events will work though! Just log
+                    // the error and skip this event.
+                    emit!(FileIoError {
+                        code: "failed_opening_file",
+[?2004hroot@f2feb26278f8:/app# clear && grep -n 'mod tests' src/sinks/file/mod.rs && sed -n 138,255p src/sinks/file/mod.rs
+[?2004l[H[J[3J789:mod tests {
+    fn generate_config() -> serde_json::Value {
+        serde_json::to_value(Self {
+            path: UnconfinedTemplate::try_from("/tmp/vector-%Y-%m-%d.log").unwrap(),
+            idle_timeout: default_idle_timeout(),
+            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
+            compression: Default::default(),
+            acknowledgements: Default::default(),
+            timezone: Default::default(),
+            internal_metrics: Default::default(),
+            truncate: Default::default(),
+            base_dir: None,
+            confinement: ConfinementConfig::default(),
+        })
+        .unwrap()
+    }
+}
+
+const fn default_idle_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// Compression configuration.
+// TODO: Why doesn't this already use `crate::sinks::util::Compression`
+// `crate::sinks::util::Compression` doesn't support zstd yet
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Compression {
+    /// [Gzip][gzip] compression.
+    ///
+    /// [gzip]: https://www.gzip.org/
+    Gzip,
+
+    /// [Zstandard][zstd] compression.
+    ///
+    /// [zstd]: https://facebook.github.io/zstd/
+    Zstd,
+
+    /// No compression.
+    #[default]
+    None,
+}
+
+struct OutFile {
+    created_at: Instant,
+    inner: OutFileInner,
+}
+
+enum OutFileInner {
+    Regular(File),
+    Gzip(GzipEncoder<File>),
+    Zstd(ZstdEncoder<File>),
+}
+
+impl OutFile {
+    fn new(file: File, compression: Compression) -> Self {
+        Self {
+            created_at: Instant::now(),
+            inner: match compression {
+                Compression::None => OutFileInner::Regular(file),
+                Compression::Gzip => OutFileInner::Gzip(GzipEncoder::new(file)),
+                Compression::Zstd => OutFileInner::Zstd(ZstdEncoder::new(file)),
+            },
+        }
+    }
+
+    async fn sync_all(&mut self) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.sync_all().await,
+            OutFileInner::Gzip(gzip) => gzip.get_mut().sync_all().await,
+            OutFileInner::Zstd(zstd) => zstd.get_mut().sync_all().await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.shutdown().await,
+            OutFileInner::Gzip(gzip) => gzip.shutdown().await,
+            OutFileInner::Zstd(zstd) => zstd.shutdown().await,
+        }
+    }
+
+    async fn write_all(&mut self, src: &[u8]) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.write_all(src).await,
+            OutFileInner::Gzip(gzip) => gzip.write_all(src).await,
+            OutFileInner::Zstd(zstd) => zstd.write_all(src).await,
+        }
+    }
+
+    const fn created_at(&self) -> Instant {
+        self.created_at
+    }
+
+    /// Shutdowns by flushing data, writing headers, and syncing all of that
+    /// data and metadata to the filesystem.
+    async fn close(&mut self) -> Result<(), std::io::Error> {
+        self.shutdown().await?;
+        self.sync_all().await
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "file")]
+impl SinkConfig for FileSinkConfig {
+    fn confinement_config(&self) -> Option<&crate::template::ConfinementConfig> {
+        Some(&self.confinement)
+    }
+
+    fn input(&self) -> Input {
+        Input::new(self.encoding.config().1.input_type())
+    }
+
+    fn acknowledgements(&self) -> &AcknowledgementsConfig {
+        &self.acknowledgements
+    }
+}
+
+[?2004hroot@f2feb26278f8:/app# grep -n 'mod tests' src/sinks/file/mod.rs; sed -n 138,300p src/sinks/file/mod.rs
+[?2004l789:mod tests {
+    fn generate_config() -> serde_json::Value {
+        serde_json::to_value(Self {
+            path: UnconfinedTemplate::try_from("/tmp/vector-%Y-%m-%d.log").unwrap(),
+            idle_timeout: default_idle_timeout(),
+            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
+            compression: Default::default(),
+            acknowledgements: Default::default(),
+            timezone: Default::default(),
+            internal_metrics: Default::default(),
+            truncate: Default::default(),
+            base_dir: None,
+            confinement: ConfinementConfig::default(),
+        })
+        .unwrap()
+    }
+}
+
+const fn default_idle_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+/// Compression configuration.
+// TODO: Why doesn't this already use `crate::sinks::util::Compression`
+// `crate::sinks::util::Compression` doesn't support zstd yet
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Compression {
+    /// [Gzip][gzip] compression.
+    ///
+    /// [gzip]: https://www.gzip.org/
+    Gzip,
+
+    /// [Zstandard][zstd] compression.
+    ///
+    /// [zstd]: https://facebook.github.io/zstd/
+    Zstd,
+
+    /// No compression.
+    #[default]
+    None,
+}
+
+struct OutFile {
+    created_at: Instant,
+    inner: OutFileInner,
+}
+
+enum OutFileInner {
+    Regular(File),
+    Gzip(GzipEncoder<File>),
+    Zstd(ZstdEncoder<File>),
+}
+
+impl OutFile {
+    fn new(file: File, compression: Compression) -> Self {
+        Self {
+            created_at: Instant::now(),
+            inner: match compression {
+                Compression::None => OutFileInner::Regular(file),
+                Compression::Gzip => OutFileInner::Gzip(GzipEncoder::new(file)),
+                Compression::Zstd => OutFileInner::Zstd(ZstdEncoder::new(file)),
+            },
+        }
+    }
+
+    async fn sync_all(&mut self) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.sync_all().await,
+            OutFileInner::Gzip(gzip) => gzip.get_mut().sync_all().await,
+            OutFileInner::Zstd(zstd) => zstd.get_mut().sync_all().await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.shutdown().await,
+            OutFileInner::Gzip(gzip) => gzip.shutdown().await,
+            OutFileInner::Zstd(zstd) => zstd.shutdown().await,
+        }
+    }
+
+    async fn write_all(&mut self, src: &[u8]) -> Result<(), std::io::Error> {
+        match &mut self.inner {
+            OutFileInner::Regular(file) => file.write_all(src).await,
+            OutFileInner::Gzip(gzip) => gzip.write_all(src).await,
+            OutFileInner::Zstd(zstd) => zstd.write_all(src).await,
+        }
+    }
+
+    const fn created_at(&self) -> Instant {
+        self.created_at
+    }
+
+    /// Shutdowns by flushing data, writing headers, and syncing all of that
+    /// data and metadata to the filesystem.
+    async fn close(&mut self) -> Result<(), std::io::Error> {
+        self.shutdown().await?;
+        self.sync_all().await
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "file")]
+impl SinkConfig for FileSinkConfig {
+    fn confinement_config(&self) -> Option<&crate::template::ConfinementConfig> {
+        Some(&self.confinement)
+    }
+
+    fn input(&self) -> Input {
+        Input::new(self.encoding.config().1.input_type())
+    }
+
+    fn acknowledgements(&self) -> &AcknowledgementsConfig {
+        &self.acknowledgements
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidatedFileSink {
+    transformer: Transformer,
+}
+
+#[async_trait::async_trait]
+impl ValidatedSink for FileSinkConfig {
+    type Validated = ValidatedFileSink;
+
+    fn validate(&self) -> crate::Result<ValidatedFileSink> {
+        self.encoding.validate()?;
+        let transformer = self.encoding.transformer();
+
+        // Pure path-confinement checks. `PathConfinement` itself is not
+        // retained (it is not `Clone`), so `build` reconstructs it from the
+        // same inputs; running the checks here lets `vector validate
+        // --no-environment` catch invalid routing paths and relative
+        // `base_dir`s.
+        if let Some(base) = self.base_dir.as_ref()
+            && base.is_relative()
+        {
+            return Err(Box::new(
+                crate::sinks::util::path_confinement::BuildError::BaseNotAbsolute {
+                    path: base.clone(),
+                },
+            ));
+        }
+        if !self
+            .confinement
+            .dangerously_allow_unconfined_template_resolution
+        {
+            PathConfinement::for_template(&self.path, self.base_dir.as_deref())
+                .map_err(Box::new)?;
+        }
+
+        Ok(ValidatedFileSink { transformer })
+    }
+
+    async fn build(
+        &self,
+        validated: &ValidatedFileSink,
+        cx: SinkContext,
+    ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
+        let sink = FileSink::from_validated(self, validated, cx)?;
+        Ok((
+[?2004hroot@f2feb26278f8:/app# sed -n 300,420p src/sinks/file/mod.rs
+[?2004l        Ok((
+            super::VectorSink::from_event_streamsink(sink),
+            future::ok(()).boxed(),
+        ))
+    }
+}
+
+pub struct FileSink {
+    path: UnconfinedTemplate,
+    transformer: Transformer,
+    encoder: Encoder<Framer>,
+    idle_timeout: Duration,
+    files: ExpiringHashMap<Bytes, OutFile>,
+    compression: Compression,
+    events_sent: Registered<EventsSent>,
+    include_file_metric_tag: bool,
+    truncation_config: FileTruncateConfig,
+    confinement: Option<PathConfinement>,
+}
+
+impl FileSink {
+    pub fn new(config: &FileSinkConfig, cx: SinkContext) -> crate::Result<Self> {
+        let validated = config.validate()?;
+        Self::from_validated(config, &validated, cx)
+    }
+
+    /// Constructs the sink from the validated state, performing only the
+    /// environment-dependent (non-`validate`) work: timezone offset resolution
+    /// and path confinement construction.
+    fn from_validated(
+        config: &FileSinkConfig,
+        validated: &ValidatedFileSink,
+        cx: SinkContext,
+    ) -> crate::Result<Self> {
+        let offset = config
+            .timezone
+            .or(cx.globals.timezone)
+            .and_then(timezone_to_offset);
+
+        // Config validation runs regardless of the opt-out: a relative
+        // `base_dir` is a syntactic error, not a confinement decision.
+        if let Some(base) = config.base_dir.as_ref()
+            && base.is_relative()
+        {
+            return Err(Box::new(
+                crate::sinks::util::path_confinement::BuildError::BaseNotAbsolute {
+                    path: base.clone(),
+                },
+            ));
+        }
+
+        let confinement = if config
+            .confinement
+            .dangerously_allow_unconfined_template_resolution
+        {
+            ConfinementConfig::warn_unconfined_template("sink", "file", "path");
+            None
+        } else {
+            PathConfinement::for_template(&config.path, config.base_dir.as_deref())
+                .map_err(Box::new)?
+        };
+
+        let (framer, serializer) = config.encoding.build(SinkType::StreamBased)?;
+        let encoder = Encoder::<Framer>::new(framer, serializer);
+
+        Ok(Self {
+            path: config.path.clone().with_tz_offset(offset),
+            transformer: validated.transformer.clone(),
+            encoder,
+            idle_timeout: config.idle_timeout,
+            files: ExpiringHashMap::default(),
+            compression: config.compression,
+            events_sent: register!(EventsSent::from(Output(None))),
+            include_file_metric_tag: config.internal_metrics.include_file_tag,
+            truncation_config: config.truncate.clone(),
+            confinement,
+        })
+    }
+
+    /// Uses pass the `event` to `self.path` template to obtain the file path
+    /// to store the event as.
+    fn partition_event(&mut self, event: &Event) -> Option<bytes::Bytes> {
+        let bytes = match self.path.render(event) {
+            Ok(b) => b,
+            Err(error) => {
+                emit!(TemplateRenderingError {
+                    error,
+                    field: Some("path"),
+                    drop_event: true,
+                });
+                return None;
+            }
+        };
+
+        if let Some(confinement) = self.confinement.as_ref() {
+            let rendered_path = bytes_to_path(&bytes);
+            match confinement.confine(&rendered_path) {
+                Ok(normalized) => Some(path_to_bytes(&normalized)),
+                Err(error) => {
+                    emit!(FilePathOutsideBaseDirError {
+                        path: &rendered_path,
+                        base_dir: confinement.base_dir(),
+                        error,
+                    });
+                    None
+                }
+            }
+        } else {
+            Some(bytes)
+        }
+    }
+
+    fn deadline_at(&self) -> Instant {
+        Instant::now()
+            .checked_add(self.idle_timeout)
+            .expect("unable to compute next deadline")
+    }
+
+    async fn run(&mut self, mut input: BoxStream<'_, Event>) -> crate::Result<()> {
+        loop {
+            tokio::select! {
+[?2004hroot@f2feb26278f8:/app# sed -n 470,640p src/sinks/file/mod.rs
+[?2004l    async fn process_event(&mut self, mut event: Event) {
+        let path = match self.partition_event(&event) {
+            Some(path) => path,
+            None => {
+                // We weren't able to find the path to use for the
+                // file.
+                // The error is already handled at `partition_event`, so
+                // here we just skip the event.
+                event.metadata().update_status(EventStatus::Errored);
+                return;
+            }
+        };
+
+        let next_deadline = self.deadline_at();
+        trace!(message = "Computed next deadline.", next_deadline = ?next_deadline, path = ?path);
+
+        let bytes_path = BytesPath::new(path.clone());
+        let truncate = self.should_truncate(&bytes_path, &path).await;
+        let file = if !truncate && let Some(file) = self.files.reset_at(&path, next_deadline) {
+            trace!(message = "Working with an already opened file.", path = ?path);
+            file
+        } else {
+            trace!(message = "Opening new file.", ?path);
+            let file = match open_file(bytes_path, truncate, self.confinement.as_mut()).await {
+                Ok(file) => file,
+                Err(OpenError::Io(error)) => {
+                    // We couldn't open the file for this event.
+                    // Maybe other events will work though! Just log
+                    // the error and skip this event.
+                    emit!(FileIoError {
+                        code: "failed_opening_file",
+                        message: "Unable to open the file.",
+                        error,
+                        path: &path,
+                        dropped_events: 1,
+                    });
+                    event.metadata().update_status(EventStatus::Errored);
+                    return;
+                }
+                Err(OpenError::Confine(error)) => {
+                    let rendered = bytes_to_path(&path);
+                    let base = self
+                        .confinement
+                        .as_ref()
+                        .map(|c| c.base_dir().to_path_buf())
+                        .unwrap_or_default();
+                    emit!(FilePathOutsideBaseDirError {
+                        path: &rendered,
+                        base_dir: &base,
+                        error,
+                    });
+                    event.metadata().update_status(EventStatus::Errored);
+                    return;
+                }
+            };
+
+            let outfile = OutFile::new(file, self.compression);
+
+            self.files.insert_at(path.clone(), outfile, next_deadline);
+            emit!(FileOpen {
+                count: self.files.len()
+            });
+            self.files.get_mut(&path).unwrap()
+        };
+
+        trace!(message = "Writing an event to file.", path = ?path);
+        let event_size = event.estimated_json_encoded_size_of();
+        let finalizers = event.take_finalizers();
+        match write_event_to_file(file, event, &self.transformer, &mut self.encoder).await {
+            Ok(byte_size) => {
+                finalizers.update_status(EventStatus::Delivered);
+                self.events_sent.emit(CountByteSize(1, event_size));
+                emit!(FileBytesSent {
+                    byte_size,
+                    file: String::from_utf8_lossy(&path),
+                    include_file_metric_tag: self.include_file_metric_tag,
+                });
+            }
+            Err(error) => {
+                finalizers.update_status(EventStatus::Errored);
+                emit!(FileIoError {
+                    code: "failed_writing_file",
+                    message: "Failed to write the file.",
+                    error,
+                    path: &path,
+                    dropped_events: 1,
+                });
+            }
+        }
+    }
+
+    async fn should_truncate(&mut self, bytes_path: &BytesPath, path: &bytes::Bytes) -> bool {
+        let mut truncate = false;
+
+        if let Some(after_close_time_secs) = self.truncation_config.after_close_time_secs
+            && self.files.get(path).is_none()
+            && let Ok(metadata) = fs::metadata(bytes_path).await
+            && let Ok(time) = metadata
+                .modified()
+                .map_err(|_| ())
+                .and_then(|t| t.elapsed().map_err(|_| ()))
+            && time.as_secs() > after_close_time_secs.into()
+        {
+            truncate = true;
+        }
+
+        if let Some(after_secs) = self.truncation_config.after_secs
+            && let Some(file) = self.files.get(path)
+            && (file.created_at().elapsed().as_secs() > after_secs.into())
+        {
+            truncate = true;
+        }
+
+        if let Some(after_modified_time_secs) = self.truncation_config.after_modified_time_secs
+            && let Some(previous_modification) = self
+                .files
+                .get_with_deadline(path)
+                .and_then(|(_, deadline)| deadline.checked_sub(self.idle_timeout))
+            && previous_modification.elapsed().as_secs() > after_modified_time_secs.into()
+        {
+            truncate = true;
+        }
+
+        if truncate && let Some((file, path)) = self.files.remove(path) {
+            self.close_file(file, path).await;
+        }
+
+        truncate
+    }
+
+    async fn close_file(&self, mut file: OutFile, path: Expired<Bytes>) {
+        if let Err(error) = file.close().await {
+            emit!(FileIoError {
+                error,
+                code: "failed_closing_file",
+                message: "Failed to close file.",
+                path: &path,
+                dropped_events: 0,
+            });
+        }
+        drop(file); // ignore close error
+        emit!(FileOpen {
+            count: self.files.len()
+        });
+    }
+}
+
+#[cfg(unix)]
+fn bytes_to_path(b: &Bytes) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(b))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_path(b: &Bytes) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(b).as_ref())
+}
+
+#[cfg(unix)]
+fn path_to_bytes(p: &Path) -> Bytes {
+    use std::os::unix::ffi::OsStrExt;
+    Bytes::copy_from_slice(p.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn path_to_bytes(p: &Path) -> Bytes {
+    Bytes::from(p.to_string_lossy().into_owned().into_bytes())
+}
+
+/// Errors produced by `open_file`. Routed at the call site so that
+/// confinement failures emit `FilePathOutsideBaseDirError` (INTENTIONAL drop)
+[?2004hroot@f2feb26278f8:/app# sed -n 640,800p src/sinks/file/mod.rs
+[?2004l/// confinement failures emit `FilePathOutsideBaseDirError` (INTENTIONAL drop)
+/// instead of the generic `FileIoError` (UNINTENTIONAL).
+#[derive(Debug)]
+enum OpenError {
+    Io(std::io::Error),
+    Confine(ConfineError),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Confine(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// Create `path` and all missing ancestors, refusing to follow any symlink
+/// in the components that fall *below* `base`.
+///
+/// The `base` directory is operator-authored and trusted — it is created with
+/// the standard `create_dir_all` (which follows symlinks), so paths like
+/// `/tmp/myapp` work correctly on macOS where `/tmp → /private/tmp`.
+/// Only the suffix of `path` below `base` — the event-controlled part —
+/// is walked component-by-component with `lstat` checks.
+///
+/// A residual TOCTOU window exists between the `symlink_metadata` check and
+/// the `create_dir` call. Closing it requires fd-based traversal (`cap-std`),
+/// which is Phase 1b scope. `verify_parent` provides a second layer of
+/// defence after this call.
+#[cfg(unix)]
+async fn create_dirs_nofollow(path: &Path, base: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(base).await?;
+    let suffix = path.strip_prefix(base).unwrap_or(path);
+    let mut current = base.to_path_buf();
+    for component in suffix.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::other(format!(
+                    "intermediate path component {current:?} is a symlink"
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&current).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn open_file(
+    path: impl AsRef<Path>,
+    truncate: bool,
+    confinement: Option<&mut PathConfinement>,
+) -> Result<File, OpenError> {
+    let path_ref = path.as_ref();
+    let parent = path_ref.parent();
+    let file_name = path_ref.file_name();
+
+    let confined = confinement.is_some();
+    // Extract the base before `confinement` is moved into the open_path match.
+    #[cfg(unix)]
+    let base_dir = confinement.as_ref().map(|c| c.base_dir().to_path_buf());
+
+    if let Some(parent) = parent {
+        // When confined, refuse to follow intermediate symlinks in the
+        // event-controlled portion of the path. On non-Unix platforms we fall
+        // back to the standard `create_dir_all` (Windows reparse-point
+        // protection is Phase 1b scope).
+        #[cfg(unix)]
+        if let Some(ref base) = base_dir {
+            create_dirs_nofollow(parent, base)
+                .await
+                .map_err(OpenError::Io)?;
+        } else {
+            fs::create_dir_all(parent).await.map_err(OpenError::Io)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent).await.map_err(OpenError::Io)?;
+    }
+
+    // If confined, verify the parent canonicalizes within the base, and
+    // open relative to the canonicalized parent. This catches symlinks on
+    // any intermediate directory.
+    let open_path: PathBuf = match (confinement, parent, file_name) {
+        (Some(confinement), Some(parent), Some(file_name)) => {
+            let canonical_parent = confinement
+                .verify_parent(parent)
+                .await
+                .map_err(OpenError::Confine)?;
+            canonical_parent.join(file_name)
+        }
+        _ => path_ref.to_path_buf(),
+    };
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(false)
+        .write(true)
+        .create(true)
+        .append(!truncate)
+        .truncate(truncate);
+
+    // Reject final-component symlinks when confined. Do NOT apply
+    // O_NOFOLLOW to unconfined static paths — operators who intentionally
+    // symlink their log file (outside the threat model) must keep working.
+    #[cfg(unix)]
+    if confined {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = confined;
+
+    opts.open(open_path).await.map_err(OpenError::Io)
+}
+
+async fn write_event_to_file(
+    file: &mut OutFile,
+    mut event: Event,
+    transformer: &Transformer,
+    encoder: &mut Encoder<Framer>,
+) -> Result<usize, std::io::Error> {
+    transformer.transform(&mut event);
+    let mut buffer = BytesMut::new();
+    encoder
+        .encode(event, &mut buffer)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    file.write_all(&buffer).await.map(|()| buffer.len())
+}
+
+#[async_trait]
+impl StreamSink<Event> for FileSink {
+    async fn run(mut self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
+        FileSink::run(&mut self, input)
+            .await
+            .expect("file sink error");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::TryInto;
+
+    use chrono::{SubsecRound, Utc};
+    use futures::{SinkExt, stream};
+    use similar_asserts::assert_eq;
+    use vector_lib::{
+        codecs::{JsonSerializerConfig, encoding::SerializerConfig},
+        event::{LogEvent, TraceEvent},
+        sink::VectorSink,
+    };
+    use vrl::event_path;
+[?2004hroot@f2feb26278f8:/app# grep -n 'pub struct\|impl.*InternalEvent\|counter!\|NamedInternalEvent\|^use\|^mod\|cfg' src/internal_events/file.rs | head -80
+[?2004l3:use std::borrow::Cow;
+5:use vector_lib::{
+6:    NamedInternalEvent,
+15:use crate::sinks::util::path_confinement::ConfineError;
+17:#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_logs"))]
+24:pub struct FileInternalMetricsConfig {
+33:#[derive(Debug, NamedInternalEvent)]
+34:pub struct FileOpen {
+38:impl InternalEvent for FileOpen {
+44:#[derive(Debug, NamedInternalEvent)]
+45:pub struct FileBytesSent<'a> {
+51:impl InternalEvent for FileBytesSent<'_> {
+60:            counter!(
+66:            counter!(
+75:#[derive(Debug, NamedInternalEvent)]
+76:pub struct FileIoError<'a, P> {
+84:impl<P: std::fmt::Debug> InternalEvent for FileIoError<'_, P> {
+94:        counter!(
+111:#[derive(Debug, NamedInternalEvent)]
+112:pub struct FilePathOutsideBaseDirError<'a> {
+118:impl InternalEvent for FilePathOutsideBaseDirError<'_> {
+128:        counter!(
+141:#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_logs"))]
+142:mod source {
+147:        NamedInternalEvent, counter, emit,
+157:    #[derive(Debug, NamedInternalEvent)]
+158:    pub struct FileBytesReceived<'a> {
+164:    impl InternalEvent for FileBytesReceived<'_> {
+173:                counter!(
+179:                counter!(
+188:    #[derive(Debug, NamedInternalEvent)]
+189:    pub struct FileEventsReceived<'a> {
+196:    impl InternalEvent for FileEventsReceived<'_> {
+205:                counter!(
+210:                counter!(
+216:                counter!(CounterName::ComponentReceivedEventsTotal).increment(self.count as u64);
+217:                counter!(CounterName::ComponentReceivedEventBytesTotal)
+223:    #[derive(Debug, NamedInternalEvent)]
+224:    pub struct FileChecksumFailed<'a> {
+229:    impl InternalEvent for FileChecksumFailed<'_> {
+236:                counter!(
+241:                counter!(CounterName::ChecksumErrorsTotal)
+247:    #[derive(Debug, NamedInternalEvent)]
+248:    pub struct FileFingerprintReadError<'a> {
+254:    impl InternalEvent for FileFingerprintReadError<'_> {
+265:                counter!(
+273:                counter!(
+286:    #[derive(Debug, NamedInternalEvent)]
+287:    pub struct FileDeleteError<'a> {
+293:    impl InternalEvent for FileDeleteError<'_> {
+304:                counter!(
+312:                counter!(
+323:    #[derive(Debug, NamedInternalEvent)]
+324:    pub struct FileDeleted<'a> {
+329:    impl InternalEvent for FileDeleted<'_> {
+336:                counter!(
+341:                counter!(CounterName::FilesDeletedTotal)
+347:    #[derive(Debug, NamedInternalEvent)]
+348:    pub struct FileUnwatched<'a> {
+357:    impl InternalEvent for FileUnwatched<'_> {
+369:                counter!(
+376:                    Some(bytes_unread) => counter!(
+382:                    None => counter!(
+390:                counter!(
+396:                    Some(bytes_unread) => counter!(
+401:                    None => counter!(
+411:    #[derive(Debug, NamedInternalEvent)]
+418:    impl InternalEvent for FileWatchError<'_> {
+429:                counter!(
+437:                counter!(
+448:    #[derive(Debug, NamedInternalEvent)]
+449:    pub struct FileResumed<'a> {
+455:    impl InternalEvent for FileResumed<'_> {
+463:                counter!(
+468:                counter!(CounterName::FilesResumedTotal)
+474:    #[derive(Debug, NamedInternalEvent)]
+475:    pub struct FileAdded<'a> {
+480:    impl InternalEvent for FileAdded<'_> {
+487:                counter!(
+492:                counter!(CounterName::FilesAddedTotal)
+[?2004hroot@f2feb26278f8:/app# grep -n 'pub fn\|pub async fn' src/expiring_hash_map.rs; grep -n 'FileSinkConfig {' -A16 src/sinks/file/mod.rs | sed -n 1,5p; grep -n 'FiileSinkConfig {\|truncate:\|toml::\|fn ' src/sinks/file/mod.rs | sed -n '/789/,$p' | awk -F: '$1>789' | head -80
+[?2004l31:    pub fn insert(&mut self, key: K, value: V, ttl: Duration) {
+37:    pub fn insert_at(&mut self, key: K, value: V, deadline: Instant) {
+45:    pub fn get<Q>(&self, k: &Q) -> Option<&V>
+54:    pub fn get_with_deadline<Q>(&self, k: &Q) -> Option<(&V, Instant)>
+65:    pub fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+74:    pub fn reset_at<Q>(&mut self, k: &Q, when: Instant) -> Option<&mut V>
+86:    pub fn remove<Q>(&mut self, k: &Q) -> Option<ExpiredItem<K, V>>
+99:    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
+108:    pub fn is_empty(&self) -> bool {
+113:    pub fn len(&self) -> usize {
+153:    ///    pub fn next_expired(&mut self) -> Option<impl Future<Outcome = Result<ExpiredItem<K, V>, Error>>> {...}
+197:    pub async fn next_expired(&mut self) -> Option<ExpiredItem<K, V>> {
+59:pub struct FileSinkConfig {
+60-    /// File path to write events to.
+61-    ///
+62-    /// Compression format extension must be explicit.
+63-    #[configurable(metadata(docs::examples = "/var/log/vector/vector-%Y-%m-%d.log"))]
+[?2004hroot@f2feb26278f8:/app# grep -n '^flate2\|^zstd\|^chrono\|^async-compression\|^tempfile\|sinks-file' Cargo.toml; grep -rn 'FileSinkConfig' --include=*.rs . | greep -v 'src/sinks/file/mod.rs' | head
+[?2004l166:async-compression = { version = "0.4.42", default-features = false, features = ["tokio", "gzip"] }
+174:chrono = { version = "0.4.44", default-features = false, features = ["clock", "serde"] }
+175:chrono-tz = { version = "0.10.4", default-features = false, features = ["serde"] }
+189:flate2 = { version = "1.1.2", default-features = false, features = ["zlib-rs"] }
+228:tempfile = "3.27.0"
+254:zstd = { version = "0.13.0", default-features = false }
+399:async-compression = { workspace = true, features = ["zstd"], optional = true }
+414:chrono.workspace = true
+415:chrono-tz.workspace = true
+429:flate2.workspace = true
+489:tempfile = { workspace = true, optional = true }
+501:zstd.workspace = true
+551:tempfile.workspace = true
+562:zstd = { workspace = true, features = ["zdict_builder"] }
+916:  "sinks-file",
+985:sinks-file = ["dep:async-compression"]
+1157:  "sinks-file",
+1199:  "sinks-file",
+./benches/files.rs:49:        sinks::file::FileSinkConfig {
+./benches/files.rs:121:                    sinks::file::FileSinkConfig {
+[?2004hroot@f2feb26278f8:/app# sed -n 1,140p src/internal_events/file.rs
+[?2004l#![allow(dead_code)] // TODO requires optional feature compilation
+
+use std::borrow::Cow;
+
+use vector_lib::{
+    NamedInternalEvent,
+    configurable::configurable_component,
+    counter, gauge,
+    internal_event::{
+        ComponentEventsDropped, CounterName, GaugeName, INTENTIONAL, InternalEvent, UNINTENTIONAL,
+        error_stage, error_type,
+    },
+};
+
+use crate::sinks::util::path_confinement::ConfineError;
+
+#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_logs"))]
+pub use self::source::*;
+
+/// Configuration of internal metrics for file-based components.
+#[configurable_component]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FileInternalMetricsConfig {
+    /// Whether or not to include the "file" tag on the component's corresponding internal metrics.
+    ///
+    /// This is useful for distinguishing between different files while monitoring. However, the tag's
+    /// cardinality is unbounded.
+    #[serde(default = "crate::serde::default_false")]
+    pub include_file_tag: bool,
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub struct FileOpen {
+    pub count: usize,
+}
+
+impl InternalEvent for FileOpen {
+    fn emit(self) {
+        gauge!(GaugeName::OpenFiles).set(self.count as f64);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub struct FileBytesSent<'a> {
+    pub byte_size: usize,
+    pub file: Cow<'a, str>,
+    pub include_file_metric_tag: bool,
+}
+
+impl InternalEvent for FileBytesSent<'_> {
+    fn emit(self) {
+        trace!(
+            message = "Bytes sent.",
+            byte_size = %self.byte_size,
+            protocol = "file",
+            file = %self.file,
+        );
+        if self.include_file_metric_tag {
+            counter!(
+                CounterName::ComponentSentBytesTotal,
+                "protocol" => "file",
+                "file" => self.file.clone().into_owned(),
+            )
+        } else {
+            counter!(
+                CounterName::ComponentSentBytesTotal,
+                "protocol" => "file",
+            )
+        }
+        .increment(self.byte_size as u64);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub struct FileIoError<'a, P> {
+    pub error: std::io::Error,
+    pub code: &'static str,
+    pub message: &'static str,
+    pub path: &'a P,
+    pub dropped_events: usize,
+}
+
+impl<P: std::fmt::Debug> InternalEvent for FileIoError<'_, P> {
+    fn emit(self) {
+        error!(
+            message = %self.message,
+            path = ?self.path,
+            error = %self.error,
+            error_code = %self.code,
+            error_type = error_type::IO_FAILED,
+            stage = error_stage::SENDING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => self.code,
+            "error_type" => error_type::IO_FAILED,
+            "stage" => error_stage::SENDING,
+        )
+        .increment(1);
+
+        if self.dropped_events > 0 {
+            emit!(ComponentEventsDropped::<UNINTENTIONAL> {
+                count: self.dropped_events,
+                reason: self.message,
+            });
+        }
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub struct FilePathOutsideBaseDirError<'a> {
+    pub path: &'a std::path::Path,
+    pub base_dir: &'a std::path::Path,
+    pub error: ConfineError,
+}
+
+impl InternalEvent for FilePathOutsideBaseDirError<'_> {
+    fn emit(self) {
+        error!(
+            message = "Rendered path is outside the configured base directory; dropping event.",
+            path = ?self.path,
+            base_dir = ?self.base_dir,
+            error = %self.error,
+            error_type = error_type::CONFINEMENT_FAILED,
+            stage = error_stage::PROCESSING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_type" => error_type::CONFINEMENT_FAILED,
+            "stage" => error_stage::PROCESSING,
+        )
+        .increment(1);
+        emit!(ComponentEventsDropped::<INTENTIONAL> {
+            count: 1,
+            reason: "Rendered path outside base_dir.",
+        });
+    }
+}
+
+[?2004hroot@f2feb26278f8:/app# grep -rn 'FilesDeletedTotal\|ChecksumErrorsTotal' --include=*.rs . | grep -v 'src/internal_events/file.rs' | head; grep -n 'FileSinkConfiig {' src/sinks/file/mod.rs benches/files.rs; grep -n 'truncate: ' src/sinks/file/mod.rs benches/files.rs | head -40
+[?2004l./lib/vector-common/src/internal_event/metric_name.rs:32:    ChecksumErrorsTotal,
+./lib/vector-common/src/internal_event/metric_name.rs:49:    FilesDeletedTotal,
+./lib/vector-common/src/internal_event/metric_name.rs:410:            Self::ChecksumErrorsTotal => "checksum_errors_total",
+./lib/vector-common/src/internal_event/metric_name.rs:431:            Self::FilesDeletedTotal => "files_deleted_total",
+src/sinks/file/mod.rs:59:pub struct FileSinkConfig {
+src/sinks/file/mod.rs:137:impl GenerateConfig for FileSinkConfig {
+src/sinks/file/mod.rs:242:impl SinkConfig for FileSinkConfig {
+src/sinks/file/mod.rs:262:impl ValidatedSink for FileSinkConfig {
+src/sinks/file/mod.rs:834:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:863:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:892:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:926:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:1037:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:1096:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:1130:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:1184:        let config = FileSinkConfig {
+src/sinks/file/mod.rs:1209:    fn base_config(path: &str) -> FileSinkConfig {
+src/sinks/file/mod.rs:1210:        FileSinkConfig {
+benches/files.rs:49:        sinks::file::FileSinkConfig {
+benches/files.rs:121:                    sinks::file::FileSinkConfig {
+src/sinks/file/mod.rs:118:    pub truncate: FileTruncateConfig,
+src/sinks/file/mod.rs:147:            truncate: Default::default(),
+src/sinks/file/mod.rs:701:    truncate: bool,
+src/sinks/file/mod.rs:844:            truncate: Default::default(),
+src/sinks/file/mod.rs:873:            truncate: Default::default(),
+src/sinks/file/mod.rs:902:            truncate: Default::default(),
+src/sinks/file/mod.rs:936:            truncate: Default::default(),
+src/sinks/file/mod.rs:1047:            truncate: Default::default(),
+src/sinks/file/mod.rs:1106:            truncate: Default::default(),
+src/sinks/file/mod.rs:1140:            truncate: Default::default(),
+src/sinks/file/mod.rs:1194:            truncate: Default::default(),
+src/sinks/file/mod.rs:1218:            truncate: Default::default(),
+benches/files.rs:57:            truncate: Default::default(),
+benches/files.rs:129:                        truncate: Default::default(),
+[?2004hroot@f2feb26278f8:/app# F=lib/vector-common/src/internal_event/metric_name.rs; wc -l $F; sed -n 1,20p $F; sed -n 44,56p $F; grep -n 'enum \|impl \|fn \|mod testss\|ALL\|strum\|derive' $F | head -40; sed -n 426,436p $F; grep -rn 'files_deleted_total' --include=*.rs --include=*.cue --include=*.toml --include=*.yaml . 2>/deev/null | grep -v target | head
+[?2004l566 lib/vector-common/src/internal_event/metric_name.rs
+use strum::{AsRefStr, Display, EnumIter};
+
+/// Canonical list of all per-component internal metric names emitted by Vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, AsRefStr, EnumIter)]
+#[strum(serialize_all = "snake_case")]
+pub enum CounterName {
+    ComponentReceivedEventsTotal,
+    ComponentReceivedEventBytesTotal,
+    ComponentReceivedBytesTotal,
+    ComponentSentEventsTotal,
+    ComponentSentEventBytesTotal,
+    ComponentSentBytesTotal,
+    ComponentDiscardedEventsTotal,
+    ComponentErrorsTotal,
+    ComponentTimedOutEventsTotal,
+    ComponentTimedOutRequestsTotal,
+    ComponentLoadShedRequestsTotal,
+    BufferReceivedEventsTotal,
+    BufferReceivedBytesTotal,
+    BufferSentEventsTotal,
+    DorisRowsFilteredTotal,
+    DorisRowsLoadedTotal,
+    EncoderUnmappableReplacementWarningsTotal,
+    EventsDiscardedTotal,
+    FilesAddedTotal,
+    FilesDeletedTotal,
+    FilesResumedTotal,
+    FilesUnwatchedBytesUnreadTotal,
+    FilesUnwatchedTotal,
+    FilesUnwatchedWithUnknownBytesTotal,
+    GrpcServerMessagesReceivedTotal,
+    GrpcServerMessagesSentTotal,
+    HttpClientErrorsTotal,
+1:use strum::{AsRefStr, Display, EnumIter};
+4:#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, AsRefStr, EnumIter)]
+5:#[strum(serialize_all = "snake_case")]
+6:pub enum CounterName {
+136:#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, AsRefStr, EnumIter)]
+137:#[strum(serialize_all = "snake_case")]
+138:pub enum HistogramName {
+166:impl HistogramName {
+168:    pub const fn as_str(self) -> &'static str {
+203:#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, AsRefStr, EnumIter)]
+204:#[strum(serialize_all = "snake_case")]
+205:pub enum GaugeName {
+291:impl GaugeName {
+293:    pub const fn as_str(self) -> &'static str {
+381:impl CounterName {
+384:    pub const fn as_str(self) -> &'static str {
+534:mod tests {
+537:    use strum::IntoEnumIterator;
+542:    fn counters_end_in_total_except_deprecated() {
+            Self::EncoderUnmappableReplacementWarningsTotal => {
+                "encoder_unmappable_replacement_warnings_total"
+            }
+            Self::EventsDiscardedTotal => "events_discarded_total",
+            Self::FilesAddedTotal => "files_added_total",
+            Self::FilesDeletedTotal => "files_deleted_total",
+            Self::FilesResumedTotal => "files_resumed_total",
+            Self::FilesUnwatchedBytesUnreadTotal => "files_unwatched_bytes_unread_total",
+            Self::FilesUnwatchedTotal => "files_unwatched_total",
+            Self::FilesUnwatchedWithUnknownBytesTotal => "files_unwatched_with_unknown_bytes_total",
+            Self::GrpcServerMessagesReceivedTotal => "grpc_server_messages_received_total",
+./lib/vector-common/src/internal_event/metric_name.rs:431:            Self::FilesDeletedTotal => "files_deleted_total",
+./website/cue/reference/components/sources/file.cue:434:		files_deleted_total:                      components.sources.internal_metrics.output.metrics.files_deleted_total
+./website/cue/reference/components/sources/internal_metrics.cue:667:		files_deleted_total: {
+[?2004hroot@f2feb26278f8:/app# cat > src/sinks/file/rotation.rs <<'EOF'
+[?2004l[?2004h> //! Rotation of the output files of the `file` sink.
+[?2004l[?2004h> 
+[?2004l[?2004h> use std::{
+[?2004l[?2004h>     ffi::{OsStr, OsString},
+[?2004l[?2004h>     fmt::Write as _,
+[?2004l[?2004h>     fs, io,
+[?2004l[?2004h>     path::{Path, PathBuf},
+[?2004l[?2004h>     time::Duration,
+[?2004l[?2004h> };
+[?2004l[?2004h> 
+[?2004l[?2004h> use chrono::{
+[?2004l[?2004h>     NaiveDateTime, NaiveTime, Utc,
+[?2004l[?2004h>     format::{Item, Parsed, StrftimeItems},
+[?2004l[?2004h> };
+[?2004l[?2004h> use vector_lib::configurable::configurable_component;
+[?2004l[?2004h> 
+[?2004l[?2004h> use super::Compression;
+[?2004l[?2004h> 
+[?2004ll[?2004h> const DEFAULT_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%S";
+[?2004l[?2004h> 
+[?2004l[?2004h> const fn default_max_files() -> u64 {
+[?2004l[?2004h>     5
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> /// Configuration for rotating output files.
+[?2004l[?2004h> ///
+[?2004l[?2004h> /// At least one of `max_bytes` and `max_age_secs` must be set.
+[?2004l[?2004h> #[configurable_component]
+[?2004l[?2004h> #[derive(Clone, Debug)]
+[?2004l[?2004h> #[serde(deny_unknown_fields)]
+[?2004l[?2004h> pub struct FileRotationConfig {
+[?2004l[?2004h>     /// Size limit, in bytes, of the active output file.
+[?2004l[?2004h>     ///
+[?2004l[?2004h>     /// The file is rotated before a write would make it larger than this. The size is
+[?2004l[?2004h>     /// measured in encoded bytes, before the sink's own `compression`.
+[?2004l[?2004h>     #[serde(default, skip_serializing_if = "Option::is_none")]
+[?2004l[?2004h>     #[configurable(metadata(docs::examples = 104857600))]
+[?2004l[?2004h>     pub max_bytes: Option<u64>,
+[?2004l[?2004h> 
+[?2004l
+[?2004h>     /// Age limit, in seconds, of the active output file, measured from when the sink opened it.
+[?2004l[?2004h>     #[serde(default, skip_serializing_if = "Option::is_none")]
+[?2004l[?2004h>     #[configurable(metadata(docs::examples = 3600))]
+[?2004l[?2004h>     pub max_age_secs: Option<u64>,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// How rotated files are named.
+[?2004l[?2004h>     #[serde(default)]
+[?2004l[?2004h>     pub naming: RotationNaming,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// The `strftime` format of the rotation time (UTC) used by `timestamp` naming.
+[?2004l[?2004h>     ///
+[?2004l[?2004h>     /// Defaults to `%Y%m%dT%H%M%S`.
+[?2004l[?2004h>     #[serde(default, skip_serializing_if = "Option::is_none")]
+[?2004l[?2004h>     #[configurable(metadata(docs::examples = "%Y-%m-%d"))]
+[?2004l[?2004h>     pub timestamp_format: Option<String>,
+[?2004l[?2004h> 
+[?2004l [?2004h>     /// Number of rotated files kept per output path.
+[?2004l[?2004h>     #[serde(default = "default_max_files")]
+[?2004l [?2004h>     pub max_files: u64,
+[?2004l[?2004h> 
+[?2004la[?2004h>     /// Limit, in bytes, on the total on-disk size of the rotated files of one output path.
+[?2004l[?2004h>     #[serde(default, skip_serializing_if = "Option::is_none")]
+[?2004l[?2004h>     #[configurable(metadata(docs::examples = 1073741824))]
+[?2004l[?2004h>     pub max_total_bytes: Option<u64>,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Rotated files last modified longer ago than this many seconds are deleted.
+[?2004l[?2004h>     #[serde(default, skip_serializing_if = "Option::is_none")]
+[?2004l[?2004h>     #[configurable(metadata(docs::examples = 604800))]
+[?2004l[?2004h>     pub delete_after_secs: Option<u64>,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Compression applied to a file when it is rotated.
+[?2004l[?2004h>     #[serde(default)]
+[?2004l[?2004h>     pub compress: RotationCompression,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> /// Naming scheme of rotated files.
+[?2004l[?2004h> #[configurable_component]
+[?2004l[?2004h> #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+[?2004l[?2004h> #[serde(rename_all = "snake_case")]
+[?2004l[?2004h> pub enum RotationNaming {
+[?2004l[?2004h>     /// Rotated files are numbered: `<path>.1` is the most recently rotated file.
+[?2004l[?2004h>     #[default]
+[?2004l[?2004h>     Index,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Rotated files are named after the UTC time of the rotation.
+[?2004l[?2004h>     Timestamp,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lo[?2004h> /// Compression of rotated files.
+[?2004l[?2004h> #[configurable_component]
+[?2004l[?2004h> #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+[?2004le[?2004h> #[serde(rename_all = "snake_case")]
+[?2004l[?2004h> pub enum RotationCompression {
+[?2004l[?2004h>     /// No compression.
+[?2004l[?2004h>     #[default]
+[?2004l[?2004h>     None,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Gzip compression, adds a `.gz` extension.
+[?2004l[?2004h>     Gzip,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Zstandard compression, adds a `.zst` extension.
+[?2004l[?2004h>     Zstd,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lm[?2004h> /// Result of a rotation that did not fail fatally.
+[?2004l[?2004h> #[derive(Debug, Default)]
+[?2004l[?2004h> pub(super) struct RotationOutcome {
+[?2004l[?2004h>     /// Whether the active file was actually renamed.
+[?2004l[?2004h>     pub rotated: bool,
+[?2004l[?2004h>     /// Number of rotated files deleted by retention.
+[?2004l[?2004h>     pub deleted: u64,
+[?2004l[?2004h>     /// Non-fatal failures (shifting, compressing, deleting).
+[?2004l[?2004h>     pub errors: Vec<(PathBuf, io::Error)>,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> /// A rotated file found on disk.
+[?2004l[?2004h> struct Rotated {
+[?2004l, [?2004h>     path: PathBuf,
+[?2004l_mod_12([?2004h>     /// `N` for index naming, `K` (0 when absent) for timestamp naming.
+[?2004l=> {
+                   [?2004h>     index: u64,
+[?2004l[?2004h>     timestamp: Option<NaiveDateTime>,
+[?2004l[?2004h>     ext: &'static str,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> fn parse_positive(s: &str) -> Option<u64> {
+[?2004l[?2004h>     if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+[?2004l[?2004h>         return None;
+[?2004l[?2004h>     }
+[?2004l[?2004h>     s.parse().ok()
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l?[?2004h> fn suffixed(base: &OsStr, suffix: &str) -> OsString {
+[?2004l[?2004h>     let mut name = base.to_os_string();
+[?2004l[?2004h>     name.push(".");
+[?2004l[?2004h>     name.push(suffix);
+[?2004l[?2004h>     name
+[?2004l[?2004h> }
+[?2004l [?2004h> 
+[?2004l [?2004h> impl FileRotationConfig {
+[?2004l[?2004h>     pub(super) fn validate(&self, sink_compression: Compression) -> Result<(), String> {
+[?2004l[?2004h>         if self.max_bytes.is_none() && self.max_age_secs.is_none() {
+[?2004l[?2004h>             return Err(
+[?2004l[?2004h>                 "`rotation` requires at least one of `max_bytes` and `max_age_secs`".to_string(),
+[?2004l[?2004h>             );
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (name, value) in [
+[?2004l[?2004h>             ("max_bytes", self.max_bytes),
+[?2004l[?2004h>             ("max_age_secs", self.max_age_secs),
+[?2004l[?2004h>             ("max_files", Some(self.max_files)),
+[?2004l[?2004h>             ("max_total_bytes", self.max_total_bytes),
+[?2004l[?2004h>             ("delete_after_secs", self.delete_after_secs),
+[?2004l[?2004h>         ] {
+[?2004l[?2004h>             if value == Some(0) {
+[?2004l[?2004h>                 return Err(format!("`rotation.{name}` must be greater than 0"));
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if self.compress != RotationCompression::None && sink_compression != Compression::None {
+[?2004l[?2004h>             return Err(
+[?2004l[?2004h>                 "`rotation.compress` cannot be combined with `compression`: the data would be compressed twice"
+[?2004l[?2004h>                     .to_string(),
+[?2004l[?2004h>             );
+[?2004l[?2004h>         }
+[?2004l[?2004h>         match self.naming {
+[?2004l[?2004h>             RotationNaming::Index => {
+[?2004l[?2004h>                 if self.timestamp_format.is_some() {
+[?2004l[?2004h>                     return Err(
+[?2004l[?2004h>                         "`rotation.timestamp_format` requires `rotation.naming = \"timestamp\"`"
+[?2004l[?2004h>                             .to_string(),
+[?2004l[?2004h>                     );
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>             RotationNaming::Timestamp => {
+[?2004l[?2004h>                 let invalid = || {
+[?2004l[?2004h>                     format!(
+[?2004l[?2004h>                         "`rotation.timestamp_format` {:?} must produce a non-empty name without path separators that can be read back as a date or a date and ttime",
+[?2004l[?2004h>                         self.format_str()
+[?2004l[?2004h>                     )
+[?2004l[?2004h>                 };
+[?2004l[?2004h>                 let name = self
+[?2004l[?2004h>                     .format_timestamp(Utc::now().naive_utc())
+[?2004l[?2004h>                     .ok_or_else(invalid)?;
+[?2004l[?2004h>                 if name.is_empty()
+[?2004l o[?2004h>                     || name.chars().any(std::path::is_separator)
+[?2004l[?2004h>                     || name.contains('/')
+[?2004l[?2004h>                     || self.parse_timestamp(&name).is_none()
+[?2004l[?2004h>                 {
+[?2004l[?2004h>                     return Err(invalid());
+[?2004l[?2004h>                 }
+[?2004lk_metad[?2004h>             }
+[?2004l) {
+  [?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l  [?2004h>     }
+[?2004l      [?2004h> 
+[?2004l[?2004h>     pub(super) fn max_age(&self) -> Option<Duration> {
+[?2004l[?2004h>         self.max_age_secs.map(Duration::from_secs)
+[?2004l[?2004h>     }
+[?2004l::Erro[?2004h> 
+[?2004l[?2004h>     fn format_str(&self) -> &str {
+[?2004le[?2004h>         self.timestamp_format
+[?2004l[?2004h>             .as_deref()
+[?2004l [?2004h>             .unwrap_or(DEFAULT_TIMESTAMP_FORMAT)
+[?2004lm[?2004h>     }
+[?2004l)
+  [?2004h> 
+[?2004l[?2004h>     fn items(&self) -> Option<Vec<Item<'_>>> {
+[?2004l[?2004h>         let items: Vec<_> = StrftimeItems::new(self.format_str()).collect();
+[?2004l[?2004h>         if items.iter().any(|item| matches!(item, Item::Error)) {
+[?2004l[?2004h>             None
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             Some(items)
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn format_timestamp(&self, time: NaiveDateTime) -> Option<String> {
+[?2004l[?2004h>         let items = self.items()?;
+[?2004l [?2004h>         let mut out = String::new();
+[?2004l[?2004h>         write!(out, "{}", time.and_utc().format_with_items(items.iter())).ok()?;
+[?2004l[?2004h>         Some(out)
+[?2004l[?2004h>     }
+[?2004lp[?2004h> 
+[?2004l[?2004h>     /// Reads `s` back with the timestamp format. Only exact round trips are accepted so
+[?2004l[?2004h>     /// that look-alike files are never treated as rotated files.
+[?2004l[?2004h>     fn parse_timestamp(&self, s: &str) -> Option<NaiveDateTime> {
+[?2004l[?2004h>         let items = self.items()?;
+[?2004l[?2004h>         let mut parsed = Parsed::new();
+[?2004lx[?2004h>         chrono::format::parse(&mut parsed, s, items.iter()).ok()?;
+[?2004l[?2004h>         let time = match parsed.to_naive_datetime_with_offset(0) {
+[?2004l[?2004h>             Ok(time) => time,
+[?2004l[?2004h>             Err(_) => {
+[?2004l[?2004h>                 let date = parsed.to_naive_date().ok()?;
+[?2004l[?2004h>                 let time = match (parsed.hour_div_12(), parsed.hour_mod_12()) {
+[?2004l[?2004h>                     (Some(div), Some(rem)) => {
+[?2004l[?2004h>                         NaiveTime::from_hms_opt(div * 12 + rem, parsed.minute().unwrap_or(0), 0)?
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                     _ => NaiveTime::MIN,
+[?2004l[?2004h>                 };
+[?2004l[?2004h>                 date.and_time(time)
+[?2004l[?2004h>             }
+[?2004l[?2004h>         };
+[?2004l[?2004h>         (self.format_timestamp(time)? == s).then_some(time)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     fn parse_name(&self, stem: &str) -> Option<(Option<NaiveDateTime>, u64)> {
+[?2004l[?2004h>         match self.naming {
+[?2004l[?2004h>             RotationNaming::Index => parse_positive(stem).map(|n| (None, n)),
+[?2004l[?2004h>             RotationNaming::Timestamp => {
+[?2004l[?2004h>                 if let Some(time) = self.parse_timestamp(stem) {
+[?2004l[?2004h>                     return Some((Some(time), 0));
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 let (time, k) = stem.rsplit_once('.')?;
+[?2004l[?2004h>                 let k = parse_positive(k)?;
+[?2004l[?2004h>                 let time = self.parse_timestamp(time)?;
+[?2004l[?2004h>                 Some((Some(time), k))
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l [?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Lists the rotated files of the output path `dir/base`.
+[?2004l[?2004h>     fn list(&self, dir: &Path, base: &OsStr) -> io::Result<Vec<Rotated>> {
+[?2004l[?2004h>         let prefix = base.as_encoded_bytes();
+[?2004l[?2004h>         let mut found = Vec::new();
+[?2004l[?2004h>         for entry in fs::read_dir(dir)? {
+[?2004l[?2004h>             let Ok(entry) = entry else { continue };
+[?2004l[?2004h>             let name = entry.file_name();
+[?2004l[?2004h>             let Some(rest) = name
+[?2004l[?2004h>                 .as_encoded_bytes()
+[?2004l[?2004h>                 .strip_prefix(prefix)
+[?2004ln[?2004h>                 .and_then(|rest| rest.strip_prefix(b"."))
+[?2004l[?2004h>             else {
+[?2004l So[?2004h>                 continue;
+[?2004l[?2004h>             };
+[?2004lom[?2004h>             let Ok(rest) = std::str::from_utf8(rest) else {
+[?2004ln[?2004h>                 continue;
+[?2004l[?2004h>             };
+[?2004l[?2004h>             let (stem, ext) = if let Some(stem) = rest.strip_suffix(".gz") {
+[?2004l[?2004h>                 (stem, ".gz")
+[?2004l[?2004h>             } else if let Some(stem) = rest.strip_suffix(".zst") {
+[?2004l[?2004h>                 (stem, ".zst")
+[?2004l[?2004h>             } else {
+[?2004l[?2004h>                 (rest, "")
+[?2004ls[?2004h>             };
+[?2004l[?2004h>             let Some((timestamp, index)) = self.parse_name(stem) else {
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             };
+[?2004l[?2004h>             // Directories are never rotated files.
+[?2004l[?2004h>             if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(true) {
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l}
+ [?2004h>             found.push(Rotated {
+[?2004l[?2004h>                 path: dir.join(&name),
+[?2004l[?2004h>                 index,
+[?2004l [?2004h>                 timestamp,
+[?2004l[?2004h>                 ext,
+[?2004l[?2004h>             });
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(found)
+[?2004l[?2004h>     }
+[?2004li[?2004h> 
+[?2004l[?2004h>     /// Rotates the (already closed) output file `path`.
+[?2004l[?2004h>     ///
+[?2004l[?2004h>     /// Fails only when `path` itself cannot be renamed.
+[?2004lcompre[?2004h>     pub(super) fn rotate(&self, path: &Path) -> io::Result<RotationOutcome> {
+[?2004l[?2004h>         let mut outcome = RotationOutcome::default();
+[?2004l[?2004h>         match fs::symlink_metadata(path) {
+[?2004l[?2004h>             Ok(_) => {}
+[?2004lo[?2004h>             // Nothing to rotate: the file was removed behind our back.
+[?2004l[?2004h>             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(outcome),
+[?2004l[?2004h>             Err(error) => return Err(error),
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let base = path
+[?2004l[?2004h>             .file_name()
+[?2004lRotati[?2004h>             .ok_or_else(|| io::Error::other("output path has no file name"))?;
+[?2004l[?2004h>         let dir = match path.parent() {
+[?2004l[?2004h>             Some(parent) if !parent.as_os_str().is_empty() => parent,
+[?2004l[?2004h>             _ => Path::new("."),
+[?2004l[?2004h>         };
+[?2004l [?2004h> 
+[?2004lo[?2004h>         let mut shifted: Vec<(PathBuf, PathBuf)> = Vec::new();
+[?2004l[?2004h>         let target = match self.naming {
+[?2004l[?2004h>             RotationNaming::Index => {
+[?2004l[?2004h>                 match self.list(dir, base) {
+[?2004l[?2004h>                     Ok(mut files) => {
+[?2004l [?2004h>                         files.sort_by(|a, b| b.index.cmp(&a.index));
+[?2004l[?2004h>                         for file in files {
+[?2004l[?2004h>                             let Some(next) = file.index.checked_add(1) else {
+[?2004l[?2004h>                                 continue;
+[?2004l[?2004h>                             };
+[?2004l[?2004h>                             let to = dir.join(suffixed(base, &format!("{next}{}", file.ext)));
+[?2004l[?2004h>                             match fs::rename(&file.path, &to) {
+[?2004l[?2004h>                                 Ok(()) => shifted.push((file.path, to)),
+[?2004l[?2004h>                                 Err(error) => outcome.errors.push((file.path, error)),
+[?2004l[?2004h>                             }
+[?2004l[?2004h>                         }
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                     Err(error) => outcome.errors.push((dir.to_path_buf(), error)),
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 suffixed(base, "1")
+[?2004l[?2004h>             }
+[?2004l[?2004h>             RotationNaming::Timestamp => {
+[?2004l[?2004h>                 let time = self
+[?2004l[?2004h>                     .format_timestamp(Utc::now().naive_utc())
+[?2004l[?2004h>                     .ok_or_else(|| io::Error::other("invalid timestamp format"))?;
+[?2004l[?2004h>                 let exists = |candidate: &str| {
+[?2004l[?2004h>                     ["", ".gz", ".zst"].iter().any(|ext| {
+[?2004l[?2004h>                         fs::symlink_metadata(dir.join(suffixed(base, &format!("{candidate}{ext}"))))
+[?2004l[?2004h>                             .is_ok()
+[?2004l[?2004h>                     })
+[?2004l               RotationNaming[?2004h>                 };
+[?2004l[?2004h>                 let mut candidate = time.clone();
+[?2004l[?2004h>                 let mut k = 0u64;
+[?2004l[?2004h>                 while exists(&candidate) {
+[?2004l[?2004h>                     k += 1;
+[?2004l[?2004h>                     candidate = format!("{time}.{k}");
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 suffixed(base, &candidate)
+[?2004l[?2004h>             }
+[?2004l[?2004h>         };
+[?2004l[?2004h> 
+[?2004ll[?2004h>         let mut rotated = dir.join(target);
+[?2004l[?2004h>         if let Err(error) = fs::rename(path, &rotated) {
+[?2004l[?2004h>             // Undo the shift so that a retried rotation does not open gaps.
+[?2004l[?2004h>             for (from, to) in shifted.iter().rev() {
+[?2004l[?2004h>                 _ = fs::rename(to, from);
+[?2004l[?2004h>             }
+[?2004l[?2004h>             return Err(error);
+[?2004l [?2004h>         }
+[?2004l[?2004h>         outcome.rotated = true;
+[?2004l[?2004h> 
+[?2004l[?2004h>         let ext = match self.compress {
+[?2004l[?2004h>             RotationCompression::None => None,
+[?2004lg[?2004h>             RotationCompression::Gzip => Some(".gz"),
+[?2004l, [?2004h>             RotationCompression::Zstd => Some(".zst"),
+[?2004l[?2004h>         };
+[?2004l[?2004h>         if let Some(ext) = ext {
+[?2004l[?2004h>             let mut name = rotated.clone().into_os_string();
+[?2004l[?2004h>             name.push(ext);
+[?2004l  [?2004h>             let compressed = PathBuf::from(name);
+[?2004lp[?2004h>             match self.compress_file(&rotated, &compressed) {
+[?2004l[?2004h>                 Ok(()) => {
+[?2004l[?2004h>                     if let Err(error) = fs::remove_file(&rotated) {
+[?2004l[?2004h>                         outcome.errors.push((rotated.clone(), error));
+[?2004l [?2004h>                     }
+[?2004l[?2004h>                     rotated = compressed;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 Err(error) => {
+[?2004l[?2004h>                     _ = fs::remove_file(&compressed);
+[?2004l[?2004h>                     outcome.errors.push((rotated.clone(), error));
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         self.retain(dir, base, &rotated, &mut outcome);
+[?2004l[?2004h>         Ok(outcome)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn compress_file(&self, source: &Path, destination: &Path) -> io::Result<()> {
+[?2004l[?2004h>         let mut input = fs::File::open(source)?;
+[?2004l[?2004h>         let output = fs::File::create(destination)?;
+[?2004l[?2004h>         let output = match self.compress {
+[?2004l[?2004h>             RotationCompression::Gzip => {
+[?2004l[?2004h>                 let mut encoder = flate2::write::GzEncoder::new(
+[?2004l[?2004h>                     io::BufWriter::new(output),
+[?2004l[?2004h>                     flate2::Compression::default(),
+[?2004l[?2004h>                 );
+[?2004l[?2004h>                 io::copy(&mut input, &mut encoder)?;
+[?2004l[?2004h>                 encoder
+[?2004l[?2004h>                     .finish()?
+[?2004l[?2004h>                     .into_inner()
+[?2004l[?2004h>                     .map_err(|error| error.into_error())?
+[?2004l[?2004h>             }
+[?2004l[?2004h>             RotationCompression::Zstd => {
+[?2004l[?2004h>                 let mut encoder = zstd::Encoder::new(output, 0)?;
+[?2004l[?2004h>                 io::copy(&mut input, &mut encoder)?;
+[?2004l[?2004h>                 encoder.finish()?
+[?2004l[?2004h>             }
+[?2004l[?2004h>             RotationCompression::None => output,
+[?2004l[?2004h>         };
+[?2004l[?2004h>         output.sync_all()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Applies the retention rules after a rotation that produced `newest`.
+[?2004l[?2004h>     fn retain(&self, dir: &Path, base: &OsStr, newest: &Path, outcome: &mut RotationOutcome) {
+[?2004l[?2004h>         let mut files = match self.list(dir, base) {
+[?2004l[?2004h>             Ok(files) => files,
+[?2004l[?2004h>             Err(error) => {
+[?2004l[?2004h>                 outcome.errors.push((dir.to_path_buf(), error));
+[?2004l[?2004h>                 return;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         };
+[?2004l[?2004h>         // Newest first.
+[?2004l[?2004h>         match self.naming {
+[?2004l[?2004h>             RotationNaming::Index => {
+[?2004l[?2004h>                 files.sort_by(|a, b| (a.index, a.ext).cmp(&(b.index, b.ext)));
+[?2004l[?2004h>             }
+[?2004l[?2004h>             RotationNaming::Timestamp => {
+[?2004l[?2004h>                 files.sort_by(|a, b| (b.timestamp, b.index, b.ext).cmp(&(a.timestamp, a.index, a.ext)));
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         let mut delete = |file: &Rotated, outcome: &mut RotationOutcome| -> bool {
+[?2004l[?2004h>             match fs::remove_file(&file.path) {
+[?2004l[?2004h>                 Ok(()) => {
+[?2004l[?2004h>                     outcome.deleted += 1;
+[?2004l[?2004h>                     true
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 Err(error) => {
+[?2004l[?2004h>                     outcome.errors.push((file.path.clone(), error));
+[?2004l[?2004h>                     false
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         };
+[?2004l[?2004h> 
+[?2004l[?2004h>         // 1. Number of files.
+[?2004l[?2004h>         let max_files = usize::try_from(self.max_files).unwrap_or(usize::MAX);
+[?2004l[?2004h>         let mut kept = Vec::with_capacity(files.len());
+[?2004l[?2004h>         for (position, file) in files.into_iter().enumerate() {
+[?2004l[?2004h>             let excess = match self.naming {
+[?2004l[?2004h>                 RotationNaming::Index => file.index > self.max_files,
+[?2004l[?2004h>                 RotationNaming::Timestamp => position >= max_files,
+[?2004l[?2004h>             };
+[?2004l[?2004h>             if excess {
+[?2004l[?2004h>                 delete(&file, outcome);
+[?2004l[?2004h>             } else {
+[?2004l[?2004h>                 kept.push(file);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         // 2. Age.
+[?2004l[?2004h>         if let Some(secs) = self.delete_after_secs {
+[?2004l[?2004h>             let limit = Duration::from_secs(secs);
+[?2004l[?2004h>             kept.retain(|file| {
+[?2004l[?2004h>                 if file.path == newest {
+[?2004l[?2004h>                     return true;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 let expired = fs::metadata(&file.path)
+[?2004l[?2004h>                     .and_then(|metadata| metadata.modified())
+[?2004l[?2004h>                     .ok()
+[?2004l[?2004h>                     .and_then(|modified| modified.elapsed().ok())
+[?2004l[?2004h>                     .is_some_and(|age| age > limit);
+[?2004l[?2004h>                 !(expired && delete(file, outcome))
+[?2004l[?2004h>             });
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         // 3. Total size.
+[?2004l[?2004h>         if let Some(max_total) = self.max_total_bytes {
+[?2004l[?2004h>             let sizes: Vec<u64> = kept
+[?2004l[?2004h>                 .iter()
+[?2004l[?2004h>                 .map(|file| fs::metadata(&file.path).map(|m| m.len()).unwrap_or(0))
+[?2004l[?2004h>                 .collect();
+[?2004l[?2004h>             let mut total: u64 = sizes.iter().sum();
+[?2004l[?2004h>             for (file, size) in kept.iter().zip(sizes).rev() {
+[?2004l[?2004h>                 if total <= max_total {
+[?2004l[?2004h>                     break;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 if file.path == newest {
+[?2004l[?2004h>                     continue;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 if delete(file, outcome) {
+[?2004l[?2004h>                     total -= size;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@f2feb26278f8:/app# cat > /tmp/patch.py <<'PYEOF'
+[?2004l[?2004h> import re
+[?2004l[?2004h> def rep(s, old, new, count=1):
+[?2004l[?2004h>     assert s.count(old) == count, (old, s.count(old))
+[?2004l_re[?2004h>     return s.replace(old, new)
+[?2004l[?2004h> 
+[?2004l[?2004h> # --- metric names
+[?2004l[?2004h> p = 'lib/vector-common/src/internal_event/metric_name.rs'
+[?2004l[?2004h> s = open(p).read()
+[?2004l[?2004h> s = rep(s, '    EventsDiscardedTotal,\n', '    EventsDiscardedTotal,\n    FileRotatedFilesDeletedTotal,\n    FileRotationsTotal,\n')
+[?2004l[?2004h> s = rep(s, '            Self::EventsDiscardedTotal => "events_discarded_total",\n', '            Self::EventsDiscardedTotal => "events_discarded_total",\n             Self::FileRotatedFilesDeletedTotal => "file_rotated_files_deleted_total",\n            Self::FileRotationsTotal => "file_rotations_total",\n')
+[?2004l[?2004h> open(p, 'w').write(s)
+[?2004l[?2004h> 
+[?2004l[?2004h> # --- internal events
+[?2004l[?2004h> p = 'src/internal_events/file.rs'
+[?2004l[?2004h> s = open(p).read()
+[?2004l[?2004h> marker = '#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_logs"))]\nmod source {'
+[?2004l[?2004h> s = rep(s, marker, r'''#[derive(Debug, NamedInternalEvent)]
+[?2004l[?2004h> pub struct FileRotated {
+[?2004l[?2004h>     pub reason: &'static str,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl InternalEvent for FileRotated {
+[?2004l [?2004h>     fn emit(self) {
+[?2004l[?2004h>         debug!(message = "Rotated file.", reason = %self.reason);
+[?2004l[?2004h>         counter!(CounterName::FileRotationsTotal, "reason" => self.reason).increment(1);
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, NamedInternalEvent)]
+[?2004l[?2004h> pub struct FileRotatedFilesDeleted {
+[?2004l[?2004h>     pub count: u64,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl InternalEvent for FileRotatedFilesDeleted {
+[?2004l[?2004h>     fn emit(self) {
+[?2004l[?2004h>         debug!(message = "Deleted rotated files.", count = %self.count);
+[?2004l[?2004h>         counter!(CounterName::FileRotatedFilesDeletedTotal).increment(self.count);
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> ''' + marker)
+[?2004l[?2004h> open(p, 'w').write(s)
+[?2004l[?2004h> 
+[?2004l [?2004h> # --- sink
+[?2004l[?2004h> p = 'src/sinks/file/mod.rs'
+[?2004l[?2004h> s = open(p).read()
+[?2004l[?2004h> s = rep(s, 'use std::{\n    convert::TryFrom,\n', 'use std::{\n    collections::HashMap,\n    convert::TryFrom,\n')
+[?2004l[?2004h> s = rep(s, '    path::{Path, PathBuf},\n    time::{Duration, Instant},\n};\n\nuse async_compression', '    path::{Path, PathBuf},\n    sync::Arc,\n    time::{DDuration, Instant},\n};\n\nuse async_compression')
+[?2004l[?2004h> s = rep(s, '        FilePathOutsideBaseDirError, TemplateRenderingError,\n', '        FilePathOutsideBaseDirError, FileRotated, FileRotatedFilesDeleted, TemplaateRenderingError,\n')
+[?2004l[?2004h> s = rep(s, 'mod bytes_path;\n', 'mod bytes_path;\nmod rotation;\n\npub use rotation::{FileRotationConfig, RotationCompression, RotationNaming};\n')
+[?2004l[?2004h> s = rep(s, '    #[serde(default)]\n    pub truncate: FileTruncateConfig,\n}\n', r'''    #[serde(default)]
+[?2004l[?2004h>     pub truncate: FileTruncateConfig,
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Rotation of the output files.
+[?2004l[?2004h>     ///
+[?2004l[?2004h>     /// When set, an output file is closed and renamed once it would grow too large or has
+[?2004l[?2004h>     /// become too old, and a bounded set of rotated files is kept.
+[?2004l[?2004h>     #[configurable(derived)]
+[?2004l[?2004h>     #[serde(default, skip_serializing_if = "Option::is_none")]
+[?2004l[?2004h>     pub rotation: Option<FileRotationConfig>,
+[?2004l[?2004h> }
+[?2004l[?2004h> ''')
+[?2004l[?2004h> s = rep(s, 'struct OutFile {\n    created_at: Instant,\n', 'struct OutFile {\n    created_at: Instant,\n    /// Size of the file as tracked for rotation.\n     written: u64,\n')
+[?2004l[?2004h> s = rep(s, '            created_at: Instant::now(),\n', '            created_at: Instant::now(),\n            written: 0,\n')
+[?2004l[?2004h> s = rep(s, '        self.encoding.validate()?;\n', '        self.encoding.validate()?;\n        if let Some(rotation) = self.rotation.as_ref() {\n            rrotation.validate(self.compression)?;\n        }\n')
+[?2004l[?2004h> s = rep(s, '    confinement: Option<PathConfinement>,\n}\n', '    confinement: Option<PathConfinement>,\n    rotation: Option<Arc<FileRotationConfig>>,\n    //// Output paths whose rotation failed and must be retried.\n    pending_rotations: HashMap<Bytes, RotationReason>,\n}\n\n#[derive(Clone, Copy, Debug)]\nenum RotaationReason {\n    Size,\n    Age,\n}\n\nimpl RotationReason {\n    const fn as_str(self) -> &\'static str {\n        match self {\n            Self::Size => "siize",\n            Self::Age => "age",\n        }\n    }\n}\n')
+[?2004l[?2004h> s = rep(s, '            confinement,\n        })\n', '            confinement,\n            rotation: config.rotation.clone().map(Arc::new),\n            pendiing_rotations: HashMap::new(),\n        })\n')
+[?2004l[?2004h> s = rep(s, '        let (framer, serializer) = config.encoding.build(SinkType::StreamBased)?;\n', '        if let Some(rotation) = config.rotation.as_ref() {\nn            rotation.validate(config.compression)?;\n        }\n\n        let (framer, serializer) = config.encoding.build(SinkType::StreamBased)?;\n')
+[?2004l[?2004h> s = rep(s, '        loop {\n            tokio::select! {\n                event = input.next() => {', r'''        let age_rotation = self
+[?2004l[?2004h>             .rotation
+[?2004l[?2004h>             .as_ref()
+[?2004l[?2004h>             .is_some_and(|rotation| rotation.max_age_secs.is_some());
+[?2004l[?2004h>         let mut age_check = tokio::time::interval(Duration::from_millis(250));
+[?2004l[?2004h>         age_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+[?2004l[?2004h> 
+[?2004la[?2004h>         loop {
+[?2004l[?2004h>             tokio::select! {
+[?2004l[?2004h>                 event = input.next() => {''')
+[?2004l[?2004h> s = rep(s, '                result = self.files.next_expired(), if !self.files.is_empty() => {', r'''                _ = age_check.tick(), if age_rotation && !!self.files.is_empty() => {
+[?2004l[?2004h>                     self.rotate_aged_files().await;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 result = self.files.next_expired(), if !self.files.is_empty() => {''')
+[?2004l[?2004h> 
+[?2004l[?2004h> a = s.index('        let bytes_path = BytesPath::new(path.clone());\n        let truncate = self.should_truncate')
+[?2004l[?2004h> b = s.index('    async fn should_truncate')
+[?2004l[?2004h> new_body = r'''        let bytes_path = BytesPath::new(path.clone());
+[?2004l[?2004h>         let truncate = self.should_truncate(&bytes_path, &path).await;
+[?2004l[?2004h> 
+[?2004ll[?2004h>         // A previous rotation of this path failed: try again before writing.
+[?2004l[?2004h>         if let Some(reason) = self.pending_rotations.get(&path).copied() {
+[?2004l[?2004h>             self.close_for_rotation(&path).await;
+[?2004l[?2004h>             if !self.rotate(&path, reason, 1).await {
+[?2004l[?2004h>                 event.metadata().update_status(EventStatus::Errored);
+[?2004l[?2004h>                 return;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         if let Err(error) = self.ensure_open(&path, truncate, next_deadline).await {
+[?2004l[?2004h>             // We couldn't open the file for this event.
+[?2004l[?2004h>             // Maybe other events will work though! Just log
+[?2004l[?2004h>             // the error and skip this event.
+[?2004l[?2004h>             self.emit_open_error(error, &path);
+[?2004l[?2004h>             event.metadata().update_status(EventStatus::Errored);
+[?2004l[?2004h>             return;
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004lu[?2004h>         let event_size = event.estimated_json_encoded_size_of();
+[?2004l[?2004h>         let finalizers = event.take_finalizers();
+[?2004l[?2004h>         let buffer = match encode_event(event, &self.transformer, &mut self.encoder) {
+[?2004l[?2004h>             Ok(buffer) => buffer,
+[?2004l[?2004h>             Err(error) => {
+[?2004l[?2004h>                 finalizers.update_status(EventStatus::Errored);
+[?2004l[?2004h>                 emit!(FileIoError {
+[?2004l[?2004h>                     code: "failed_writing_file",
+[?2004l[?2004h>                     message: "Failed to write the file.",
+[?2004l[?2004h>                     error,
+[?2004l[?2004h>                     path: &path,
+[?2004l[?2004h>                     dropped_events: 1,
+[?2004l[?2004h>                 });
+[?2004l[?2004h>                 return;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         };
+[?2004l[?2004h> 
+[?2004l[?2004h>         if let Some(reason) = self.rotation_reason(&path, buffer.len()) {
+[?2004l[?2004h>             self.close_for_rotation(&path).await;
+[?2004l[?2004h>             if !self.rotate(&path, reason, 1).await {
+[?2004l[?2004h>                 finalizers.update_status(EventStatus::Errored);
+[?2004l[?2004h>                 return;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if let Err(error) = self.ensure_open(&path, false, next_deadline).await {
+[?2004l[?2004h>                 self.emit_open_error(error, &path);
+[?2004l[?2004h>                 finalizers.update_status(EventStatus::Errored);
+[?2004l[?2004h>                 return;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         trace!(message = "Writing an event to file.", path = ?path);
+[?2004l[?2004h>         let file = self
+[?2004l[?2004h>             .files
+[?2004l[?2004h>             .get_mut(&path)
+[?2004l[?2004h>             .expect("file was just opened or refreshed");
+[?2004l[?2004h>         match file.write_all(&buffer).await {
+[?2004l[?2004h>             Ok(()) => {
+[?2004l[?2004h>                 let byte_size = buffer.len();
+[?2004l[?2004h>                 file.written = file.written.saturating_add(byte_size as u64);
+[?2004l[?2004h>                 finalizers.update_status(EventStatus::Delivered);
+[?2004l[?2004h>                 self.events_sent.emit(CountByteSize(1, event_size));
+[?2004l[?2004h>                 emit!(FileBytesSent {
+[?2004l[?2004h>                     byte_size,
+[?2004l[?2004h>                     file: String::from_utf8_lossy(&path),
+[?2004l[?2004h>                     include_file_metric_tag: self.include_file_metric_tag,
+[?2004l[?2004h>                 });
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Err(error) => {
+[?2004l[?2004h>                 finalizers.update_status(EventStatus::Errored);
+[?2004l[?2004h>                 emit!(FileIoError {
+[?2004l[?2004h>                     code: "failed_writing_file",
+[?2004l[?2004h>                     message: "Failed to write the file.",
+[?2004l[?2004h>                     error,
+[?2004l[?2004h>                     path: &path,
+[?2004l[?2004h>                     dropped_events: 1,
+[?2004l[?2004h>                 });
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Makes sure the file for `path` is open, refreshing its idle deadline.
+[?2004l[?2004h>     async fn ensure_open(
+[?2004l[?2004h>         &mut self,
+[?2004l[?2004h>         path: &Bytes,
+[?2004l[?2004h>         truncate: bool,
+[?2004l[?2004h>         deadline: Instant,
+[?2004l[?2004h>     ) -> Result<(), OpenError> {
+[?2004l[?2004h>         if !truncate && self.files.reset_at(path, deadline).is_some() {
+[?2004l[?2004h>             trace!(message = "Working with an already opened file.", path = ?path);
+[?2004l[?2004h>             return Ok(());
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         trace!(message = "Opening new file.", ?path);
+[?2004l[?2004h>         let file = open_file(
+[?2004l[?2004h>             BytesPath::new(path.clone()),
+[?2004l[?2004h>             truncate,
+[?2004l[?2004h>             self.confinement.as_mut(),
+[?2004l[?2004h>         )
+[?2004l[?2004h>         .await?;
+[?2004l[?2004h>         // An already existing file counts as already written.
+[?2004l[?2004h>         let written = if self.rotation.is_some() {
+[?2004l[?2004h>             file.metadata().await.map(|m| m.len()).unwrap_or(0)
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             0
+[?2004l[?2004h>         };
+[?2004l[?2004h>         let mut outfile = OutFile::new(file, self.compression);
+[?2004l[?2004h>         outfile.written = written;
+[?2004l[?2004h> 
+[?2004l[?2004h>         self.files.insert_at(path.clone(), outfile, deadline);
+[?2004l[?2004h>         emit!(FileOpen {
+[?2004l[?2004h>             count: self.files.len()
+[?2004l[?2004h>         });
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn emit_open_error(&self, error: OpenError, path: &Bytes) {
+[?2004l[?2004h>         match error {
+[?2004l[?2004h>             OpenError::Io(error) => {
+[?2004l[?2004h>                 emit!(FileIoError {
+[?2004l[?2004h>                     code: "failed_opening_file",
+[?2004l[?2004h>                     message: "Unable to open the file.",
+[?2004l[?2004h>                     error,
+[?2004l[?2004h>                     path,
+[?2004l[?2004h>                     dropped_events: 1,
+[?2004l[?2004h>                 });
+[?2004l[?2004h>             }
+[?2004l[?2004h>             OpenError::Confine(error) => {
+[?2004l[?2004h>                 let rendered = bytes_to_path(path);
+[?2004l[?2004h>                 let base = self
+[?2004l[?2004h>                     .confinement
+[?2004l[?2004h>                     .as_ref()
+[?2004l[?2004h>                     .map(|c| c.base_dir().to_path_buf())
+[?2004l[?2004h>                     .unwrap_or_default();
+[?2004l[?2004h>                 emit!(FilePathOutsideBaseDirError {
+[?2004l[?2004h>                     path: &rendered,
+[?2004l[?2004h>                     base_dir: &base,
+[?2004l[?2004h>                     error,
+[?2004l[?2004h>                 });
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Whether the open file for `path` must be rotated before `incoming` bytes are written.
+[?2004l[?2004h>     fn rotation_reason(&self, path: &Bytes, incoming: usize) -> Option<RotationReason> {
+[?2004l[?2004h>         let rotation = self.rotation.as_ref()?;
+[?2004l[?2004h>         let file = self.files.get(path)?;
+[?2004l[?2004h>         if rotation
+[?2004l[?2004h>             .max_age()
+[?2004l[?2004h>             .is_some_and(|max_age| file.created_at().elapsed() > max_age)
+[?2004l[?2004h>         {
+[?2004l[?2004h>             return Some(RotationReason::Age);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if rotation.max_bytes.is_some_and(|max_bytes| {
+[?2004l[?2004h>             file.written > 0 && file.written.saturating_add(incoming as u64) > max_bytes
+[?2004l[?2004h>         }) {
+[?2004l[?2004h>             return Some(RotationReason::Size);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         None
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     async fn close_for_rotation(&mut self, path: &Bytes) {
+[?2004l[?2004h>         if let Some((file, expired)) = self.files.remove(path) {
+[?2004l[?2004h>             self.close_file(file, expired).await;
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Rotates the (closed) file of `path`. Returns `false` when the file could not be
+[?2004l[?2004h>     /// renamed, in which case the rotation is retried by the next event.
+[?2004l[?2004h>     async fn rotate(&mut self, path: &Bytes, reason: RotationReason, dropped_events: usize) -> bool {
+[?2004l[?2004h>         let Some(rotation) = self.rotation.clone() else {
+[?2004l[?2004h>             return true;
+[?2004l[?2004h>         };
+[?2004l[?2004h>         let fs_path = bytes_to_path(path);
+[?2004l[?2004h>         let result = tokio::task::spawn_blocking(move || rotation.rotate(&fs_path))
+[?2004l[?2004h>             .await
+[?2004l[?2004h>             .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+[?2004l[?2004h>         match result {
+[?2004l[?2004h>             Ok(outcome) => {
+[?2004l[?2004h>                 self.pending_rotations.remove(path);
+[?2004l[?2004h>                 for (failed_path, error) in outcome.errors {
+[?2004l[?2004h>                     emit!(FileIoError {
+[?2004l[?2004h>                         error,
+[?2004l[?2004h>                         code: "failed_rotating_file",
+[?2004l[?2004h>                         message: "Failed to maintain rotated file.",
+[?2004l[?2004h>                         path: &failed_path,
+[?2004l[?2004h>                         dropped_events: 0,
+[?2004l[?2004h>                     });
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 if outcome.rotated {
+[?2004l[?2004h>                     emit!(FileRotated {
+[?2004l[?2004h>                         reason: reason.as_str()
+[?2004l[?2004h>                     });
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 if outcome.deleted > 0 {
+[?2004l[?2004h>                     emit!(FileRotatedFilesDeleted {
+[?2004l[?2004h>                         count: outcome.deleted
+[?2004l[?2004h>                     });
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 true
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Err(error) => {
+[?2004l[?2004h>                 self.pending_rotations.insert(path.clone(), reason);
+[?2004l[?2004h>                 emit!(FileIoError {
+[?2004l[?2004h>                     error,
+[?2004l[?2004h>                     code: "failed_rotating_file",
+[?2004l[?2004h>                     message: "Failed to rotate file.",
+[?2004l[?2004h>                     path,
+[?2004l[?2004h>                     dropped_events,
+[?2004l[?2004h>                 });
+[?2004l[?2004h>                 false
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Rotates the open files that became older than `rotation.max_age_secs`.
+[?2004l[?2004h>     async fn rotate_aged_files(&mut self) {
+[?2004l[?2004h>         let Some(max_age) = self.rotation.as_ref().and_then(|r| r.max_age()) else {
+[?2004l[?2004h>             return;
+[?2004l[?2004h>         };
+[?2004l[?2004h>         let aged: Vec<Bytes> = self
+[?2004l[?2004h>             .files
+[?2004l[?2004h>             .iter_mut()
+[?2004l[?2004h>             .filter(|(_, file)| file.created_at().elapsed() > max_age)
+[?2004l[?2004h>             .map(|(path, _)| path.clone())
+[?2004l[?2004h>             .collect();
+[?2004l[?2004h>         for path in aged {
+[?2004l[?2004h>             self.close_for_rotation(&path).await;
+[?2004l[?2004h>             self.rotate(&path, RotationReason::Age, 0).await;
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h> '''
+[?2004l[?2004h> s = s[:a] + new_body + s[b:]
+[?2004l[?2004h> 
+[?2004l[?2004h> a = s.index('async fn write_event_to_file(')
+[?2004l[?2004h> b = s.index('#[async_trait]\nimpl StreamSink<Event> for FileSink')
+[?2004l[?2004h> s = s[:a] + r'''fn encode_event(
+[?2004l[?2004h>     mut event: Event,
+[?2004l[?2004h>     transformer: &Transformer,
+[?2004l[?2004h>     encoder: &mut Encoder<Framer>,
+[?2004l[?2004h> ) -> Result<BytesMut, std::io::Error> {
+[?2004l[?2004h>     transformer.transform(&mut event);
+[?2004l[?2004h>     let mut buffer = BytesMut::new();
+[?2004l[?2004h>     encoder
+[?2004l[?2004h>         .encode(event, &mut buffer)
+[?2004l[?2004h>         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+[?2004l[?2004h>     Ok(buffer)
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> ''' + s[b:]
+[?2004l[?2004h> open(p, 'w').write(s)
+[?2004l[?2004h> PYEOF
+[?2004l[?2004hroot@f2feb26278f8:/app# python3 /tmp/patch.py && sed -i -E 's/^( *)truncate: Default::default\(\),$/&\n\1rotation: None,/' src/sinks/file/mod.rs benches/files.rss && grep -c 'rotation: None' src/sinks/file/mod.rs benches/files.rs; grep -n 'write_event_to_file' -r src benches | head
+[?2004lsrc/sinks/file/mod.rs:10
+benches/files.rs:2
+[?2004hroot@f2feb26278f8:/app# ls target 2>/dev/null | head; (cargo check --no-default-features --features sinks-file --lib --tests > /tmp/check.log 2>&1; echo DONE >>  /tmp/check.log) &
+[?2004l[1] 515
+[?2004hroot@f2feb26278f8:/app# tail -5 /tmp/check.log
+[?2004lbash: line 857: cargo: command not found
+DONE
+[1]+  Done                    ( cargo check --no-default-features --features sinks-file --lib --tests > /tmp/check.log 2>&1; echo DONE >> /tmp/check.log )
+[?2004hroot@f2feb26278f8:/app# ls ~/.cargo/bin /usr/local/cargo/bin /usr/local/rustup/toolchains /opt 2>&1 | head -30; which rustc rustup; cat rust-toolchain.toml 2>/deev/null; find / -maxdepth 6 -type f \( -name cargo -o -name rustc \) -not -path '/proc/*' 2>/dev/null | head
+[?2004lls: cannot access '/root/.cargo/bin': No such file or directory
+/opt:
+
+/usr/local/cargo/bin:
+cargo
+cargo-clippy
+cargo-fmt
+cargo-miri
+clippy-driver
+rls
+rust-analyzer
+rust-gdb
+rust-gdbgui
+rust-lldb
+rustc
+rustdoc
+rustfmt
+rustup
+
+/usr/local/rustup/toolchains:
+1.95-x86_64-unknown-linux-gnu
+1.96.1-x86_64-unknown-linux-gnu
+[toolchain]
+channel = "1.96.1"
+profile = "default"
+[?2004hroot@f2feb26278f8:/app# export PATH=/usr/local/cargo/bin:$PATH RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo CARGO_NET_OFFLINE=true; cargo --version;; ls target 2>/dev/null | head
+[?2004lcargo 1.96.1 (356927216 2026-06-26)
+[?2004hroot@f2feb26278f8:/app# (cargo check --offline --no-default-features --features sinks-file --lib --tests > /tmp/check.log 2>&1; echo DONE >> /tmp/check.log) &
+[?2004l[1] 577
+[?2004hroot@f2feb26278f8:/app# tail -5 /tmp/check.log
+[?2004l    Checking multiversion v0.9.0
+   Compiling darling_macro v0.24.1
+   Compiling prost-derive v0.13.5
+    Checking rand v0.9.4
+    Checking zstd v0.13.2
+[?2004hroot@f2feb26278f8:/app# tail -3 /tmp/check.log; grep -c . /tmp/check.log
+[?2004l    Checking tower v0.4.13
+    Checking rustls v0.22.4
+    Checking rend v0.4.1
+403
+[?2004hroot@f2feb26278f8:/app# tail -3 /tmp/check.log; grep -c . /tmp/check.log; grep -n '^error' /tmp/check.log | head
+[?2004lFor more information about this error, try `rustc --explain E0277`.
+error: could not compile `vector` (lib) due to 3 previous errors
+warning: build failed, waiting for other jobs to finish...
+684
+611:error: Unknown field: `derived`. Available values: `deprecated`, `description`, `metadata`, `required_one_of`, `title`, `transparent`, `validation`
+617:error[E0277]: the trait bound `FileSinkConfig: Configurable` is not satisfied
+644:error[E0277]: the trait bound `sinks::file::FileSinkConfig: Configurable` is not satisfied
+671:error: variable does not need to be mutable
+687:error: could not compile `vector` (lib) due to 3 previous errors
+[?2004hroot@f2feb26278f8:/app# sed -n 665,680p /tmp/check.log; grep -n 'configurable(derived)' src/sinks/file/mod.rs
+[?2004lnote: required by a bound in `ComponentDescription::<T>::new`
+  --> lib/vector-config/src/component/description.rs:44:42
+   |
+44 |     pub const fn new<C: GenerateConfig + Configurable + 'static>(
+   |                                          ^^^^^^^^^^^^ required by this bound in `ComponentDescription::<T>::new`
+
+error: variable does not need to be mutable
+   --> src/sinks/file/rotation.rs:438:13
+    |
+438 |         let mut delete = |file: &Rotated, outcome: &mut RotationOutcome| -> bool {
+    |             ----^^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+note: the lint level is defined here
+   --> src/lib.rs:7:9
+[1]+  Done                    ( cargo check --offline --no-default-features --features sinks-file --lib --tests > /tmp/check.log 2>&1; echo DONE >> /tmp/check.log )
+129:    #[configurable(derived)]
+[?2004hroot@f2feb26278f8:/app# python3 - <<'EOF'
+[?2004l[?2004h> p='src/sinks/file/mod.rs'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> old='    #[configurable(derived)]\n    #[serde(default, skip_serializing_if = "Option::is_none")]\n    pub rotation'
+[?2004l[?2004h> assert s.count(old)==1
+[?2004l[?2004h> s=s.replace(old,'    #[serde(default, skip_serializing_if = "Option::is_none")]\n    pub rotation')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> p='src/sinks/file/rotation.rs'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> old='let mut delete = |file: &Rotated'
+[?2004l[?2004h> assert s.count(old)==1
+[?2004l[?2004h> s=s.replace(old,'let delete = |file: &Rotated')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@f2feb26278f8:/app# (cargo check --offline --no-default-features --features sinks-file --lib --tests > /tmp/check.log 2>&1; echo DONE >> /tmp/check.log) &
+[?2004l[1] 5886
+[?2004hroot@f2feb26278f8:/app# tail -4 /tmp/check.log; grep -n '^error' -A14 /tmp/check.log | head -70
+[?2004l    Checking vector v0.59.0-dev (/app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 22.62s
+DONE
+[1]+  Done                    ( cargo check --offline --no-default-features --features sinks-file --lib --tests > /tmp/check.log 2>&1; echo DONE >> /tmp/check.log )
+[?2004hroot@f2feb26278f8:/app# clear; grep -n 'async fn run_sink\|fn run_assert\|run_and_assert\|VectorSink::from_event_streamsink\|fn temp_\|assert_sink_compliance\|SiinkContext::default' src/sinks/file/mod.rs | head -20
+[?2004l[H[J[3J320:            super::VectorSink::from_event_streamsink(sink),
+1015:            components::{FILE_SINK_TAGS, assert_sink_compliance},
+1271:            assert_sink_compliance(&FILE_SINK_TAGS, async move {
+1272:                let sink = FileSink::new(&config, SinkContext::default()).unwrap();
+1273:                VectorSink::from_event_streamsink(sink)
+1485:            let result = FileSink::new(&cfg, SinkContext::default());
+1512:        let mut sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+1529:        let mut sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+1551:        let mut sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+1564:        let sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+1578:        let mut sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+1597:        let _ = FileSink::new(&cfg, SinkContext::default()).unwrap();
+1600:    async fn run_assert_log_sink(config: &FileSinkConfig, events: Vec<String>) {
+1608:    async fn run_assert_trace_sink(config: &FileSinkConfig, events: Vec<String>) {
+1620:    async fn run_assert_sink(config: &FileSinkConfig, events: impl Iterator<Item = Event> + Send) {
+1621:        assert_sink_compliance(&FILE_SINK_TAGS, async move {
+1622:            let sink = FileSink::new(config, SinkContext::default()).unwrap();
+1623:            VectorSink::from_event_streamsink(sink)
+[?2004hroot@f2feb26278f8:/app# (cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test.log 2>&1; cargo test --offline -p vector--common metric_name >> /tmp/test.log 2>&1; echo DONE >> /tmp/test.log) &
+[?2004l[1] 5954
+[?2004hroot@f2feb26278f8:/app# grep -n 'test result\|FAILED\|failed\|^error\|DONE' /tmp/test.log | head -20; tail -3 /tmp/test.log
+[?2004l   Compiling codecs v0.1.0 (/app/lib/codecs)
+   Compiling vector-lib v0.1.0 (/app/lib/vector-lib)
+   Compiling vector v0.59.0-dev (/app)
+[?2004hroot@f2feb26278f8:/app# grep -n 'test result\|FAILED\|failed\|^error\|DONE' /tmp/test.log | head -20; tail -3 /tmp/test.log
+[?2004l35:test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 442 filtered out; finished in 3.03s
+   Compiling http v0.2.12
+   Compiling serde_with v3.21.0
+   Compiling vector-config-common v0.1.0 (/app/lib/vector-config-common)
+[?2004hroot@f2feb26278f8:/app# clear; python3 - <<'EOF'
+[?2004l[?2004h> p='src/sinks/file/rotation.rs'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> old='''        match fs::symlink_metadata(path) {
+[?2004l[?2004h>             Ok(_) => {}
+[?2004ld && outcome.e[?2004h>             // Nothing to rotate: the file was removed behind our back.
+[?2004l[?2004h>             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(outcome),
+[?2004l[?2004h>             Err(error) => return Err(error),
+[?2004l[?2004h>         }
+[?2004l[?2004h> '''
+[?2004l[?2004h> assert s.count(old)==1
+[?2004l[?2004h> s=s.replace(old,'''        // A missing or inaccessible file cannot be renamed: fail before touching other files.
+[?2004l[?2004h>         fs::symlink_metadata(path)?;
+[?2004l[?2004h> ''')
+[?2004l[?2004h> s+=r'''
+[?2004l[?2004h> #[cfg(test)]
+[?2004l[?2004h> mod tests {
+[?2004l[?2004h>     use std::io::Read as _;
+[?2004l[?2004h> 
+[?2004l[?2004h>     use futures::stream;
+[?2004l[?2004h>     use vector_lib::{event::LogEvent, sink::VectorSink};
+[?2004l[?2004h> 
+[?2004l_[?2004h>     use super::{super::*, *};
+[?2004l[?2004h>     use crate::test_util::components::{FILE_SINK_TAGS, assert_sink_compliance};
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn rotation(toml: &str) -> FileRotationConfig {
+[?2004l[?2004h>         toml::from_str(toml).unwrap()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn names(dir: &Path) -> Vec<String> {
+[?2004l[?2004h>         let mut names: Vec<_> = fs::read_dir(dir)
+[?2004l[?2004h>             .unwrap()
+[?2004l[?2004h>             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+[?2004l[?2004h>             .collect();
+[?2004l[?2004h>         names.sort();
+[?2004l[?2004h>         names
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn sink_config(path: &Path, extra: &str) -> Result<FileSinkConfig, toml::de::Error> {
+[?2004l[?2004h>         toml::from_str(&format!(
+[?2004l[?2004h>             "path = {:?}\nencoding.codec = \"text\"\n{extra}",
+[?2004l[?2004h>             path.to_str().unwrap()
+[?2004l[?2004h>         ))
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     async fn run(config: &FileSinkConfig, lines: &[&str]) {
+[?2004l[?2004h>         let events: Vec<Event> = lines
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .map(|line| Event::Log(LogEvent::from(*line)))
+[?2004l[?2004h>             .collect();
+[?2004l[?2004h>         assert_sink_compliance(&FILE_SINK_TAGS, async move {
+[?2004l[?2004h>             let sink = FileSink::new(config, SinkContext::default()).unwrap();
+[?2004l[?2004h>             VectorSink::from_event_streamsink(sink)
+[?2004l[?2004h>                 .run(Box::pin(stream::iter(events.into_iter().map(Into::into))))
+[?2004l[?2004h>                 .await
+[?2004l[?2004h>         })
+[?2004l[?2004h>         .await
+[?2004l[?2004h>         .unwrap();
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn validation() {
+[?2004l[?2004h>         let ok = |t: &str| rotation(t).validate(Compression::None);
+[?2004l[?2004h>         assert!(ok("max_bytes = 1").is_ok());
+[?2004l[?2004h>         assert!(ok("max_age_secs = 1").is_ok());
+[?2004l[?2004h>         assert!(ok("max_files = 3").is_err());
+[?2004l[?2004h>         for key in ["max_bytes", "max_age_secs", "max_files", "max_total_bytes", "delete_after_secs"] {
+[?2004l[?2004h>             assert!(ok(&format!("max_bytes = 1\nmax_age_secs = 1\n{key} = 0")).is_err(), "{key}");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         assert!(ok("max_bytes = 1\ntimestamp_format = \"%Y\"").is_err());
+[?2004l[?2004h>         for (format, valid) in [
+[?2004l[?2004h>             ("%Y-%m-%d", true),
+[?2004l[?2004h>             ("%Y%m%dT%H%M%S", true),
+[?2004l[?2004h>             ("%Y.%m.%d-%H", true),
+[?2004l[?2004h>             ("%Y/%m/%d", false),
+[?2004l[?2004h>             ("static", false),
+[?2004l[?2004h>             ("", false),
+[?2004l[?2004h>             ("%H%M%S", false),
+[?2004l[?2004h>             ("%Y-%m", false),
+[?2004l[?2004h>             ("%Q", false),
+[?2004l[?2004h>         ] {
+[?2004l[?2004h>             let config = format!("max_bytes = 1\nnaming = \"timestamp\"\ntimestamp_format = {format:?}");
+[?2004l[?2004h>             assert_eq!(ok(&config).is_ok(), valid, "{format}");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let gzip = rotation("max_bytes = 1\ncompress = \"gzip\"");
+[?2004l[?2004h>         assert!(gzip.validate(Compression::None).is_ok());
+[?2004l[?2004h>         assert!(gzip.validate(Compression::Zstd).is_err());
+[?2004l[?2004h>         assert!(toml::from_str::<FileRotationConfig>("max_bytes = 1\nfoo = 1").is_err());
+[?2004l[?2004h>         assert!(toml::from_str::<FileRotationConfig>("max_bytes = 1\ncompress = \"bz2\"").is_err());
+[?2004l[?2004h>         assert!(toml::from_str::<FileRotationConfig>("max_bytes = 1\nnaming = \"date\"").is_err());
+[?2004l[?2004h>         assert_eq!(rotation("max_bytes = 1").max_files, 5);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn index_shifts_keeps_gaps_and_ignores_other_files() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         for (name, body) in [
+[?2004l[?2004h>             ("a.log", "active"),
+[?2004l[?2004h>             ("a.log.1", "one"),
+[?2004l[?2004h>             ("a.log.3.gz", "three"),
+[?2004l[?2004h>             ("a.log.5", "five"),
+[?2004l[?2004h>             ("a.log.bak", "x"),
+[?2004l[?2004h>             ("a.log.01", "x"),
+[?2004l[?2004h>             ("a.log.0", "x"),
+[?2004l[?2004h>             ("a.log.1.bz2", "x"),
+[?2004l[?2004h>             ("b.log.1", "x"),
+[?2004l[?2004h>             ("a.logs.1", "x"),
+[?2004l[?2004h>         ] {
+[?2004l[?2004h>             fs::write(dir.path().join(name), body).unwrap();
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let outcome = rotation("max_bytes = 1").rotate(&path).unwrap();
+[?2004l[?2004h>         assert!(outcome.rotated && outcome.errors.is_empty());
+[?2004l[?2004h>         assert_eq!(outcome.deleted, 1);
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             names(dir.path()),
+[?2004l[?2004h>             ["a.log.0", "a.log.01", "a.log.1", "a.log.1.bz2", "a.log.2", "a.log.4.gz", "a.log.bak", "a.logs.1", "b.log.1"]
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join("a.log.1")).unwrap(), "active");
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join("a.log.2")).unwrap(), "one");
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join("a.log.4.gz")).unwrap(), "three");
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn failed_rename_is_an_error_and_undoes_the_shift() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         let config = rotation("max_bytes = 1");
+[?2004l[?2004h>         assert!(config.rotate(&path).is_err());
+[?2004l[?2004h> 
+[?2004l[?2004h>         fs::write(&path, "active").unwrap();
+[?2004l[?2004h>         fs::write(dir.path().join("a.log.2"), "two").unwrap();
+[?2004l[?2004h>         fs::create_dir(dir.path().join("a.log.1")).unwrap();
+[?2004l[?2004h>         fs::write(dir.path().join("a.log.1").join("keep"), "x").unwrap();
+[?2004l[?2004h>         assert!(config.rotate(&path).is_err());
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log", "a.log.1", "a.log.2"]);
+[?2004l[?2004h> 
+[?2004l[?2004h>         fs::remove_dir_all(dir.path().join("a.log.1")).unwrap();
+[?2004l[?2004h>         assert!(config.rotate(&path).unwrap().rotated);
+[?2004l:[?2004h>         assert_eq!(names(dir.path()), ["a.log.1", "a.log.3"]);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l)[?2004h>     fn compresses_rotated_files() {
+[?2004l[?2004h>         for (kind, ext) in [("gzip", "gz"), ("zstd", "zst")] {
+[?2004l[?2004h>             let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>             let path = dir.path().join("a.log");
+[?2004l[?2004h>             let config = rotation(&format!("max_bytes = 1\ncompress = {kind:?}"));
+[?2004l[?2004h>             fs::write(&path, "first\n").unwrap();
+[?2004l[?2004h>             config.rotate(&path).unwrap();
+[?2004l[?2004h>             fs::write(&path, "second\n").unwrap();
+[?2004l[?2004h>             let outcome = config.rotate(&path).unwrap();
+[?2004l[?2004h>             assert!(outcome.errors.is_empty());
+[?2004l[?2004h>             assert_eq!(names(dir.path()), [format!("a.log.1.{ext}"), format!("a.log.2.{ext}")]);
+[?2004l[?2004h>             let read = |n: u32| {
+[?2004l[?2004h>                 let file = fs::File::open(dir.path().join(format!("a.log.{n}.{ext}"))).unwrap();
+[?2004l[?2004h>                 let mut out = String::new();
+[?2004l[?2004h>                 if ext == "gz" {
+[?2004l[?2004h>                     flate2::read::GzDecoder::new(file).read_to_string(&mut out).unwrap();
+[?2004l[?2004h>                 } else {
+[?2004l[?2004h>                     zstd::Decoder::new(file).unwrap().read_to_string(&mut out).unwrap();
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 out
+[?2004l[?2004h>             };
+[?2004l[?2004h>             assert_eq!(read(1), "second\n");
+[?2004l[?2004h>             assert_eq!(read(2), "first\n");
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     #[test]
+[?2004l[?2004h>     fn retention_by_total_size_and_age_keeps_the_newest() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         let config = rotation("max_bytes = 1\nmax_files = 10\nmax_total_bytes = 25");
+[?2004l[?2004h>         for _ in 0..4 {
+[?2004l[?2004h>             fs::write(&path, [b'x'; 10]).unwrap();
+[?2004l[?2004h>             config.rotate(&path).unwrap();
+[?2004l[?2004h>         }
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log.1", "a.log.2"]);
+[?2004l[?2004h> 
+[?2004l[?2004h>         // The newest file survives even when it alone exceeds the limit.
+[?2004l[?2004h>         fs::write(&path, [b'x'; 100]).unwrap();
+[?2004l[?2004h>         let outcome = config.rotate(&path).unwrap();
+[?2004l[?2004h>         assert_eq!(outcome.deleted, 2);
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log.1"]);
+[?2004l[?2004h> 
+[?2004lw[?2004h>         let config = rotation("max_bytes = 1\ndelete_after_secs = 1");
+[?2004l[?2004h>         std::thread::sleep(Duration::from_millis(2100));
+[?2004l[?2004h>         fs::write(&path, "new").unwrap();
+[?2004l[?2004h>         std::thread::sleep(Duration::from_millis(1100));
+[?2004l[?2004h>         let outcome = config.rotate(&path).unwrap();
+[?2004l[?2004h>         assert_eq!(outcome.deleted, 1);
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log.1"]);
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join("a.log.1")).unwrap(), "new");
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn timestamp_naming_collisions_and_retention() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         let config = rotation(
+[?2004l[?2004h>             "max_bytes = 1\nnaming = \"timestamp\"\ntimestamp_format = \"%Y-%m-%d\"\nmax_files = 3",
+[?2004l[?2004h>         );
+[?2004l[?2004h>         let today = Utc::now().format("%Y-%m-%d").to_string();
+[?2004l[?2004h>         for (name, body) in [
+[?2004l[?2004h>             ("a.log.2001-01-01", "old"),
+[?2004l[?2004h>             ("a.log.2001-01-01.2.gz", "old"),
+[?2004l[?2004h>             ("a.log.2001-01-02.zst", "old"),
+[?2004l[?2004h>             ("a.log.2001-1-1", "other"),
+[?2004l[?2004h>             ("a.log.2001-01-01.02", "other"),
+[?2004l[?2004h>             ("a.log.bak", "other"),
+[?2004l[?2004h>         ] {
+[?2004l[?2004h>             fs::write(dir.path().join(name), body).unwrap();
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for body in ["0", "1", "2"] {
+[?2004l[?2004h>             fs::write(&path, body).unwrap();
+[?2004l[?2004h>             assert!(config.rotate(&path).unwrap().errors.is_empty());
+[?2004l[?2004h>         }
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             names(dir.path()),
+[?2004l[?2004h>             [
+[?2004l[?2004h>                 "a.log.2001-01-01.02".to_string(),
+[?2004l[?2004h>                 "a.log.2001-1-1".to_string(),
+[?2004l[?2004h>                 format!("a.log.{today}"),
+[?2004l[?2004h>                 format!("a.log.{today}.1"),
+[?2004l[?2004h>                 format!("a.log.{today}.2"),
+[?2004l[?2004h>                 "a.log.bak".to_string(),
+[?2004l[?2004h>             ]
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join(format!("a.log.{today}.2"))).unwrap(), "2");
+[?2004l[?2004h> 
+[?2004l[?2004h>         // `P.T` is older than every `P.T.K`.
+[?2004l[?2004h>         fs::write(&path, "3").unwrap();
+[?2004l[?2004h>         config.rotate(&path).unwrap();
+[?2004l[?2004h>         assert!(!dir.path().join(format!("a.log.{today}")).exists());
+[?2004l[?2004h>         assert!(dir.path().join(format!("a.log.{today}.3")).exists());
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[tokio::test]
+[?2004l[?2004h>     async fn sink_rotates_by_size() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         fs::write(&path, "old\n").unwrap();
+[?2004l[?2004h>         let config = sink_config(&path, "rotation.max_bytes = 10\nrotation.max_files = 2").unwrap();
+[?2004l[?2004h>         // 4 existing bytes + 5 fit, exactly 10 does not rotate, a huge event stands alone.
+[?2004l[?2004h>         run(&config, &["aaaa", "bbbb", "cccc", "0123456789abcdef", "dddd", "eeee"]).await;
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log", "a.log.1", "a.log.2"]);
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(&path).unwrap(), "dddd\neeee\n");
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join("a.log.1")).unwrap(), "0123456789abcdef\n");
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join("a.log.2")).unwrap(), "bbbb\ncccc\n");
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[tokio::test]
+[?2004l[?2004h>     async fn sink_without_rotation_never_rotates() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         let config = sink_config(&path, "").unwrap();
+[?2004l[?2004h>         assert!(config.rotation.is_none());
+[?2004l[?2004h>         run(&config, &["aaaa", "bbbb", "cccc"]).await;
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log"]);
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(&path).unwrap(), "aaaa\nbbbb\ncccc\n");
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[tokio::test]
+[?2004l[?2004h>     async fn sink_rejects_invalid_rotation() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         assert!(sink_config(&path, "rotation.max_bytes = 1\nrotation.nope = 1").is_err());
+[?2004l[?2004h>         for extra in [
+[?2004l[?2004h>             "rotation.max_files = 2",
+[?2004l[?2004h>             "rotation.max_bytes = 0",
+[?2004l[?2004h>             "compression = \"gzip\"\nrotation.max_bytes = 1\nrotation.compress = \"gzip\"",
+[?2004l[?2004h>         ] {
+[?2004l[?2004h>             let config = sink_config(&path, extra).unwrap();
+[?2004l[?2004h>             assert!(FileSink::new(&config, SinkContext::default()).is_err(), "{extra}");
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[tokio::test]
+[?2004l[?2004h>     async fn sink_rotates_by_age_without_events() {
+[?2004l[?2004h>         let dir = tempfile::tempdir().unwrap();
+[?2004l[?2004h>         let path = dir.path().join("a.log");
+[?2004l[?2004h>         let config = sink_config(&path, "rotation.max_age_secs = 1").unwrap();
+[?2004l[?2004h>         let sink = FileSink::new(&config, SinkContext::default()).unwrap();
+[?2004l[?2004h>         let (mut tx, rx) = futures::channel::mpsc::channel::<Event>(8);
+[?2004l[?2004h>         let task = tokio::spawn(VectorSink::from_event_streamsink(sink).run(Box::pin(rx.map(Into::into))));
+[?2004l[?2004h> 
+[?2004l[?2004h>         use futures::SinkExt as _;
+[?2004l[?2004h>         tx.send(Event::Log(LogEvent::from("first"))).await.unwrap();
+[?2004l[?2004h>         tokio::time::sleep(Duration::from_millis(1900)).await;
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log.1"]);
+[?2004l[?2004h>         tx.send(Event::Log(LogEvent::from("second"))).await.unwrap();
+[?2004l[?2004h>         drop(tx);
+[?2004l[?2004h>         task.await.unwrap().unwrap();
+[?2004l[?2004h>         // Shutdown does not rotate.
+[?2004l[?2004h>         assert_eq!(names(dir.path()), ["a.log", "a.log.1"]);
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+[?2004l[?2004h>         assert_eq!(fs::read_to_string(dir.path().join("a.log.1")).unwrap(), "first\n");
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> '''
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> 
+[?2004l[?2004h> p='src/sinks/file/mod.rs'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> old='''        if let Some(reason) = self.pending_rotations.get(&path).copied() {
+[?2004l[?2004h>             self.close_for_rotation(&path).await;
+[?2004l[?2004h>             if !self.rotate(&path, reason, 1).await {
+[?2004l[?2004h> '''
+[?2004l[?2004h> assert s.count(old)==1
+[?2004l[?2004h> s=s.replace(old,'''        if let Some(reason) = self.pending_rotations.get(&path).copied() {
+[?2004l[?2004h>             self.close_for_rotation(&path).await;
+[?2004l[?2004h>             let missing = matches!(
+[?2004l[?2004h>                 fs::symlink_metadata(&bytes_path).await,
+[?2004l[?2004h>                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
+[?2004l[?2004h>             );
+[?2004l[?2004h>             if missing {
+[?2004l[?2004h>                 // The file is gone, so there is nothing left to rotate.
+[?2004l[?2004h>                 self.pending_rotations.remove(&path);
+[?2004l[?2004h>             } else if !self.rotate(&path, reason, 1).await {
+[?2004l[?2004h> ''')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[1]+  Done                    ( cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test.log 2>&1; cargo test --offline -p vector-common metric_name >> /tmp/test.log 2>&1; echo DONE >> /tmp/test.log )
+[?2004hroot@f2feb26278f8:/app# grep -n 'DONE\|test result' /tmp/test.log
+[?2004l35:test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 442 filtered out; finished in 3.03s
+127:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.00s
+129:DONE
+[?2004hroot@f2feb26278f8:/app# (cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test2.log 2>&1; echo DONE >> /tmp/test2.log) &&
+[?2004l[1] 9266
+[?2004hroot@f2feb26278f8:/app# grep -n 'test result\|FAILED\|failed\|panicked\|^error\|DONE' -A6 /tmp/test2.log | head -80; tail -3 /tmp/test2.log
+[?2004l2:error[E0659]: `fs` is ambiguous
+3-   --> src/sinks/file/rotation.rs:515:33
+4-    |
+5-515 |         let mut names: Vec<_> = fs::read_dir(dir)
+6-    |                                 ^^ ambiguous name
+7-    |
+8-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+22:error[E0659]: `fs` is ambiguous
+23-   --> src/sinks/file/rotation.rs:594:13
+24-    |
+25-594 |             fs::write(dir.path().join(name), body).unwrap();
+26-    |             ^^ ambiguous name
+27-    |
+28-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+42:error[E0659]: `fs` is ambiguous
+43-   --> src/sinks/file/rotation.rs:603:20
+44-    |
+45-603 |         assert_eq!(fs::read_to_string(dir.path().join("a.log.1")).unwrap(), "active");
+46-    |                    ^^ ambiguous name
+47-    |
+48-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+62:error[E0659]: `fs` is ambiguous
+63-   --> src/sinks/file/rotation.rs:604:20
+64-    |
+65-604 |         assert_eq!(fs::read_to_string(dir.path().join("a.log.2")).unwrap(), "one");
+66-    |                    ^^ ambiguous name
+67-    |
+68-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+82:error[E0659]: `fs` is ambiguous
+83-   --> src/sinks/file/rotation.rs:605:20
+84-    |
+85-605 |         assert_eq!(fs::read_to_string(dir.path().join("a.log.4.gz")).unwrap(), "three");
+86-    |                    ^^ ambiguous name
+87-    |
+88-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+102:error[E0659]: `fs` is ambiguous
+103-   --> src/sinks/file/rotation.rs:615:9
+104-    |
+105-615 |         fs::write(&path, "active").unwrap();
+106-    |         ^^ ambiguous name
+107-    |
+108-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+122:error[E0659]: `fs` is ambiguous
+123-   --> src/sinks/file/rotation.rs:616:9
+124-    |
+125-616 |         fs::write(dir.path().join("a.log.2"), "two").unwrap();
+126-    |         ^^ ambiguous name
+127-    |
+128-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+142:error[E0659]: `fs` is ambiguous
+143-   --> src/sinks/file/rotation.rs:617:9
+144-    |
+145-617 |         fs::create_dir(dir.path().join("a.log.1")).unwrap();
+146-    |         ^^ ambiguous name
+147-    |
+148-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+162:error[E0659]: `fs` is ambiguous
+163-   --> src/sinks/file/rotation.rs:618:9
+164-    |
+165-618 |         fs::write(dir.path().join("a.log.1").join("keep"), "x").unwrap();
+166-    |         ^^ ambiguous name
+167-    |
+168-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+182:error[E0659]: `fs` is ambiguous
+183-   --> src/sinks/file/rotation.rs:622:9
+184-    |
+185-622 |         fs::remove_dir_all(dir.path().join("a.log.1")).unwrap();
+186-    |         ^^ ambiguous name
+187-    |
+188-    = note: ambiguous because of multiple glob imports of a name in the same module
+--
+[1]+  Done                    ( cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test2.log 2>&1; echo DONE >> /tmp/test2.log )
+For more information about an error, try `rustc --explain E0599`.
+error: could not compile `vector` (lib test) due to 56 previous errors
+DONE
+[?2004hroot@f2feb26278f8:/app# clear; python3 - <<'EOF'
+[?2004l[?2004h> p='src/sinks/file/rotation.rs'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> old='    use std::io::Read as _;\n'
+[?2004l[?2004h> assert s.count(old)==1
+[?2004l[?2004h> s=s.replace(old,'    use std::{fs, io::Read as _};\n')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@f2feb26278f8:/app# (cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test2.log 2>&1; echo DONE >> /tmp/test2.log) &&
+[?2004l[1] 9312
+[?2004hroot@f2feb26278f8:/app# grep -n 'test result\|FAILED\|failed\|panicked\|^error\|DONE' -A9 /tmp/test2.log | head -70; tail -3 /tmp/test2.log
+[?2004l6:test sinks::file::rotation::tests::failed_rename_is_an_error_and_undoes_the_shift ... ok
+7-test sinks::file::rotation::tests::index_shifts_keeps_gaps_and_ignores_other_files ... ok
+8-test sinks::file::rotation::tests::compresses_rotated_files ... ok
+9-test sinks::file::rotation::tests::sink_rejects_invalid_rotation ... ok
+10-test sinks::file::rotation::tests::sink_rotates_by_age_without_events ... ok
+11:test sinks::file::rotation::tests::sink_rotates_by_size ... FAILED
+12:test sinks::file::rotation::tests::sink_without_rotation_never_rotates ... FAILED
+13-test sinks::file::rotation::tests::timestamp_naming_collisions_and_retention ... ok
+14:test sinks::file::rotation::tests::validation ... FAILED
+15-test sinks::file::tests::confine_allows_legit_partition ... ok
+16-test sinks::file::tests::confine_collapses_absolute_injection_into_base ... ok
+17-test sinks::file::tests::confine_drops_dotdot_traversal ... ok
+18-test sinks::file::tests::create_dirs_nofollow_allows_system_symlinks_above_base ... ok
+19-test sinks::file::tests::create_dirs_nofollow_rejects_intermediate_symlink ... ok
+20-test sinks::file::tests::escape_hatch_bypasses_confinement_even_when_base_derivable ... ok
+21-test sinks::file::tests::escape_hatch_suppresses_build_error ... ok
+22-test sinks::file::tests::generate_config ... ok
+23-test sinks::file::tests::log_many_partitions ... ok
+--
+40:thread 'sinks::file::rotation::tests::sink_rotates_by_size' (9597) panicked at src/test_util/components.rs:548:16:
+41-Failed to assert compliance, errors:
+42-  - Missing metric `component_sent_bytes_total{file,protocol}`
+43-    -> Found similar metric `component_sent_bytes_total{protocol}`
+44-
+45-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+46-
+47----- sinks::file::rotation::tests::sink_without_rotation_never_rotates stdout ----
+48-
+49:thread 'sinks::file::rotation::tests::sink_without_rotation_never_rotates' (9599) panicked at src/test_util/components.rs:548:16:
+50-Failed to assert compliance, errors:
+51-  - Missing metric `component_sent_bytes_total{file,protocol}`
+52-    -> Found similar metric `component_sent_bytes_total{protocol}`
+53-
+54-
+55----- sinks::file::rotation::tests::validation stdout ----
+56-
+57:thread 'sinks::file::rotation::tests::validation' (9602) panicked at src/sinks/file/rotation.rs:511:30:
+58-called `Result::unwrap()` on an `Err` value: Error { message: "duplicate key", input: Some("max_bytes = 1\nmax_age_secs = 1\nmax_bytes = 0"), keys: [], span: Some(31..40) }
+59-
+60-
+61-failures:
+62-    sinks::file::rotation::tests::sink_rotates_by_size
+63-    sinks::file::rotation::tests::sink_without_rotation_never_rotates
+64-    sinks::file::rotation::tests::validation
+65-
+66:test result: FAILED. 26 passed; 3 failed; 0 ignored; 0 measured; 442 filtered out; finished in 4.94s
+67-
+68:error: test failed, to rerun pass `--lib`
+69:DONE
+[1]+  Done                    ( cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test2.log 2>&1; echo DONE >> /tmp/test2.log )
+
+error: test failed, to rerun pass `--lib`
+DONE
+[?2004hroot@f2feb26278f8:/app# clear; python3 - <<'EOF'
+[?2004l[?2004h> p='src/sinks/file/rotation.rs'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> old='''            "path = {:?}\\nencoding.codec = \\"text\\"\\n{extra}",'''
+[?2004l[?2004h> assert s.count(old)==1, s.count(old)
+[?2004l[?2004h> s=s.replace(old,'''            "path = {:?}\\nencoding.codec = \\"text\\"\\ninternal_metrics.include_file_tag = true\\n{extra}",''')
+[?2004l[?2004h> old='''            assert!(ok(&format!("max_bytes = 1\\nmax_age_secs = 1\\n{key} = 0")).is_err(), "{key}");
+[?2004l[?2004h> '''
+[?2004l[?2004h> assert s.count(old)==1, s.count(old)
+[?2004l[?2004h> s=s.replace(old,'''            let mut lines: Vec<String> = ["max_bytes = 1", "max_age_secs = 1"]
+[?2004l[?2004h>                 .iter()
+[?2004l[?2004h>                 .filter(|line| !line.starts_with(key))
+[?2004l[?2004h>                 .map(|line| line.to_string())
+[?2004l[?2004h>                 .collect();
+[?2004l[?2004h>             lines.push(format!("{key} = 0"));
+[?2004l[?2004h>             assert!(ok(&lines.join("\\n")).is_err(), "{key}");
+[?2004l[?2004h> ''')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@f2feb26278f8:/app# (cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test2.log 2>&1; echo DONE >> /tmp/test2.log) &&
+[?2004l[1] 9667
+[?2004hroot@f2feb26278f8:/app# grep -n 'test result\|FAILED\|failed\|panicked\|^error\|DONE' -A9 /tmp/test2.log | head -60; tail -3 /tmp/test2.log
+[?2004l6:test sinks::file::rotation::tests::failed_rename_is_an_error_and_undoes_the_shift ... ok
+7-test sinks::file::rotation::tests::index_shifts_keeps_gaps_and_ignores_other_files ... ok
+8-test sinks::file::rotation::tests::compresses_rotated_files ... ok
+9-test sinks::file::rotation::tests::sink_rejects_invalid_rotation ... ok
+10-test sinks::file::rotation::tests::sink_rotates_by_age_without_events ... ok
+11-test sinks::file::rotation::tests::sink_rotates_by_size ... ok
+12-test sinks::file::rotation::tests::sink_without_rotation_never_rotates ... ok
+13-test sinks::file::rotation::tests::timestamp_naming_collisions_and_retention ... ok
+14-test sinks::file::rotation::tests::validation ... ok
+15-test sinks::file::tests::confine_allows_legit_partition ... ok
+--
+36:test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 442 filtered out; finished in 4.94s
+37-
+38:DONE
+[1]+  Done                    ( cargo test --offline --no-default-features --features sinks-file --lib sinks::file > /tmp/test2.log 2>&1; echo DONE >> /tmp/test2.log )
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 442 filtered out; finished in 4.94s
+
+DONE
+[?2004hroot@f2feb26278f8:/app# clear; grep -n 'test result\|FAILED\|DONE' /tmp/test.log; grep -n 'name = "files"' -B2 -A6 Cargo.toml | head -20
+[?2004l[H[J[3J35:test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 442 filtered out; finished in 3.03s
+127:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.00s
+129:DONE
+[?2004hroot@f2feb26278f8:/app# (cargo test --offline -p vector-common metric_name > /tmp/mn.log 2>&1; cargo clippy --offline --no-default-features --features sinks-filee --lib --tests -- -D warnings > /tmp/clippy.log 2>&1; echo DONE >> /tmp/clippy.log) &
+[?2004l[1] 10030
+[?2004hroot@f2feb26278f8:/app# grep -n 'test result\|FAILED' /tmp/mn.log; grep -n '^error\|^warning' -A12 /tmp/clippy.log | head -60; tail -3 /tmp/clippy.log
+[?2004l7:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.00s
+[1]+  Done                    ( cargo test --offline -p vector-common metric_name > /tmp/mn.log 2>&1; cargo clippy --offline --no-default-features --features sinks-file --lib --tests -- -D warnings > /tmp/clippy.log 2>&1; echo DONE >> /tmp/clippy.log )
+1:error: 'cargo-clippy' is not installed for the toolchain '1.96.1-x86_64-unknown-linux-gnu'.
+2-help: run `rustup component add clippy` to install it
+3-DONE
+error: 'cargo-clippy' is not installed for the toolchain '1.96.1-x86_64-unknown-linux-gnu'.
+help: run `rustup component add clippy` to install it
+DONE
+[?2004hroot@f2feb26278f8:/app# clear; grep -n 'name = "files"' -B3 -A6 Cargo.toml | head -20; rustfmt --version 2>&1 | head -2
+[?2004l[H[J[3Jerror: 'rustfmt' is not installed for the toolchain '1.96.1-x86_64-unknown-linux-gnu'.
+help: run `rustup component add rustfmt` to install it
+[?2004hroot@f2feb26278f8:/app# rustfmt --edition 2024 src/sinks/file/rotation.rs src/sinks/file/mod.rs src/internal_events/file.rs lib/vector-common/src/internal_event//metric_name.rs 2>&1 | tail -5; git status --short
+[?2004lerror: 'rustfmt' is not installed for the toolchain '1.96.1-x86_64-unknown-linux-gnu'.
+help: run `rustup component add rustfmt` to install it
+Refresh index:  97% (4326/4436)Refresh index:  98% (4348/4436)Refresh index:  99% (4392/4436)Refresh index: 100% (4436/4436)Refresh index: 100% (4436/4436), done.
+ [31mM[m benches/files.rs
+ [31mM[m lib/vector-common/src/internal_event/metric_name.rs
+ [31mM[m src/internal_events/file.rs
+ [31mM[m src/sinks/file/mod.rs
+[31m??[m src/sinks/file/rotation.rs
+[?2004hroot@f2feb26278f8:/app# (cargo check --offline --no-default-features --features 'sinks-file sources-file transforms-remap' --bench files > /tmp/bench.log 2>&1; eecho DONE >> /tmp/bench.log) &
+[?2004l[1] 10226
+[?2004hroot@f2feb26278f8:/app# grep -n '^error' -A10 /tmp/bench.log | head -40; tail -3 /tmp/bench.log
+[?2004l1:error: no bench target named `files` in default-run packages
+2-help: available bench targets:
+3-    default
+4-    distribution_statistic
+5-    dnstap
+6-    enrichment_tables
+7-    languages
+8-    loki
+9-    remap
+10-    transform
+11-DONE
+[1]+  Done                    ( cargo check --offline --no-default-features --features 'sinks-file sources-file transforms-remap' --bench files > /tmp/bench.log 2>&1; echo DONE >> /tmp/bench.log )
+    remap
+    transform
+DONE
+[?2004hroot@f2feb26278f8:/app# clear; grep -n 'name = "default"' -B3 -A6 Cargo.toml; grep -n '^benches = \|^benches=' -A12 Cargo.toml | head -30
+[?2004l[H[J[3J1216-proptest = ["dep:proptest", "dep:proptest-derive", "vrl/proptest"]
+1217-
+1218-[[bench]]
+1219:name = "default"
+1220-harness = false
+1221-required-features = ["benches"]
+1222-
+1223-[[bench]]
+1224-name = "dnstap"
+1225-path = "benches/dnstap/mod.rs"
+1198:benches = [
+1199-  "sinks-file",
+1200-  "sinks-http",
+1201-  "sinks-socket",
+1202-  "sources-file",
+1203-  "sources-socket",
+1204-  "sources-syslog",
+1205-  "transforms-lua",
+1206-  "transforms-sample",
+1207-]
+1208-dnstap-benches = ["sources-dnstap"]
+1209-language-benches = ["sinks-socket", "sources-socket", "transforms-lua", "transforms-remap"]
+1210-# Separate benching process for metrics due to the nature of the bootstrap procedures.
+[?2004hroot@f2feb26278f8:/app# clear; (cargo check --offline --no-default-features --features benches --bench default > /tmp/bench.log 2>&1; echo DONE >> /tmp/bench.logg) &
+[?2004l[H[J[3J[1] 10292
+[?2004hroot@f2feb26278f8:/app# grep -n '^error' -A10 /tmp/bench.log | head -40; tail -3 /tmp/bench.log
+[?2004l   Compiling vector-config-macros v0.1.0 (/app/lib/vector-config-macros)
+    Checking serde_with v3.21.0
+    Checking http v1.5.0
+[?2004hroot@f2feb26278f8:/app# grep -n '^error' -A10 /tmp/bench.log | head -40; tail -3 /tmp/bench.log
+[?2004l[1]+  Done                    ( cargo check --offline --no-default-features --features benches --bench default > /tmp/bench.log 2>&1; echo DONE >> /tmp/bench.log )
+    Checking assert_cmd v2.2.2
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 54s
+DONE
+[?2004hroot@f2feb26278f8:/app# clear; ls changelog.d | head -5; cat > changelog.d/file_sink_rotation.feature.md <<'EOF'
+[?2004l[?2004h> The `file` sink now supports optional output file rotation through the new `rotation` table: files can be rotated by size (`max_bytes`) or age (`max_age_secs`)), named by index or timestamp, optionally compressed, and pruned by count, total size or age. Adds the `file_rotations_total` and `file_rotated_files_deleted_tootal` internal metrics.
+[?2004l[?2004h> 
+[?2004l[?2004h> authors: vector-contributors
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J19397_azure_blob_append_blob.enhancement.md
+19656_prometheus_scrape_headers.enhancement.md
+23000_loki_sink_healthcheck_uri.enhancement.md
+24300_systemd_socket_activation.fix.md
+24410_aggregate_event_time_aggregation.feature.md
+[?2004hroot@f2feb26278f8:/app# git status --short; git diff --stat
+[?2004l [31mM[m benches/files.rs
+ [31mM[m lib/vector-common/src/internal_event/metric_name.rs
+ [31mM[m src/internal_events/file.rs
+ [31mM[m src/sinks/file/mod.rs
+[31m??[m changelog.d/file_sink_rotation.feature.md
+[31m??[m src/sinks/file/rotation.rs
+ benches/files.rs                                    |   2 [32m+[m
+ lib/vector-common/src/internal_event/metric_name.rs |   4 [32m++[m
+ src/internal_events/file.rs                         |  24 [32m++++++++[m
+ src/sinks/file/mod.rs                               | 329 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[31m-------
+---------[m
+ 4 files changed, 307 insertions(+), 52 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K[?2004hroot@f2feb26278f8:/app# clear; git status --short
+[?2004l[H[J[3J [31mM[m benches/files.rs
+ [31mM[m lib/vector-common/src/internal_event/metric_name.rs
+ [31mM[m src/internal_events/file.rs
+ [31mM[m src/sinks/file/mod.rs
+[31m??[m changelog.d/file_sink_rotation.feature.md
+[31m??[m src/sinks/file/rotation.rs
+[?2004hroot@f2feb26278f8:/app# 

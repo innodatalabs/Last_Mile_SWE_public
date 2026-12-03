@@ -1,0 +1,2676 @@
+[?2004hroot@a22f4882916d:/app# cat upstream/resolver.go
+[?2004lpackage upstream
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
+	"github.com/AdguardTeam/dnsproxy/proxyutil"
+	"github.com/AdguardTeam/golibs/errors"
+	"github.com/miekg/dns"
+)
+
+// Resolver resolves the hostnames to IP addresses.  Note, that [net.Resolver]
+// from standard library also implements this interface.
+type Resolver = bootstrap.Resolver
+
+// StaticResolver is a resolver which always responds with an underlying slice
+// of IP addresses.
+type StaticResolver = bootstrap.StaticResolver
+
+// ParallelResolver is a slice of resolvers that are queried concurrently until
+// the first successful response is returned, as opposed to all resolvers being
+// queried in order in [ConsequentResolver].
+type ParallelResolver = bootstrap.ParallelResolver
+
+// ConsequentResolver is a slice of resolvers that are queried in order until
+// the first successful non-empty response, as opposed to just successful
+// response requirement in [ParallelResolver].
+type ConsequentResolver = bootstrap.ConsequentResolver
+
+// UpstreamResolver is a wrapper around Upstream that implements the
+// [bootstrap.Resolver] interface.
+type UpstreamResolver struct {
+	// Upstream is used for lookups.  It must not be nil.
+	Upstream
+}
+
+// NewUpstreamResolver creates an upstream that can be used as bootstrap
+// [Resolver].  resolverAddress format is the same as in the
+// [AddressToUpstream].  If the upstream can't be used as a bootstrap, the
+// returned error will have the underlying type of [NotBootstrapError], and r
+// itself will be fully usable.  Closing r.Upstream is caller's responsibility.
+func NewUpstreamResolver(resolverAddress string, opts *Options) (r *UpstreamResolver, err error) {
+	upsOpts := &Options{}
+
+	// TODO(ameshkov):  Aren't other options needed here?
+	if opts != nil {
+		upsOpts.Timeout = opts.Timeout
+		upsOpts.VerifyServerCertificate = opts.VerifyServerCertificate
+		upsOpts.PreferIPv6 = opts.PreferIPv6
+		upsOpts.Logger = opts.Logger
+	}
+
+	ups, err := AddressToUpstream(resolverAddress, upsOpts)
+	if err != nil {
+		err = fmt.Errorf("upstream bootstrap: creating upstream: %w", err)
+
+		return nil, err
+	}
+
+	return &UpstreamResolver{Upstream: ups}, validateBootstrap(ups)
+}
+
+// NotBootstrapError is returned by [AddressToUpstream] when the parsed upstream
+// can't be used as a bootstrap and wraps the actual reason.
+type NotBootstrapError struct {
+	// err is the actual reason why the upstream can't be used as a bootstrap.
+	err error
+}
+
+// type check
+var _ error = NotBootstrapError{}
+
+// Error implements the [error] interface for NotBootstrapError.
+func (e NotBootstrapError) Error() (msg string) {
+	return fmt.Sprintf("not a bootstrap: %s", e.err)
+}
+
+// type check
+var _ errors.Wrapper = NotBootstrapError{}
+
+// Unwrap implements the [errors.Wrapper] interface.
+func (e NotBootstrapError) Unwrap() (reason error) {
+	return e.err
+}
+
+// validateBootstrap returns an error if u can't be used as a bootstrap.
+func validateBootstrap(u Upstream) (err error) {
+	var upsURL *url.URL
+	switch u := u.(type) {
+	case *dnsCrypt:
+		return nil
+	case *plainDNS:
+		upsURL = u.addr
+	case *dnsOverTLS:
+		upsURL = u.addr
+	case *dnsOverHTTPS:
+		upsURL = u.addr
+	case *dnsOverQUIC:
+		upsURL = u.addr
+	default:
+		return fmt.Errorf("unknown upstream type: %T", u)
+	}
+
+	// Make sure the upstream doesn't need a bootstrap.
+	_, err = netip.ParseAddr(upsURL.Hostname())
+	if err != nil {
+		return NotBootstrapError{err: err}
+	}
+
+	return nil
+}
+
+// type check
+var _ Resolver = &UpstreamResolver{}
+
+// LookupNetIP implements the [Resolver] interface for *UpstreamResolver.  It
+// doesn't consider the TTL of the DNS records.
+//
+// TODO(e.burkov):  Investigate why the empty slice is returned instead of nil.
+func (r *UpstreamResolver) LookupNetIP(
+	ctx context.Context,
+	network bootstrap.Network,
+	host string,
+) (ips []netip.Addr, err error) {
+	if host == "" {
+		return nil, nil
+	}
+
+	host = dns.Fqdn(strings.ToLower(host))
+
+	res, err := r.lookupNetIP(ctx, network, host)
+	if err != nil {
+		return []netip.Addr{}, err
+	}
+
+	return res.addrs, err
+}
+
+// ipResult reflects a single A/AAAA record from the DNS response.  It's used
+// to cache the results of lookups.
+type ipResult struct {
+	expire time.Time
+	addrs  []netip.Addr
+}
+
+// lookupNetIP performs a DNS lookup of host and returns the result.  network
+// must be either [bootstrap.NetworkIP4], [bootstrap.NetworkIP6], or
+// [bootstrap.NetworkIP].  host must be in a lower-case FQDN form.
+func (r *UpstreamResolver) lookupNetIP(
+	ctx context.Context,
+	network bootstrap.Network,
+	host string,
+) (result *ipResult, err error) {
+	switch network {
+	case bootstrap.NetworkIP4, bootstrap.NetworkIP6:
+		return r.request(ctx, host, network)
+	case bootstrap.NetworkIP:
+		// Go on.
+	default:
+		return result, fmt.Errorf("unsupported network %s", network)
+	}
+
+	resCh := make(chan any, 2)
+	go r.resolveAsync(ctx, resCh, host, bootstrap.NetworkIP4)
+	go r.resolveAsync(ctx, resCh, host, bootstrap.NetworkIP6)
+
+	var errs []error
+	result = &ipResult{}
+
+	for range 2 {
+		switch res := <-resCh; res := res.(type) {
+		case error:
+			errs = append(errs, res)
+		case *ipResult:
+			if result.expire.Equal(time.Time{}) || res.expire.Before(result.expire) {
+				result.expire = res.expire
+			}
+			result.addrs = append(result.addrs, res.addrs...)
+		}
+	}
+
+	return result, errors.Join(errs...)
+}
+
+// request performs a single DNS lookup of host and returns all the valid
+// addresses from the answer section of the response.  network must be either
+// [bootstrap.NetworkIP4], or [bootstrap.NetworkIP6].  host must be in a
+// lower-case FQDN form.
+//
+// TODO(e.burkov):  Consider NS and Extra sections when setting TTL.  Check out
+// what RFCs say about it.
+func (r *UpstreamResolver) request(
+	ctx context.Context,
+	host string,
+	n bootstrap.Network,
+) (res *ipResult, err error) {
+	var qtype uint16
+	switch n {
+	case bootstrap.NetworkIP4:
+		qtype = dns.TypeA
+	case bootstrap.NetworkIP6:
+		qtype = dns.TypeAAAA
+	default:
+		panic(fmt.Sprintf("unsupported network %q", n))
+	}
+
+	req := &dns.Msg{
+		Id:               dns.Id(),
+		RecursionDesired: true,
+		Question: []dns.Question{{
+			Name:   host,
+			Qtype:  qtype,
+			Qclass: dns.ClassINET,
+		}},
+	}
+
+	// As per [Upstream.Exchange] documentation, the response is always returned
+	// if no error occurred.
+	resp, err := r.Exchange(ctx, req)
+	if err != nil {
+		return res, err
+	}
+
+	res = &ipResult{
+		expire: time.Now(),
+		addrs:  make([]netip.Addr, 0, len(resp.Answer)),
+	}
+	var minTTL uint32 = math.MaxUint32
+
+	for _, rr := range resp.Answer {
+		ip := proxyutil.IPFromRR(rr)
+		if !ip.IsValid() {
+			continue
+		}
+
+		res.addrs = append(res.addrs, ip)
+		minTTL = min(minTTL, rr.Header().Ttl)
+	}
+	res.expire = res.expire.Add(time.Duration(minTTL) * time.Second)
+
+	return res, nil
+}
+
+// resolveAsync performs a single DNS lookup and sends the result to ch.  It's
+// intended to be used as a goroutine.
+func (r *UpstreamResolver) resolveAsync(
+	ctx context.Context,
+	resCh chan<- any,
+	host, network string,
+) {
+	res, err := r.request(ctx, host, network)
+	if err != nil {
+		resCh <- err
+	} else {
+		resCh <- res
+	}
+}
+
+// CachingResolver is a [Resolver] that caches the results of lookups.  It's
+// required to be created with [NewCachingResolver].
+type CachingResolver struct {
+	// resolver is the underlying resolver to use for lookups.
+	resolver *UpstreamResolver
+
+	// mu protects cache and it's elements.
+	mu *sync.RWMutex
+
+	// cache is the set of resolved hostnames mapped to cached addresses.
+	//
+	// TODO(e.burkov):  Use expiration cache.
+	cache map[string]*ipResult
+}
+
+// NewCachingResolver creates a new caching resolver that uses r for lookups.
+func NewCachingResolver(r *UpstreamResolver) (cr *CachingResolver) {
+	return &CachingResolver{
+		resolver: r,
+		mu:       &sync.RWMutex{},
+		cache:    map[string]*ipResult{},
+	}
+}
+
+// type check
+var _ Resolver = (*CachingResolver)(nil)
+
+// LookupNetIP implements the [Resolver] interface for *CachingResolver.
+//
+// TODO(e.burkov):  It may appear that several concurrent lookup results rewrite
+// each other in the cache.
+func (r *CachingResolver) LookupNetIP(
+	ctx context.Context,
+	network bootstrap.Network,
+	host string,
+) (addrs []netip.Addr, err error) {
+	now := time.Now()
+	host = dns.Fqdn(strings.ToLower(host))
+
+	addrs = r.findCached(host, now)
+	if addrs != nil {
+		return slices.Clone(addrs), nil
+	}
+
+	res, err := r.resolver.lookupNetIP(ctx, network, host)
+	if err != nil {
+		return []netip.Addr{}, err
+	}
+
+	r.setCached(host, res)
+
+	return slices.Clone(res.addrs), nil
+}
+
+// findCached returns the cached addresses for host if it's not expired yet, and
+// the corresponding cached result, if any.  It's safe for concurrent use.
+func (r *CachingResolver) findCached(host string, now time.Time) (addrs []netip.Addr) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	res, ok := r.cache[host]
+	if !ok || res.expire.Before(now) {
+		return nil
+	}
+
+	return res.addrs
+}
+
+// setCached sets the result into the address cache for host.  It's safe for
+// concurrent use.
+func (r *CachingResolver) setCached(host string, res *ipResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.cache[host] = res
+}
+[?2004hroot@a22f4882916d:/app# cat upstream/upstream.go
+[?2004l// Package upstream implements DNS clients for all known DNS encryption
+// protocols.
+package upstream
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/AdguardTeam/dnscrypt"
+	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
+	"github.com/AdguardTeam/golibs/errors"
+	"github.com/AdguardTeam/golibs/logutil/slogutil"
+	"github.com/AdguardTeam/golibs/netutil"
+	"github.com/ameshkov/dnsstamps"
+	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlogwriter"
+)
+
+// Upstream is an interface for a DNS resolver.  All the methods must be safe
+// for concurrent use.
+type Upstream interface {
+	// Exchange sends req to this upstream and returns the response that has
+	// been received or an error if something went wrong.  The implementations
+	// must not modify req as well as the caller must not modify it until the
+	// method returns.  It shouldn't be called after closing.  req must not be
+	// nil.
+	Exchange(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error)
+
+	// Address returns the human-readable address of the upstream DNS resolver.
+	// It may differ from what was passed to [AddressToUpstream].
+	Address() (addr string)
+
+	// Closer used to close the upstreams properly.
+	io.Closer
+}
+
+// QUICTracer creates [qlogwriter.Trace] instances for QUIC connection tracing.
+type QUICTracer interface {
+	// TraceForConnection creates a [qlogwriter.Trace] specific for a given
+	// role and connection ID.
+	TraceForConnection(
+		ctx context.Context,
+		isClient bool,
+		connID quic.ConnectionID,
+	) (trace qlogwriter.Trace)
+}
+
+// Options for AddressToUpstream func.  With these options we can configure the
+// upstream properties.
+type Options struct {
+	// Logger is used for logging during parsing and upstream exchange.  If nil,
+	// [slog.Default] is used.
+	Logger *slog.Logger
+
+	// VerifyServerCertificate is used to set the VerifyPeerCertificate property
+	// of the *tls.Config for DNS-over-HTTPS, DNS-over-QUIC, and DNS-over-TLS.
+	VerifyServerCertificate func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error
+
+	// VerifyConnection is used to set the VerifyConnection property
+	// of the *tls.Config for DNS-over-HTTPS, DNS-over-QUIC, and DNS-over-TLS.
+	VerifyConnection func(state tls.ConnectionState) error
+
+	// VerifyDNSCryptCertificate is the callback the DNSCrypt server certificate
+	// will be passed to.  It's called in dnsCrypt.exchangeDNSCrypt.
+	// Upstream.Exchange method returns any error caused by it.
+	VerifyDNSCryptCertificate func(cert *dnscrypt.Certificate) error
+
+	// QUICTracer allows tracing every QUIC connection and logging every packet
+	// that goes through.
+	QUICTracer QUICTracer
+
+	// RootCAs is the CertPool that must be used by all upstreams.  Redefining
+	// RootCAs makes sense on iOS to overcome the 15MB memory limit of the
+	// NEPacketTunnelProvider.
+	RootCAs *x509.CertPool
+
+	// CipherSuites is a custom list of TLSv1.2 ciphers.
+	CipherSuites []uint16
+
+	// Bootstrap is used to resolve upstreams' hostnames.  If nil, the
+	// [net.DefaultResolver] will be used.
+	Bootstrap Resolver
+
+	// HTTPVersions is a list of HTTP versions that should be supported by the
+	// DNS-over-HTTPS client.  If not set, HTTP/1.1 and HTTP/2 will be used.
+	HTTPVersions []HTTPVersion
+
+	// Timeout is the default upstream timeout.  It's also used as a timeout for
+	// bootstrap DNS requests.  Zero value disables the timeout.
+	Timeout time.Duration
+
+	// InsecureSkipVerify disables verifying the server's certificate.
+	InsecureSkipVerify bool
+
+	// PreferIPv6 tells the bootstrapper to prefer IPv6 addresses for an
+	// upstream.
+	PreferIPv6 bool
+}
+
+// Clone copies o to a new struct.  Note, that this is not a deep clone.
+func (o *Options) Clone() (clone *Options) {
+	return &Options{
+		Bootstrap:                 o.Bootstrap,
+		Timeout:                   o.Timeout,
+		HTTPVersions:              o.HTTPVersions,
+		VerifyServerCertificate:   o.VerifyServerCertificate,
+		VerifyConnection:          o.VerifyConnection,
+		VerifyDNSCryptCertificate: o.VerifyDNSCryptCertificate,
+		InsecureSkipVerify:        o.InsecureSkipVerify,
+		PreferIPv6:                o.PreferIPv6,
+		QUICTracer:                o.QUICTracer,
+		RootCAs:                   o.RootCAs,
+		CipherSuites:              o.CipherSuites,
+		Logger:                    o.Logger,
+	}
+}
+
+// HTTPVersion is an enumeration of the HTTP versions that we support.  Values
+// that we use in this enumeration are also used as ALPN values.
+type HTTPVersion string
+
+const (
+	// HTTPVersion11 is HTTP/1.1.
+	HTTPVersion11 HTTPVersion = "http/1.1"
+	// HTTPVersion2 is HTTP/2.
+	HTTPVersion2 HTTPVersion = "h2"
+	// HTTPVersion3 is HTTP/3.
+	HTTPVersion3 HTTPVersion = "h3"
+)
+
+// DefaultHTTPVersions is the list of HTTPVersion that we use by default in
+// the DNS-over-HTTPS client.
+var DefaultHTTPVersions = []HTTPVersion{HTTPVersion11, HTTPVersion2}
+
+const (
+	// defaultPortPlain is the default port for plain DNS.
+	defaultPortPlain = 53
+
+	// defaultPortDoH is the default port for DNS-over-HTTPS.
+	defaultPortDoH = 443
+
+	// defaultPortDoT is the default port for DNS-over-TLS.
+	defaultPortDoT = 853
+
+	// defaultPortDoQ is the default port for DNS-over-QUIC.  Prior to version
+	// -10 of the draft experiments were directed to use ports 8853, 784.
+	//
+	// See https://www.rfc-editor.org/rfc/rfc9250.html#name-port-selection.
+	defaultPortDoQ = 853
+)
+
+// AddressToUpstream converts addr to an Upstream using the specified options.
+// addr can be either a URL, or a plain address, either a domain name or an IP.
+//
+//   - 1.2.3.4 or 1.2.3.4:4321 for plain DNS using IP address;
+//   - udp://5.3.5.3:53 or 5.3.5.3:53 for plain DNS using IP address;
+//   - udp://name.server:53 or name.server:53 for plain DNS using domain name;
+//   - tcp://5.3.5.3:53 for plain DNS-over-TCP using IP address;
+//   - tcp://name.server:53 for plain DNS-over-TCP using domain name;
+//   - tls://5.3.5.3:853 for DNS-over-TLS using IP address;
+//   - tls://name.server:853 for DNS-over-TLS using domain name;
+//   - https://5.3.5.3:443/dns-query for DNS-over-HTTPS using IP address;
+//   - https://name.server:443/dns-query for DNS-over-HTTPS using domain name;
+//   - quic://5.3.5.3:853 for DNS-over-QUIC using IP address;
+//   - quic://name.server:853 for DNS-over-QUIC using domain name;
+//   - h3://dns.google for DNS-over-HTTPS that only works with HTTP/3;
+//   - sdns://... for DNS stamp, see https://dnscrypt.info/stamps-specifications.
+//
+// If addr doesn't have port specified, the default port of the appropriate
+// protocol will be used.
+//
+// opts are applied to the u and shouldn't be modified afterwards, nil value is
+// valid.
+//
+// TODO(e.burkov):  Clone opts?
+func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+	if opts == nil {
+		opts = &Options{}
+	}
+
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+
+	var uu *url.URL
+	if strings.Contains(addr, "://") {
+		uu, err = url.Parse(addr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s: %w", addr, err)
+		}
+	} else {
+		uu = &url.URL{
+			Scheme: "udp",
+			Host:   addr,
+		}
+	}
+
+	err = validateUpstreamURL(uu)
+	if err != nil {
+		// Don't wrap the error, because it's informative enough as is.
+		return nil, err
+	}
+
+	return urlToUpstream(uu, opts)
+}
+
+// validateUpstreamURL returns an error if the upstream URL is not valid.
+func validateUpstreamURL(u *url.URL) (err error) {
+	if u.Scheme == "sdns" {
+		return nil
+	}
+
+	host := u.Host
+	// TODO(s.chzhen):  Consider using [netutil.SplitHostPort].
+	h, port, splitErr := net.SplitHostPort(host)
+	if splitErr == nil {
+		// Validate port.
+		_, err = strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return fmt.Errorf("invalid port %s: %w", port, err)
+		}
+
+		host = h
+	}
+
+	// minEnclosedIPv6Len is the minimum length of an IP address enclosed in
+	// square brackets.
+	const minEnclosedIPv6Len = len("[::]")
+
+	possibleIP := host
+	if l := len(host); l >= minEnclosedIPv6Len && host[0] == '[' && host[l-1] == ']' {
+		// Might be an IPv6 address enclosed in square brackets with no port.
+		//
+		// See https://github.com/AdguardTeam/dnsproxy/issues/379.
+		possibleIP = host[1 : l-1]
+	}
+	if netutil.IsValidIPString(possibleIP) {
+		return nil
+	}
+
+	err = netutil.ValidateDomainName(host)
+	if err != nil {
+		return fmt.Errorf("invalid address %s: %w", host, err)
+	}
+
+	return nil
+}
+
+// urlToUpstream converts uu to an Upstream using opts.
+func urlToUpstream(uu *url.URL, opts *Options) (u Upstream, err error) {
+	switch sch := uu.Scheme; sch {
+	case "sdns":
+		return parseStamp(uu, opts)
+	case "udp", "tcp":
+		return newPlain(uu, opts)
+	case "quic":
+		return newDoQ(uu, opts)
+	case "tls":
+		return newDoT(uu, opts)
+	case "h3", "https":
+		return newDoH(uu, opts)
+	default:
+		return nil, fmt.Errorf("unsupported url scheme: %s", sch)
+	}
+}
+
+// parseStamp converts a DNS stamp to an Upstream.
+func parseStamp(upsURL *url.URL, opts *Options) (u Upstream, err error) {
+	stamp, err := dnsstamps.NewServerStampFromString(upsURL.String())
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse %s: %w", upsURL, err)
+	}
+
+	// TODO(e.burkov):  Port?
+	if stamp.ServerAddrStr != "" {
+		host, _, sErr := netutil.SplitHostPort(stamp.ServerAddrStr)
+		if sErr != nil {
+			host = stamp.ServerAddrStr
+		}
+
+		var ip netip.Addr
+		ip, err = netip.ParseAddr(host)
+		if err != nil {
+			return nil, fmt.Errorf("invalid server stamp address %s", stamp.ServerAddrStr)
+		}
+
+		opts.Bootstrap = StaticResolver{ip}
+	}
+
+	switch stamp.Proto {
+	case dnsstamps.StampProtoTypePlain:
+		return newPlain(&url.URL{Scheme: "udp", Host: stamp.ServerAddrStr}, opts)
+	case dnsstamps.StampProtoTypeDNSCrypt:
+		return newDNSCrypt(upsURL, opts), nil
+	case dnsstamps.StampProtoTypeDoH:
+		return newDoH(&url.URL{Scheme: "https", Host: stamp.ProviderName, Path: stamp.Path}, opts)
+	case dnsstamps.StampProtoTypeDoQ:
+		return newDoQ(&url.URL{Scheme: "quic", Host: stamp.ProviderName, Path: stamp.Path}, opts)
+	case dnsstamps.StampProtoTypeTLS:
+		return newDoT(&url.URL{Scheme: "tls", Host: stamp.ProviderName}, opts)
+	default:
+		return nil, fmt.Errorf("unsupported stamp protocol %s", &stamp.Proto)
+	}
+}
+
+// addPort appends port to u if it's absent.
+func addPort(u *url.URL, port uint16) {
+	if u != nil {
+		_, _, err := net.SplitHostPort(u.Host)
+		if err != nil {
+			u.Host = netutil.JoinHostPort(u.Host, port)
+
+			return
+		}
+	}
+}
+
+// logBegin logs the start of DNS request resolution.  It should be called right
+// before dialing the connection to the upstream.  n is the [network] that will
+// be used to send the request.
+func logBegin(ctx context.Context, l *slog.Logger, addr string, n network, req *dns.Msg) {
+	var qtype dns.Type
+	var qname string
+	if len(req.Question) != 0 {
+		qtype = dns.Type(req.Question[0].Qtype)
+		qname = req.Question[0].Name
+	}
+
+	l.DebugContext(
+		ctx,
+		"sending request",
+		"addr", addr,
+		"proto", n,
+		"qtype", qtype,
+		"qname", qname,
+		"id", req.Id,
+	)
+}
+
+// logFinish logs the end of DNS request resolution.  It should be called right
+// after receiving the response from the upstream or the failing action.  n is
+// the [network] that was used to send the request.
+func logFinish(ctx context.Context, l *slog.Logger, addr string, n network, err error) {
+	lvl := slog.LevelDebug
+	status := "ok"
+
+	if err != nil {
+		status = err.Error()
+		if isTimeout(err) {
+			// Notify user about the timeout.
+			lvl = slog.LevelError
+		}
+	}
+
+	l.Log(ctx, lvl, "response received", "addr", addr, "proto", n, "status", status)
+}
+
+// isTimeout returns true if err is a timeout error.
+//
+// TODO(e.burkov):  Move to golibs.
+func isTimeout(err error) (ok bool) {
+	var netErr net.Error
+	switch {
+	case
+		errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, os.ErrDeadlineExceeded):
+		return true
+	case errors.As(err, &netErr):
+		return netErr.Timeout()
+	default:
+		return false
+	}
+}
+
+// DialerInitializer returns the handler that it creates.
+type DialerInitializer func() (handler bootstrap.DialHandler, err error)
+
+// newDialerInitializer creates an initializer of the dialer that will dial the
+// addresses resolved from u using opts.
+func newDialerInitializer(u *url.URL, opts *Options) (di DialerInitializer) {
+	var l *slog.Logger
+	if opts.Logger != nil {
+		l = opts.Logger.With(slogutil.KeyPrefix, "bootstrap")
+	} else {
+		l = slog.Default()
+	}
+
+	if netutil.IsValidIPPortString(u.Host) {
+		// Don't resolve the address of the server since it's already an IP.
+		handler := bootstrap.NewDialContext(opts.Timeout, l, u.Host)
+
+		return func() (h bootstrap.DialHandler, dialerErr error) {
+			return handler, nil
+		}
+	}
+
+	boot := opts.Bootstrap
+	if boot == nil {
+		// Use the default resolver for bootstrapping.
+		boot = net.DefaultResolver
+	}
+
+	return func() (h bootstrap.DialHandler, err error) {
+		return bootstrap.ResolveDialContext(u, opts.Timeout, boot, opts.PreferIPv6, l)
+	}
+}
+
+// errQuestion is returned when a message has malformed question section.
+const errQuestion errors.Error = "bad question section"
+
+// validateResponse validates resp from an upstream DNS server for compliance
+// with req.  Any error returned wraps [errQuestion], since it essentially
+// validates the question section of resp.  req and resp must not be nil.
+func validateResponse(req, resp *dns.Msg) (err error) {
+	if qlen := len(resp.Question); qlen != 1 {
+		return fmt.Errorf("%w: only 1 question allowed; got %d", errQuestion, qlen)
+	}
+
+	reqQ, respQ := req.Question[0], resp.Question[0]
+
+	if reqQ.Qtype != respQ.Qtype {
+		return fmt.Errorf("%w: mismatched type %s", errQuestion, dns.Type(respQ.Qtype))
+	}
+
+	// Compare the names case-insensitively, just like CoreDNS does.
+	if !strings.EqualFold(reqQ.Name, respQ.Name) {
+		return fmt.Errorf("%w: mismatched name %q", errQuestion, respQ.Name)
+	}
+
+	return nil
+}
+[?2004hroot@a22f4882916d:/app# cat go.mod; ls upstream
+[?2004lmodule github.com/AdguardTeam/dnsproxy
+
+go 1.27.3
+
+require (
+	github.com/AdguardTeam/dnscrypt v0.0.3
+	github.com/AdguardTeam/golibs v0.35.16
+	github.com/ameshkov/dnsstamps v1.0.3
+	github.com/beefsack/go-rate v0.0.0-20220214233405-116f4ca011a0
+	github.com/bluele/gcache v0.0.2
+	github.com/miekg/dns v1.1.73
+	github.com/patrickmn/go-cache v2.1.0+incompatible
+	github.com/quic-go/quic-go v0.60.0
+	github.com/stretchr/testify v1.12.1
+	golang.org/x/net v0.61.0
+	golang.org/x/sys v0.49.0
+	gonum.org/v1/gonum v0.17.0
+	gopkg.in/yaml.v3 v3.0.1
+)
+
+require (
+	cloud.google.com/go v0.123.0 // indirect
+	cloud.google.com/go/auth v0.24.1 // indirect
+	cloud.google.com/go/compute/metadata v0.10.0 // indirect
+	github.com/BurntSushi/toml v1.6.0 // indirect
+	github.com/anthropics/anthropic-sdk-go v1.84.0 // indirect
+	github.com/bahlo/generic-list-go v0.2.0 // indirect
+	github.com/bmatcuk/doublestar/v4 v4.10.3 // indirect
+	github.com/buger/jsonparser v1.6.1 // indirect
+	github.com/ccojocar/zxcvbn-go v1.0.4 // indirect
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/coder/websocket v1.8.15 // indirect
+	github.com/felixge/httpsnoop v1.1.0 // indirect
+	github.com/fzipp/gocyclo v0.6.0 // indirect
+	github.com/go-logr/logr v1.4.4 // indirect
+	github.com/go-logr/stdr v1.2.2 // indirect
+	github.com/golangci/misspell v0.8.0 // indirect
+	github.com/google/go-cmp v0.7.0 // indirect
+	github.com/google/renameio/v2 v2.0.2 // indirect
+	github.com/google/s2a-go v0.1.11 // indirect
+	github.com/google/uuid v1.6.0 // indirect
+	github.com/google/yamlfmt v0.21.0 // indirect
+	github.com/googleapis/enterprise-certificate-proxy v0.3.23 // indirect
+	github.com/googleapis/gax-go/v2 v2.26.2 // indirect
+	github.com/gookit/color v1.6.3 // indirect
+	github.com/gordonklaus/ineffassign v0.2.0 // indirect
+	github.com/gorilla/websocket v1.5.3 // indirect
+	github.com/invopop/jsonschema v0.14.0 // indirect
+	github.com/jstemmer/go-junit-report/v2 v2.1.0 // indirect
+	github.com/kisielk/errcheck v1.30.0 // indirect
+	github.com/mitchellh/mapstructure v1.5.0 // indirect
+	github.com/openai/openai-go/v3 v3.84.0 // indirect
+	github.com/pb33f/go-yaml v0.1.1 // indirect
+	github.com/pb33f/ordered-map/v2 v2.3.2 // indirect
+	github.com/quic-go/qpack v0.6.0 // indirect
+	github.com/robfig/cron/v3 v3.0.1 // indirect
+	github.com/rogpeppe/go-internal v1.16.0 // indirect
+	github.com/sabhiram/go-gitignore v0.0.0-20210923224102-525f6e181f06 // indirect
+	github.com/securego/gosec/v2 v2.29.0 // indirect
+	github.com/standard-webhooks/standard-webhooks/libraries v0.0.1 // indirect
+	github.com/tidwall/gjson v1.20.0 // indirect
+	github.com/tidwall/match v1.2.0 // indirect
+	github.com/tidwall/pretty v1.2.2 // indirect
+	github.com/tidwall/sjson v1.2.5 // indirect
+	github.com/uudashr/gocognit v1.3.0 // indirect
+	github.com/xo/terminfo v1.2.0 // indirect
+	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
+	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.72.0 // indirect
+	go.opentelemetry.io/otel v1.47.0 // indirect
+	go.opentelemetry.io/otel/log v1.47.0 // indirect
+	go.opentelemetry.io/otel/metric v1.47.0 // indirect
+	go.opentelemetry.io/otel/trace v1.47.0 // indirect
+	go.uber.org/mock v0.6.0 // indirect
+	go.yaml.in/yaml/v3 v3.0.5 // indirect
+	golang.org/x/crypto v0.58.0 // indirect
+	golang.org/x/exp v0.0.0-20261007192929-f45ad48fbe92 // indirect
+	golang.org/x/exp/typeparams v0.0.0-20261014143641-f0251eb4aa3e // indirect
+	golang.org/x/mod v0.42.0 // indirect
+	golang.org/x/sync v0.24.0 // indirect
+	golang.org/x/telemetry v0.0.0-20261020154912-7bf0a11256d5 // indirect
+	golang.org/x/term v0.47.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/tools v0.52.0 // indirect
+	golang.org/x/vuln v1.9.0 // indirect
+	google.golang.org/api v0.306.0 // indirect
+	google.golang.org/genai v1.75.0 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261019180522-ce908d29299b // indirect
+	google.golang.org/grpc v1.84.0 // indirect
+	google.golang.org/protobuf v1.36.12 // indirect
+	honnef.co/go/tools v0.8.2 // indirect
+	mvdan.cc/editorconfig v0.3.0 // indirect
+	mvdan.cc/gofumpt v0.12.0 // indirect
+	mvdan.cc/sh/v3 v3.14.1 // indirect
+	mvdan.cc/unparam v0.0.0-20261011093844-7a2c2c0b7aa6 // indirect
+	sigs.k8s.io/yaml v1.6.0 // indirect
+)
+
+// NOTE:  Keep in sync with .gitignore.
+ignore (
+	./bin/
+	./test-reports/
+	./tmp/
+)
+
+tool (
+	github.com/fzipp/gocyclo/cmd/gocyclo
+	github.com/golangci/misspell/cmd/misspell
+	github.com/google/yamlfmt/cmd/yamlfmt
+	github.com/gordonklaus/ineffassign
+	github.com/jstemmer/go-junit-report/v2
+	github.com/kisielk/errcheck
+	github.com/securego/gosec/v2/cmd/gosec
+	github.com/uudashr/gocognit/cmd/gocognit
+	golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment
+	golang.org/x/tools/go/analysis/passes/nilness/cmd/nilness
+	golang.org/x/tools/go/analysis/passes/shadow/cmd/shadow
+	golang.org/x/vuln/cmd/govulncheck
+	honnef.co/go/tools/cmd/staticcheck
+	mvdan.cc/gofumpt
+	mvdan.cc/sh/v3/cmd/shfmt
+	mvdan.cc/unparam
+)
+dnscrypt.go		   doq.go		 dot_unix.go		parallel.go		resolver.go		   upstream_internal_test.go
+dnscrypt_internal_test.go  doq_internal_test.go  dot_windows.go		parallel_test.go	resolver_internal_test.go  upstream_test.go
+doh.go			   dot.go		 hostsresolver.go	plain.go		resolver_test.go
+doh_internal_test.go	   dot_internal_test.go  hostsresolver_test.go	plain_internal_test.go	upstream.go
+[?2004hroot@a22f4882916d:/app# sed -n '165,310p' upstream/resolver.go; grep -n '^func\|^const' upstream/upstream.go
+[?2004l	case bootstrap.NetworkIP:
+		// Go on.
+	default:
+		return result, fmt.Errorf("unsupported network %s", network)
+	}
+
+	resCh := make(chan any, 2)
+	go r.resolveAsync(ctx, resCh, host, bootstrap.NetworkIP4)
+	go r.resolveAsync(ctx, resCh, host, bootstrap.NetworkIP6)
+
+	var errs []error
+	result = &ipResult{}
+
+	for range 2 {
+		switch res := <-resCh; res := res.(type) {
+		case error:
+			errs = append(errs, res)
+		case *ipResult:
+			if result.expire.Equal(time.Time{}) || res.expire.Before(result.expire) {
+				result.expire = res.expire
+			}
+			result.addrs = append(result.addrs, res.addrs...)
+		}
+	}
+
+	return result, errors.Join(errs...)
+}
+
+// request performs a single DNS lookup of host and returns all the valid
+// addresses from the answer section of the response.  network must be either
+// [bootstrap.NetworkIP4], or [bootstrap.NetworkIP6].  host must be in a
+// lower-case FQDN form.
+//
+// TODO(e.burkov):  Consider NS and Extra sections when setting TTL.  Check out
+// what RFCs say about it.
+func (r *UpstreamResolver) request(
+	ctx context.Context,
+	host string,
+	n bootstrap.Network,
+) (res *ipResult, err error) {
+	var qtype uint16
+	switch n {
+	case bootstrap.NetworkIP4:
+		qtype = dns.TypeA
+	case bootstrap.NetworkIP6:
+		qtype = dns.TypeAAAA
+	default:
+		panic(fmt.Sprintf("unsupported network %q", n))
+	}
+
+	req := &dns.Msg{
+		Id:               dns.Id(),
+		RecursionDesired: true,
+		Question: []dns.Question{{
+			Name:   host,
+			Qtype:  qtype,
+			Qclass: dns.ClassINET,
+		}},
+	}
+
+	// As per [Upstream.Exchange] documentation, the response is always returned
+	// if no error occurred.
+	resp, err := r.Exchange(ctx, req)
+	if err != nil {
+		return res, err
+	}
+
+	res = &ipResult{
+		expire: time.Now(),
+		addrs:  make([]netip.Addr, 0, len(resp.Answer)),
+	}
+	var minTTL uint32 = math.MaxUint32
+
+	for _, rr := range resp.Answer {
+		ip := proxyutil.IPFromRR(rr)
+		if !ip.IsValid() {
+			continue
+		}
+
+		res.addrs = append(res.addrs, ip)
+		minTTL = min(minTTL, rr.Header().Ttl)
+	}
+	res.expire = res.expire.Add(time.Duration(minTTL) * time.Second)
+
+	return res, nil
+}
+
+// resolveAsync performs a single DNS lookup and sends the result to ch.  It's
+// intended to be used as a goroutine.
+func (r *UpstreamResolver) resolveAsync(
+	ctx context.Context,
+	resCh chan<- any,
+	host, network string,
+) {
+	res, err := r.request(ctx, host, network)
+	if err != nil {
+		resCh <- err
+	} else {
+		resCh <- res
+	}
+}
+
+// CachingResolver is a [Resolver] that caches the results of lookups.  It's
+// required to be created with [NewCachingResolver].
+type CachingResolver struct {
+	// resolver is the underlying resolver to use for lookups.
+	resolver *UpstreamResolver
+
+	// mu protects cache and it's elements.
+	mu *sync.RWMutex
+
+	// cache is the set of resolved hostnames mapped to cached addresses.
+	//
+	// TODO(e.burkov):  Use expiration cache.
+	cache map[string]*ipResult
+}
+
+// NewCachingResolver creates a new caching resolver that uses r for lookups.
+func NewCachingResolver(r *UpstreamResolver) (cr *CachingResolver) {
+	return &CachingResolver{
+		resolver: r,
+		mu:       &sync.RWMutex{},
+		cache:    map[string]*ipResult{},
+	}
+}
+
+// type check
+var _ Resolver = (*CachingResolver)(nil)
+
+// LookupNetIP implements the [Resolver] interface for *CachingResolver.
+//
+// TODO(e.burkov):  It may appear that several concurrent lookup results rewrite
+// each other in the cache.
+func (r *CachingResolver) LookupNetIP(
+	ctx context.Context,
+	network bootstrap.Network,
+	host string,
+) (addrs []netip.Addr, err error) {
+	now := time.Now()
+	host = dns.Fqdn(strings.ToLower(host))
+
+	addrs = r.findCached(host, now)
+	if addrs != nil {
+		return slices.Clone(addrs), nil
+	}
+
+113:func (o *Options) Clone() (clone *Options) {
+134:const (
+147:const (
+188:func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+220:func validateUpstreamURL(u *url.URL) (err error) {
+262:func urlToUpstream(uu *url.URL, opts *Options) (u Upstream, err error) {
+280:func parseStamp(upsURL *url.URL, opts *Options) (u Upstream, err error) {
+319:func addPort(u *url.URL, port uint16) {
+333:func logBegin(ctx context.Context, l *slog.Logger, addr string, n network, req *dns.Msg) {
+355:func logFinish(ctx context.Context, l *slog.Logger, addr string, n network, err error) {
+373:func isTimeout(err error) (ok bool) {
+393:func newDialerInitializer(u *url.URL, opts *Options) (di DialerInitializer) {
+422:const errQuestion errors.Error = "bad question section"
+427:func validateResponse(req, resp *dns.Msg) (err error) {
+[?2004hroot@a22f4882916d:/app# sed -n '180,510p' upstream/upstream.go
+[?2004l//
+// If addr doesn't have port specified, the default port of the appropriate
+// protocol will be used.
+//
+// opts are applied to the u and shouldn't be modified afterwards, nil value is
+// valid.
+//
+// TODO(e.burkov):  Clone opts?
+func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+	if opts == nil {
+		opts = &Options{}
+	}
+
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+
+	var uu *url.URL
+	if strings.Contains(addr, "://") {
+		uu, err = url.Parse(addr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s: %w", addr, err)
+		}
+	} else {
+		uu = &url.URL{
+			Scheme: "udp",
+			Host:   addr,
+		}
+	}
+
+	err = validateUpstreamURL(uu)
+	if err != nil {
+		// Don't wrap the error, because it's informative enough as is.
+		return nil, err
+	}
+
+	return urlToUpstream(uu, opts)
+}
+
+// validateUpstreamURL returns an error if the upstream URL is not valid.
+func validateUpstreamURL(u *url.URL) (err error) {
+	if u.Scheme == "sdns" {
+		return nil
+	}
+
+	host := u.Host
+	// TODO(s.chzhen):  Consider using [netutil.SplitHostPort].
+	h, port, splitErr := net.SplitHostPort(host)
+	if splitErr == nil {
+		// Validate port.
+		_, err = strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return fmt.Errorf("invalid port %s: %w", port, err)
+		}
+
+		host = h
+	}
+
+	// minEnclosedIPv6Len is the minimum length of an IP address enclosed in
+	// square brackets.
+	const minEnclosedIPv6Len = len("[::]")
+
+	possibleIP := host
+	if l := len(host); l >= minEnclosedIPv6Len && host[0] == '[' && host[l-1] == ']' {
+		// Might be an IPv6 address enclosed in square brackets with no port.
+		//
+		// See https://github.com/AdguardTeam/dnsproxy/issues/379.
+		possibleIP = host[1 : l-1]
+	}
+	if netutil.IsValidIPString(possibleIP) {
+		return nil
+	}
+
+	err = netutil.ValidateDomainName(host)
+	if err != nil {
+		return fmt.Errorf("invalid address %s: %w", host, err)
+	}
+
+	return nil
+}
+
+// urlToUpstream converts uu to an Upstream using opts.
+func urlToUpstream(uu *url.URL, opts *Options) (u Upstream, err error) {
+	switch sch := uu.Scheme; sch {
+	case "sdns":
+		return parseStamp(uu, opts)
+	case "udp", "tcp":
+		return newPlain(uu, opts)
+	case "quic":
+		return newDoQ(uu, opts)
+	case "tls":
+		return newDoT(uu, opts)
+	case "h3", "https":
+		return newDoH(uu, opts)
+	default:
+		return nil, fmt.Errorf("unsupported url scheme: %s", sch)
+	}
+}
+
+// parseStamp converts a DNS stamp to an Upstream.
+func parseStamp(upsURL *url.URL, opts *Options) (u Upstream, err error) {
+	stamp, err := dnsstamps.NewServerStampFromString(upsURL.String())
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse %s: %w", upsURL, err)
+	}
+
+	// TODO(e.burkov):  Port?
+	if stamp.ServerAddrStr != "" {
+		host, _, sErr := netutil.SplitHostPort(stamp.ServerAddrStr)
+		if sErr != nil {
+			host = stamp.ServerAddrStr
+		}
+
+		var ip netip.Addr
+		ip, err = netip.ParseAddr(host)
+		if err != nil {
+			return nil, fmt.Errorf("invalid server stamp address %s", stamp.ServerAddrStr)
+		}
+
+		opts.Bootstrap = StaticResolver{ip}
+	}
+
+	switch stamp.Proto {
+	case dnsstamps.StampProtoTypePlain:
+		return newPlain(&url.URL{Scheme: "udp", Host: stamp.ServerAddrStr}, opts)
+	case dnsstamps.StampProtoTypeDNSCrypt:
+		return newDNSCrypt(upsURL, opts), nil
+	case dnsstamps.StampProtoTypeDoH:
+		return newDoH(&url.URL{Scheme: "https", Host: stamp.ProviderName, Path: stamp.Path}, opts)
+	case dnsstamps.StampProtoTypeDoQ:
+		return newDoQ(&url.URL{Scheme: "quic", Host: stamp.ProviderName, Path: stamp.Path}, opts)
+	case dnsstamps.StampProtoTypeTLS:
+		return newDoT(&url.URL{Scheme: "tls", Host: stamp.ProviderName}, opts)
+	default:
+		return nil, fmt.Errorf("unsupported stamp protocol %s", &stamp.Proto)
+	}
+}
+
+// addPort appends port to u if it's absent.
+func addPort(u *url.URL, port uint16) {
+	if u != nil {
+		_, _, err := net.SplitHostPort(u.Host)
+		if err != nil {
+			u.Host = netutil.JoinHostPort(u.Host, port)
+
+			return
+		}
+	}
+}
+
+// logBegin logs the start of DNS request resolution.  It should be called right
+// before dialing the connection to the upstream.  n is the [network] that will
+// be used to send the request.
+func logBegin(ctx context.Context, l *slog.Logger, addr string, n network, req *dns.Msg) {
+	var qtype dns.Type
+	var qname string
+	if len(req.Question) != 0 {
+		qtype = dns.Type(req.Question[0].Qtype)
+		qname = req.Question[0].Name
+	}
+
+	l.DebugContext(
+		ctx,
+		"sending request",
+		"addr", addr,
+		"proto", n,
+		"qtype", qtype,
+		"qname", qname,
+		"id", req.Id,
+	)
+}
+
+// logFinish logs the end of DNS request resolution.  It should be called right
+// after receiving the response from the upstream or the failing action.  n is
+// the [network] that was used to send the request.
+func logFinish(ctx context.Context, l *slog.Logger, addr string, n network, err error) {
+	lvl := slog.LevelDebug
+	status := "ok"
+
+	if err != nil {
+		status = err.Error()
+		if isTimeout(err) {
+			// Notify user about the timeout.
+			lvl = slog.LevelError
+		}
+	}
+
+	l.Log(ctx, lvl, "response received", "addr", addr, "proto", n, "status", status)
+}
+
+// isTimeout returns true if err is a timeout error.
+//
+// TODO(e.burkov):  Move to golibs.
+func isTimeout(err error) (ok bool) {
+	var netErr net.Error
+	switch {
+	case
+		errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, os.ErrDeadlineExceeded):
+		return true
+	case errors.As(err, &netErr):
+		return netErr.Timeout()
+	default:
+		return false
+	}
+}
+
+// DialerInitializer returns the handler that it creates.
+type DialerInitializer func() (handler bootstrap.DialHandler, err error)
+
+// newDialerInitializer creates an initializer of the dialer that will dial the
+// addresses resolved from u using opts.
+func newDialerInitializer(u *url.URL, opts *Options) (di DialerInitializer) {
+	var l *slog.Logger
+	if opts.Logger != nil {
+		l = opts.Logger.With(slogutil.KeyPrefix, "bootstrap")
+	} else {
+		l = slog.Default()
+	}
+
+	if netutil.IsValidIPPortString(u.Host) {
+		// Don't resolve the address of the server since it's already an IP.
+		handler := bootstrap.NewDialContext(opts.Timeout, l, u.Host)
+
+		return func() (h bootstrap.DialHandler, dialerErr error) {
+			return handler, nil
+		}
+	}
+
+	boot := opts.Bootstrap
+	if boot == nil {
+		// Use the default resolver for bootstrapping.
+		boot = net.DefaultResolver
+	}
+
+	return func() (h bootstrap.DialHandler, err error) {
+		return bootstrap.ResolveDialContext(u, opts.Timeout, boot, opts.PreferIPv6, l)
+	}
+}
+
+// errQuestion is returned when a message has malformed question section.
+const errQuestion errors.Error = "bad question section"
+
+// validateResponse validates resp from an upstream DNS server for compliance
+// with req.  Any error returned wraps [errQuestion], since it essentially
+// validates the question section of resp.  req and resp must not be nil.
+func validateResponse(req, resp *dns.Msg) (err error) {
+	if qlen := len(resp.Question); qlen != 1 {
+		return fmt.Errorf("%w: only 1 question allowed; got %d", errQuestion, qlen)
+	}
+
+	reqQ, respQ := req.Question[0], resp.Question[0]
+
+	if reqQ.Qtype != respQ.Qtype {
+		return fmt.Errorf("%w: mismatched type %s", errQuestion, dns.Type(respQ.Qtype))
+	}
+
+	// Compare the names case-insensitively, just like CoreDNS does.
+	if !strings.EqualFold(reqQ.Name, respQ.Name) {
+		return fmt.Errorf("%w: mismatched name %q", errQuestion, respQ.Name)
+	}
+
+	return nil
+}
+[?2004hroot@a22f4882916d:/app# sed -n '180,302p' upstream/upstream.go; head -40 upstream/upstream.go; rg -n 'func IPFromRR' proxyutil
+[?2004l//
+// If addr doesn't have port specified, the default port of the appropriate
+// protocol will be used.
+//
+// opts are applied to the u and shouldn't be modified afterwards, nil value is
+// valid.
+//
+// TODO(e.burkov):  Clone opts?
+func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+	if opts == nil {
+		opts = &Options{}
+	}
+
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+
+	var uu *url.URL
+	if strings.Contains(addr, "://") {
+		uu, err = url.Parse(addr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse %s: %w", addr, err)
+		}
+	} else {
+		uu = &url.URL{
+			Scheme: "udp",
+			Host:   addr,
+		}
+	}
+
+	err = validateUpstreamURL(uu)
+	if err != nil {
+		// Don't wrap the error, because it's informative enough as is.
+		return nil, err
+	}
+
+	return urlToUpstream(uu, opts)
+}
+
+// validateUpstreamURL returns an error if the upstream URL is not valid.
+func validateUpstreamURL(u *url.URL) (err error) {
+	if u.Scheme == "sdns" {
+		return nil
+	}
+
+	host := u.Host
+	// TODO(s.chzhen):  Consider using [netutil.SplitHostPort].
+	h, port, splitErr := net.SplitHostPort(host)
+	if splitErr == nil {
+		// Validate port.
+		_, err = strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return fmt.Errorf("invalid port %s: %w", port, err)
+		}
+
+		host = h
+	}
+
+	// minEnclosedIPv6Len is the minimum length of an IP address enclosed in
+	// square brackets.
+	const minEnclosedIPv6Len = len("[::]")
+
+	possibleIP := host
+	if l := len(host); l >= minEnclosedIPv6Len && host[0] == '[' && host[l-1] == ']' {
+		// Might be an IPv6 address enclosed in square brackets with no port.
+		//
+		// See https://github.com/AdguardTeam/dnsproxy/issues/379.
+		possibleIP = host[1 : l-1]
+	}
+	if netutil.IsValidIPString(possibleIP) {
+		return nil
+	}
+
+	err = netutil.ValidateDomainName(host)
+	if err != nil {
+		return fmt.Errorf("invalid address %s: %w", host, err)
+	}
+
+	return nil
+}
+
+// urlToUpstream converts uu to an Upstream using opts.
+func urlToUpstream(uu *url.URL, opts *Options) (u Upstream, err error) {
+	switch sch := uu.Scheme; sch {
+	case "sdns":
+		return parseStamp(uu, opts)
+	case "udp", "tcp":
+		return newPlain(uu, opts)
+	case "quic":
+		return newDoQ(uu, opts)
+	case "tls":
+		return newDoT(uu, opts)
+	case "h3", "https":
+		return newDoH(uu, opts)
+	default:
+		return nil, fmt.Errorf("unsupported url scheme: %s", sch)
+	}
+}
+
+// parseStamp converts a DNS stamp to an Upstream.
+func parseStamp(upsURL *url.URL, opts *Options) (u Upstream, err error) {
+	stamp, err := dnsstamps.NewServerStampFromString(upsURL.String())
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse %s: %w", upsURL, err)
+	}
+
+	// TODO(e.burkov):  Port?
+	if stamp.ServerAddrStr != "" {
+		host, _, sErr := netutil.SplitHostPort(stamp.ServerAddrStr)
+		if sErr != nil {
+			host = stamp.ServerAddrStr
+		}
+
+		var ip netip.Addr
+		ip, err = netip.ParseAddr(host)
+		if err != nil {
+			return nil, fmt.Errorf("invalid server stamp address %s", stamp.ServerAddrStr)
+		}
+
+		opts.Bootstrap = StaticResolver{ip}
+	}
+
+	switch stamp.Proto {
+// Package upstream implements DNS clients for all known DNS encryption
+// protocols.
+package upstream
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/AdguardTeam/dnscrypt"
+	"github.com/AdguardTeam/dnsproxy/internal/bootstrap"
+	"github.com/AdguardTeam/golibs/errors"
+	"github.com/AdguardTeam/golibs/logutil/slogutil"
+	"github.com/AdguardTeam/golibs/netutil"
+	"github.com/ameshkov/dnsstamps"
+	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlogwriter"
+)
+
+// Upstream is an interface for a DNS resolver.  All the methods must be safe
+// for concurrent use.
+type Upstream interface {
+	// Exchange sends req to this upstream and returns the response that has
+	// been received or an error if something went wrong.  The implementations
+	// must not modify req as well as the caller must not modify it until the
+	// method returns.  It shouldn't be called after closing.  req must not be
+	// nil.
+	Exchange(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error)
+
+bash: rg: command not found
+[?2004hroot@a22f4882916d:/app# python3 - <<'PY'
+[?2004l[?2004h> p='upstream/resolver.go'
+[?2004l[?2004h> s=open(p).read(); start=s.index('\tres = &ipResult{', s.index('func (r *UpstreamResolver) request(')); end=s.index('\n\treturn res, nil', start)
+[?2004l[?2004h> s=s[:start]+'''\taddrs, ttl := AnswerAddrs(resp)
+[?2004l[?2004h> res = &ipResult{expire: time.Now().Add(ttl), addrs: addrs}
+[?2004l[?2004h> '''+s[end:]
+[?2004l[?2004h> pos=s.index('// resolveAsync')
+[?2004l[?2004h> s=s[:pos]+'''// AnswerAddrs returns valid answer-section addresses in record order and their
+[?2004l[?2004h> // smallest TTL.  Non-address records do not affect the TTL.
+[?2004l[?2004h> func AnswerAddrs(resp *dns.Msg) (addrs []netip.Addr, ttl time.Duration) {
+[?2004l[?2004h> if resp == nil { return nil, 0 }
+[?2004l[?2004h> var minTTL uint32 = math.MaxUint32
+[?2004l[?2004h> for _, rr := range resp.Answer {
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> switch rr.(type) {
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> case *dns.A, *dns.AAAA:
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> default:
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> continue
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> }
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> ip := proxyutil.IPFromRR(rr)
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> if !ip.IsValid() { continue }
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> addrs = append(addrs, ip)
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> minTTL = min(minTTL, rr.Header().Ttl)
+[?2004l[?2004h> }
+[?2004l[?2004h> if len(addrs) != 0 { ttl = time.Duration(minTTL) * time.Second }
+[?2004l[?2004h> return addrs, ttl
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l,[?2004h> '''+s[pos:]; open(p,'w').write(s)
+[?2004l[?2004h> p='upstream/upstream.go'; s=open(p).read(); pos=s.index('// validateUpstreamURL'); s=s[:pos]+'''// BootstrapHost returns the canonical hostname an upstream neeeds to resolve.
+[?2004l[?2004h> // IP literals and DNS stamps do not require hostname bootstrapping here.
+[?2004l [?2004h> func BootstrapHost(addr string) (host string, ok bool, err error) {
+[?2004l[?2004h> var u *url.URL
+[?2004l[?2004h> if strings.Contains(addr, "://") {
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> u, err = url.Parse(addr)
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> if err != nil { return "", false, err }
+[?2004l[?2004h> } else {
+[?2004lm[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> u = &url.URL{Scheme: "udp", Host: addr}
+[?2004l.[?2004h> }
+[?2004l[?2004h> if u.Scheme == "sdns" { return "", false, nil }
+[?2004l[?2004h> switch u.Scheme {
+[?2004l[?2004h> case "udp", "tcp", "tls", "quic", "https", "h3":
+[?2004l[?2004h> default:
+[?2004l[?2004h> 
+.git/               .gitignore          Makefile            dnsproxytest/       go.sum              proxy/              scripts/
+.gitattributes      .markdownlint.json  README.md           docker/             internal/           proxyutil/          staticcheck.conf
+.github/            LICENSE             config.dist.yaml    go.mod              main.go             ratelimit/          upstream/
+> return "", false, fmt.Errorf("unsupported url scheme: %s", u.Scheme)
+[?2004l[?2004h> }
+[?2004l[?2004h> if err = validateUpstreamURL(u); err != nil { return "", false, err }
+[?2004l[?2004h> host = u.Host
+[?2004l[?2004h> if h, _, e := net.SplitHostPort(host); e == nil { host = h }
+[?2004l[?2004h> host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+[?2004l[?2004h> if _, e := netip.ParseAddr(host); e == nil { return "", false, nil }
+[?2004l[?2004h> return dns.CanonicalName(host), true, nil
+[?2004l[?2004h> }
+[?2004lr,[?2004h> 
+[?2004l[?2004h> '''+s[pos:]; open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l
+ r[?2004hroot@a22f4882916d:/app# cat > upstream/renewer.go <<'EOF'
+[?2004l[?2004h> package upstream
+[?2004l[?2004h> 
+[?2004l [?2004h> import (
+[?2004l[?2004h>  "fmt"
+[?2004l[?2004h>  "net/netip"
+[?2004l[?2004h>  "slices"
+[?2004l[?2004h>  "time"
+[?2004l[?2004h> 
+[?2004l[?2004h>  "github.com/AdguardTeam/golibs/errors"
+[?2004ld[?2004h>  "github.com/miekg/dns"
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004lo[?2004h> // Errors returned by the renewer.  Callers may identify them with errors.Is.
+[?2004l[?2004h> const (
+[?2004l[?2004h>  ErrRenewPolicy errors.Error = "invalid renewal policy"
+[?2004l[?2004h>  ErrHostName errors.Error = "invalid host or resolver name"
+[?2004l[?2004h>  ErrNoBootstrap errors.Error = "address needs no bootstrap"
+[?2004l[?2004h>  ErrHostKnown errors.Error = "host already tracked"
+[?2004l[?2004h>  ErrHostUnknown errors.Error = "host not tracked"
+[?2004l[?2004h>  ErrNotResolving errors.Error = "host is not resolving"
+[?2004l[?2004h>  ErrResolving errors.Error = "host is resolving"
+[?2004l[?2004h>  ErrHostRemoved errors.Error = "host is removed"
+[?2004l[?2004h>  ErrNotStale errors.Error = "host is not stale"
+[?2004l -[?2004h>  ErrNoAddrs errors.Error = "no valid answer addresses"
+[?2004l[?2004h>  ErrRenewerSave errors.Error = "invalid renewer save"
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> // RcodeNoReply represents a lookup without a DNS response.
+[?2004l[?2004h> const RcodeNoReply = -1
+[?2004l[?2004h> 
+[?2004l[?2004h> // Disowns reports whether a resolver refuses to resolve this particular name.
+[?2004l[?2004h> func Disowns(rcode int) bool { return rcode == dns.RcodeRefused || rcode == dns.RcodeNameError }
+[?2004l[?2004h> 
+[?2004l [?2004h> // RenewPolicy bounds renewal intervals and concurrent work.
+[?2004l[?2004h> type RenewPolicy struct {
+[?2004l[?2004h>  Attempts int
+[?2004l[?2004h>  MinRefresh, MaxRefresh time.Duration
+[?2004l[?2004h>  MinRetry, MaxRetry time.Duration
+[?2004l[?2004h>  Grace time.Duration
+[?2004l[?2004h>  PerResolver, Slots int
+[?2004lC[?2004h> }
+[?2004l[?2004h> 
+[?2004le[?2004h> // Check validates the policy without changing it.
+[?2004l[?2004h> func (p RenewPolicy) Check() error {
+[?2004l[?2004h>  if p.Attempts < 1 || p.PerResolver < 1 || p.Slots < 1 || p.MinRefresh <= 0 || p.MinRetry <= 0 || p.MaxRefresh < p.MinRefresh || p.MaxRetry < p.MinRetry || p.GGrace < 0 { return ErrRenewPolicy }
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // HostState is a tracked host's renewal state.
+[?2004l[?2004h> type HostState int
+[?2004l[?2004h> const (
+[?2004l[?2004h>  HostUnresolved HostState = iota
+[?2004l[?2004h>  HostResolving
+[?2004l[?2004h>  HostResolved
+[?2004l[?2004h>  HostRetrying
+[?2004l[?2004h>  HostStale
+[?2004l[?2004h>  HostRemoved
+[?2004l[?2004h> )
+[?2004l[?2004h> func (s HostState) String() string {
+[?2004l[?2004h>  switch s {
+[?2004l[?2004h>  case HostUnresolved: return "unresolved"
+[?2004l[?2004h>  case HostResolving: return "resolving"
+[?2004l[?2004h>  case HostResolved: return "resolved"
+[?2004l[?2004h>  case HostRetrying: return "retrying"
+[?2004l[?2004h>  case HostStale: return "stale"
+[?2004l| !slices.Equal(h.A[?2004h>  case HostRemoved: return "removed"
+[?2004l[?2004h>  default: return fmt.Sprintf("HostState(%d)", s)
+[?2004l[?2004h>  }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lt[?2004h> // renewHost contains only persisted state.  In-flight counts are derived from
+[?2004l[?2004h> // states, so moves, removals and restored lookups cannot leak capacity.
+[?2004l[?2004h> type renewHost struct {
+[?2004l[?2004h>  Name string
+[?2004lh.[?2004h>  Resolver string
+[?2004l[?2004h>  State HostState
+[?2004le[?2004h>  Addrs []netip.Addr
+[?2004l[?2004h>  Answered bool
+[?2004l[?2004h>  Refresh, Retry time.Duration
+[?2004la[?2004h>  Expiry, Due time.Time
+[?2004l[?2004h>  Deferred *time.Time
+[?2004lits round[?2004h>  Lookups, Misses, Changes int
+[?2004le[?2004h>  Codes []string
+[?2004l[?2004h> }
+[?2004ls[?2004h> 
+[?2004l[?2004h> // Renewer schedules bootstrap lookups.  It does no I/O and never reads the
+[?2004l[?2004h> // clock.  The caller supplies instants and serializes access to its methods.
+[?2004l[?2004h> type Renewer struct {
+[?2004l[?2004h>  policy RenewPolicy
+[?2004lif[?2004h>  hosts map[string]*renewHost
+[?2004l =[?2004h>  bars map[string]string
+[?2004l[?2004h> }
+[?2004lLo[?2004h> 
+[?2004l[?2004h> // NewRenewer creates an empty scheduler under p.
+[?2004l[?2004h> func NewRenewer(p RenewPolicy) (*Renewer, error) {
+[?2004l[?2004h>  if err := p.Check(); err != nil { return nil, err }
+[?2004l[?2004h>  return &Renewer{policy:p, hosts:map[string]*renewHost{}, bars:map[string]string{}}, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> func (r *Renewer) host(name string) (*renewHost, error) {
+[?2004l[?2004h>  name = dns.CanonicalName(name)
+[?2004l[?2004h>  h := r.hosts[name]
+[?2004l[?2004h>  if h == nil { return nil, fmt.Errorf("%s: %w", name, ErrHostUnknown) }
+[?2004l[?2004h>  return h, nil
+[?2004l[?2004h> }
+[?2004l}
+[?2004h> func hostError(h *renewHost, err error) error { return fmt.Errorf("%s: %w", h.Name, err) }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Track registers a new hostname and its bootstrap resolver.
+[?2004l[?2004h> func (r *Renewer) Track(host, resolver string, at time.Time) error {
+[?2004l[?2004h>  if host == "" || resolver == "" { return ErrHostName }
+[?2004l[?2004h>  host = dns.CanonicalName(host)
+[?2004l[?2004h>  if r.hosts[host] != nil { return fmt.Errorf("%s: %w", host, ErrHostKnown) }
+[?2004l[?2004h>  r.hosts[host] = &renewHost{Name:host, Resolver:resolver, Due:at, Codes:[]string{}}
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lu[?2004h> // Adopt registers the bootstrap hostname in an upstream address.
+[?2004l[?2004h> func (r *Renewer) Adopt(addr, resolver string, at time.Time) (string, error) {
+[?2004l[?2004h>  host, ok, err := BootstrapHost(addr)
+[?2004l r[?2004h>  if err != nil { return "", fmt.Errorf("%s: %w: %v", addr, ErrHostName, err) }
+[?2004l[?2004h>  if !ok { return "", fmt.Errorf("%s: %w", addr, ErrNoBootstrap) }
+[?2004l[?2004h>  if err = r.Track(host, resolver, at); err != nil { return "", err }
+[?2004l[?2004h>  return host, nil
+[?2004l[?2004h> }
+[?2004lch[?2004h> func eligible(s HostState) bool { return s == HostUnresolved || s == HostResolved || s == HostRetrying }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Start takes due hosts in due-time/name order, respecting both capacity caps.
+[?2004l[?2004h> func (r *Renewer) Start(at time.Time) []string {
+[?2004l[?2004h>  result := []string{}
+[?2004l[?2004h>  candidates := []*renewHost{}
+[?2004l[?2004h>  loads := map[string]int{}
+[?2004l[?2004h>  total := 0
+[?2004l[?2004h>  for _, h := range r.hosts {
+[?2004l[?2004h>   if h.State == HostResolving { loads[h.Resolver]++; total++ }
+[?2004l[?2004h>   if eligible(h.State) && !h.Due.After(at) && (h.Deferred == nil || !h.Deferred.After(at)) && !r.Barred(h.Resolver) { candidates = append(candidates, h) }
+[?2004l[?2004h>  }
+[?2004l)[?2004h>  slices.SortFunc(candidates, func(a,b *renewHost) int {
+[?2004l[?2004h>   if c := a.Due.Compare(b.Due); c != 0 { return c }
+[?2004l[?2004h>   if a.Name < b.Name { return -1 }; if a.Name > b.Name { return 1 }; return 0
+[?2004l[?2004h>  })
+[?2004l[?2004h>  for _, h := range candidates {
+[?2004l[?2004h>   if total >= r.policy.Slots { break }
+[?2004l[?2004h>   if loads[h.Resolver] >= r.policy.PerResolver { continue }
+[?2004l[?2004h>   h.State = HostResolving
+[?2004le[?2004h>   h.Lookups++
+[?2004l[?2004h>   loads[h.Resolver]++; total++
+[?2004lerve[?2004h>   result = append(result, h.Name)
+[?2004l)[?2004h>  }
+[?2004l[?2004h>  return result
+[?2004l n [?2004h> }
+[?2004l[?2004h> func clampInterval(d, lo, hi time.Duration) time.Duration { return min(max(d, lo), hi) }
+[?2004l[?2004h> func (h *renewHost) logCode(code int) {
+[?2004l[?2004h>  text, ok := dns.RcodeToString[code]
+[?2004l[?2004h>  if code == RcodeNoReply { text = "NOREPLY" } else if !ok { text = fmt.Sprintf("RCODE%d", code) }
+[?2004l[?2004h>  h.Codes = append(h.Codes, text)
+[?2004l[?2004h>  if len(h.Codes) > 4 { h.Codes = h.Codes[len(h.Codes)-4:] }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Learned records a successful lookup and schedules the next refresh.
+[?2004l[?2004h> func (r *Renewer) Learned(host string, at time.Time, resp *dns.Msg) error {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return err }
+[?2004l[?2004h>  if h.State != HostResolving { return hostError(h, ErrNotResolving) }
+[?2004l[?2004h>  if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Question) != 1 || dns.CanonicalName(resp.Question[0].Name) != h.Name { return hostError(h, ErrNoAAddrs) }
+[?2004l[?2004h>  addrs, ttl := AnswerAddrs(resp)
+[?2004l[?2004h>  if len(addrs) == 0 { return hostError(h, ErrNoAddrs) }
+[?2004l[?2004h>  slices.SortFunc(addrs, netip.Addr.Compare)
+[?2004l[?2004h>  addrs = slices.Compact(addrs)
+[?2004l[?2004h>  if !h.Answered || !slices.Equal(h.Addrs, addrs) { h.Changes++ }
+[?2004l[?2004h>  h.Addrs = addrs
+[?2004l[?2004h>  h.Answered = true
+[?2004l[?2004h>  h.Refresh = clampInterval(ttl, r.policy.MinRefresh, r.policy.MaxRefresh)
+[?2004l[?2004h>  h.Retry = clampInterval(ttl/4, r.policy.MinRetry, r.policy.MaxRetry)
+[?2004l[?2004h>  h.Expiry = at.Add(ttl).Add(r.policy.Grace)
+[?2004l[?2004h>  h.Due = at.Add(h.Refresh)
+[?2004l[?2004h>  h.Lookups = 0
+[?2004l[?2004h>  h.State = HostResolved
+[?2004l[?2004h>  h.logCode(dns.RcodeSuccess)
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Missed records a failed lookup, retrying or ending its round as appropriate.
+[?2004l[?2004h> func (r *Renewer) Missed(host string, at time.Time, rcode int) error {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return err }
+[?2004l[?2004h>  if h.State != HostResolving { return hostError(h, ErrNotResolving) }
+[?2004l[?2004h>  h.Misses++
+[?2004l[?2004h>  h.logCode(rcode)
+[?2004l[?2004h>  if Disowns(rcode) {
+[?2004l[?2004h>   h.State = HostStale
+[?2004l[?2004h>  } else if h.Lookups >= r.policy.Attempts {
+[?2004l[?2004h>   h.State = HostStale
+[?2004l[?2004h>   if !r.Barred(h.Resolver) { r.bars[h.Resolver] = h.Name }
+[?2004l[?2004h>  } else {
+[?2004l[?2004h>   h.State = HostRetrying
+[?2004l[?2004h>   retry := h.Retry
+[?2004l[?2004h>   if !h.Answered { retry = r.policy.MinRetry }
+[?2004l[?2004h>   h.Due = at.Add(retry)
+[?2004l[?2004h>  }
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Revive starts a new round for a stale host, without lifting resolver bars.
+[?2004l[?2004h> func (r *Renewer) Revive(host string, at time.Time) error {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return err }
+[?2004l[?2004h>  if h.State != HostStale { return hostError(h, ErrNotStale) }
+[?2004l[?2004h>  h.State, h.Lookups, h.Due = HostRetrying, 0, at
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> func mutableHost(h *renewHost) error {
+[?2004l[?2004h>  if h.State == HostResolving { return hostError(h, ErrResolving) }
+[?2004l[?2004h>  if h.State == HostRemoved { return hostError(h, ErrHostRemoved) }
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> // Drop marks a host removed, retaining its history until Purge.
+[?2004l[?2004h> func (r *Renewer) Drop(host string) error {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return err }
+[?2004l[?2004h>  if err = mutableHost(h); err != nil { return err }
+[?2004l[?2004h>  h.State = HostRemoved
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> // Rehome moves a host to a resolver and resets its round's lookup count.
+[?2004l[?2004h> func (r *Renewer) Rehome(host, resolver string) error {
+[?2004l[?2004h>  if resolver == "" { return ErrHostName }
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return err }
+[?2004l[?2004h>  if err = mutableHost(h); err != nil { return err }
+[?2004l[?2004h>  h.Resolver, h.Lookups = resolver, 0
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> // Nudge changes the due time of a resolved or retrying host.
+[?2004l[?2004h> func (r *Renewer) Nudge(host string, at time.Time) (bool, error) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return false, err }
+[?2004l[?2004h>  if h.State != HostResolved && h.State != HostRetrying { return false, nil }
+[?2004l[?2004h>  h.Due = at
+[?2004l[?2004h>  return true, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> // Defer prevents a host from starting before until, replacing any deferral.
+[?2004l[?2004h> func (r *Renewer) Defer(host string, until time.Time) error {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return err }
+[?2004l[?2004h>  h.Deferred = &until
+[?2004l[?2004h>  return nil
+[?2004l[?2004h> }
+[?2004l[?2004h> // Wake removes a host's deferral, if any.
+[?2004l[?2004h> func (r *Renewer) Wake(host string) bool {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil || h.Deferred == nil { return false }
+[?2004l[?2004h>  h.Deferred = nil
+[?2004l[?2004h>  return true
+[?2004l[?2004h> }
+[?2004l[?2004h> // Unbar lifts a resolver's bar without reviving stale hosts.
+[?2004l[?2004h> func (r *Renewer) Unbar(resolver string) bool {
+[?2004l[?2004h>  if !r.Barred(resolver) { return false }
+[?2004l[?2004h>  delete(r.bars, resolver)
+[?2004l[?2004h>  return true
+[?2004l[?2004h> }
+[?2004l[?2004h> // Purge deletes removed hosts and their deferrals, but preserves resolver bars.
+[?2004l[?2004h> func (r *Renewer) Purge() int {
+[?2004l[?2004h>  n := 0
+[?2004l[?2004h>  for name,h := range r.hosts { if h.State == HostRemoved { delete(r.hosts, name); n++ } }
+[?2004l[?2004h>  return n
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@a22f4882916d:/app# cat > upstream/renewer_read.go <<'EOF'
+[?2004l[?2004h> package upstream
+[?2004l[?2004h> 
+[?2004l[?2004h> import (
+[?2004ls[[?2004h>  "fmt"
+[?2004l[?2004h>  "net/netip"
+[?2004l[?2004h>  "slices"
+[?2004l[?2004h>  "strings"
+[?2004l[?2004h>  "time"
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004lt[?2004h> // Policy returns the scheduler's policy by value.
+[?2004l[?2004h> func (r *Renewer) Policy() RenewPolicy { return r.policy }
+[?2004l[?2004h> 
+[?2004ls[?2004h> // HostStateOf returns the state of a tracked host.
+[?2004l[?2004h> func (r *Renewer) HostStateOf(host string) (HostState, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return 0, false }; return h.State, true
+[?2004l[?2004h> }
+[?2004l[?2004h> // ResolverOf returns the host's bootstrap resolver.
+[?2004l[?2004h> func (r *Renewer) ResolverOf(host string) (string, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return "", false }; return h.Resolver, true
+[?2004l[?2004h> }
+[?2004l[?2004h> // AddrsOf returns a sorted copy of the last learned addresses.
+[?2004l[?2004h> func (r *Renewer) AddrsOf(host string) ([]netip.Addr, bool) {
+[?2004l
+[?2004h>  h, err := r.host(host); if err != nil || !h.Answered { return nil, false }; return slices.Clone(h.Addrs), true
+[?2004l[?2004h> }
+[?2004l[?2004h> // Lookups returns the number of lookups made in the current round.
+[?2004l[?2004h> func (r *Renewer) Lookups(host string) (int, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return 0, false }; return h.Lookups, true
+[?2004le r[?2004h> }
+[?2004l[?2004h> // LookupsLeft returns the nonnegative remaining lookup allowance.
+[?2004l[?2004h> func (r *Renewer) LookupsLeft(host string) (int, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return 0, false }; return max(0, r.policy.Attempts-h.Lookups), true
+[?2004l[?2004h> }
+[?2004l[?2004h> // Misses returns the lifetime failed-lookup count.
+[?2004l[?2004h> func (r *Renewer) Misses(host string) (int, bool) {
+[?2004lu[?2004h>  h, err := r.host(host); if err != nil { return 0, false }; return h.Misses, true
+[?2004l[?2004h> }
+[?2004l[?2004h> // Changes returns the lifetime address-set change count.
+[?2004l[?2004h> func (r *Renewer) Changes(host string) (int, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return 0, false }; return h.Changes, true
+[?2004l[?2004h> }
+[?2004l[?2004h> // DueAt returns the host's scheduled lookup time, independent of deferrals.
+[?2004l[?2004h> func (r *Renewer) DueAt(host string) (time.Time, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return time.Time{}, false }; return h.Due, true
+[?2004l[?2004h> }
+[?2004l
+t[?2004h> // ExpiresAt returns the last answer's expiry including its grace period.
+[?2004l[?2004h> func (r *Renewer) ExpiresAt(host string) (time.Time, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil || !h.Answered { return time.Time{}, false }; return h.Expiry, true
+[?2004l[?2004h> }
+[?2004l[?2004h> // Intervals returns the current refresh and retry intervals.
+[?2004l[?2004h> func (r *Renewer) Intervals(host string) (refresh, retry time.Duration, ok bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil || !h.Answered { return 0, 0, false }; return h.Refresh, h.Retry, true
+[?2004l[?2004h> }
+[?2004l[?2004h> // Rcodes returns a copy of the four most recent answer codes, oldest first.
+[?2004ll[?2004h> func (r *Renewer) Rcodes(host string) ([]string, bool) {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return nil, false }; return append([]string{}, h.Codes...), true
+[?2004l[?2004h> }
+[?2004l[?2004h> func (r *Renewer) selectHosts(keep func(*renewHost) bool) []string {
+[?2004l[?2004h>  names := []string{}
+[?2004l[?2004h>  for name, h := range r.hosts { if keep(h) { names = append(names, name) } }
+[?2004l[?2004h>  slices.Sort(names)
+[?2004l[?2004h>  return names
+[?2004l[?2004h> }
+[?2004l[?2004h> // Hosts lists all tracked hosts, including removed hosts.
+[?2004l[?2004h> func (r *Renewer) Hosts() []string { return r.selectHosts(func(*renewHost) bool { return true }) }
+[?2004l[?2004h> // HostsIn lists hosts in the given state.
+[?2004l[?2004h> func (r *Renewer) HostsIn(s HostState) []string { return r.selectHosts(func(h *renewHost) bool { return h.State == s }) }
+[?2004l[?2004h> // HostsOn lists non-removed hosts assigned to resolver.
+[?2004l[?2004h> func (r *Renewer) HostsOn(resolver string) []string {
+[?2004l[?2004h>  return r.selectHosts(func(h *renewHost) bool { return h.State != HostRemoved && h.Resolver == resolver })
+[?2004l[?2004h> }
+[?2004l[?2004h> // Lapsed lists non-removed hosts whose learned addresses have expired.
+[?2004l[?2004h> func (r *Renewer) Lapsed(at time.Time) []string {
+[?2004l[?2004h>  return r.selectHosts(func(h *renewHost) bool { return h.State != HostRemoved && h.Answered && !h.Expiry.After(at) })
+[?2004l[?2004h> }
+[?2004l[?2004h> // InFlight counts pending lookups to resolver.
+[?2004l[?2004h> func (r *Renewer) InFlight(resolver string) int {
+[?2004l[?2004h>  n := 0
+[?2004l[?2004h>  for _, h := range r.hosts { if h.Resolver == resolver && h.State == HostResolving { n++ } }
+[?2004l[?2004h>  return n
+[?2004l[?2004h> }
+[?2004l[?2004h> // Barred reports whether the resolver is barred from new lookups.
+[?2004l[?2004h> func (r *Renewer) Barred(resolver string) bool { _, ok := r.bars[resolver]; return ok }
+[?2004l[?2004h> // BarredBy returns the host whose round first barred the resolver.
+[?2004l[?2004h> func (r *Renewer) BarredBy(resolver string) (string, bool) { host, ok := r.bars[resolver]; return host, ok }
+[?2004l[?2004h> // BarredResolvers lists all barred resolvers, even those without tracked hosts.
+[?2004l[?2004h> func (r *Renewer) BarredResolvers() []string {
+[?2004l[?2004h>  names := []string{}
+[?2004l[?2004h>  for name := range r.bars { names = append(names, name) }
+[?2004l[?2004h>  slices.Sort(names)
+[?2004l[?2004h>  return names
+[?2004l[?2004h> }
+[?2004l[?2004h> // NextStart returns the earliest eligible due time including deferrals.  It
+[?2004lm[?2004h> // deliberately ignores capacity, since pending lookups can complete at any time.
+[?2004l[?2004h> func (r *Renewer) NextStart() (time.Time, bool) {
+[?2004l[?2004h>  var next time.Time
+[?2004l[?2004h>  ok := false
+[?2004l[?2004h>  for _, h := range r.hosts {
+[?2004l[?2004h>   if !eligible(h.State) || r.Barred(h.Resolver) { continue }
+[?2004l[?2004h>   at := h.Due
+[?2004l[?2004h>   if h.Deferred != nil && h.Deferred.After(at) { at = *h.Deferred }
+[?2004l[?2004h>   if !ok || at.Before(next) { next, ok = at, true }
+[?2004l[?2004h>  }
+[?2004l[?2004h>  return next, ok
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lj[?2004h> // HostCensus summarizes states and lifetime counters of all tracked hosts.
+[?2004l[?2004h> type HostCensus struct {
+[?2004l[?2004h>  Hosts int
+[?2004l[?2004h>  Unresolved, Resolving, Resolved, Retrying, Stale, Removed int
+[?2004l[?2004h>  Misses, Changes int
+[?2004l[?2004h> }
+[?2004l[?2004h> // Usable returns the count of hosts in the resolved state.
+[?2004l[?2004h> func (c HostCensus) Usable() int { return c.Resolved }
+[?2004l[?2004h> func (c HostCensus) String() string {
+[?2004li[?2004h>  return fmt.Sprintf("hosts=%d unresolved=%d resolving=%d resolved=%d retrying=%d stale=%d removed=%d misses=%d changes=%d", c.Hosts,c.Unresolved,c.Resolving,c..Resolved,c.Retrying,c.Stale,c.Removed,c.Misses,c.Changes)
+[?2004l[?2004h> }
+[?2004l[?2004h> // Census returns aggregate state and lifetime counters.
+[?2004ln[?2004h> func (r *Renewer) Census() (c HostCensus) {
+[?2004l[?2004h>  c.Hosts = len(r.hosts)
+[?2004l[?2004h>  for _, h := range r.hosts {
+[?2004l[?2004h>   switch h.State {
+[?2004l[?2004h>   case HostUnresolved: c.Unresolved++
+[?2004l[?2004h>   case HostResolving: c.Resolving++
+[?2004l[?2004h>   case HostResolved: c.Resolved++
+[?2004l[?2004h>   case HostRetrying: c.Retrying++
+[?2004l[?2004h>   case HostStale: c.Stale++
+[?2004l[?2004h>   case HostRemoved: c.Removed++
+[?2004lw[?2004h>   }
+[?2004l[?2004h>   c.Misses += h.Misses
+[?2004l[?2004h>   c.Changes += h.Changes
+[?2004l[?2004h>  }
+[?2004l[?2004h>  return c
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // ResolverLoad summarizes non-removed hosts associated with one resolver.
+[?2004l[?2004h> type ResolverLoad struct {
+[?2004l[?2004h>  Resolver string
+[?2004l[?2004h>  Hosts, Resolving, Stale int
+[?2004l[?2004h>  Barred bool
+[?2004l[?2004h> }
+[?2004l[?2004h> // Resolvers returns loads in resolver-name order, including otherwise unused bars.
+[?2004l[?2004h> func (r *Renewer) Resolvers() []ResolverLoad {
+[?2004l[?2004h>  loads := map[string]ResolverLoad{}
+[?2004l[?2004h>  for name := range r.bars { loads[name] = ResolverLoad{Resolver:name, Barred:true} }
+[?2004l0[?2004h>  for _, h := range r.hosts {
+[?2004l[?2004h>   if h.State == HostRemoved { continue }
+[?2004l[?2004h>   load := loads[h.Resolver]
+[?2004l[?2004h>   load.Resolver = h.Resolver
+[?2004l[?2004h>   load.Hosts++
+[?2004l[?2004h>   if h.State == HostResolving { load.Resolving++ }
+[?2004l[?2004h>   if h.State == HostStale { load.Stale++ }
+[?2004l[?2004h>   loads[h.Resolver] = load
+[?2004l[?2004h>  }
+[?2004l[?2004h>  result := []ResolverLoad{}
+[?2004l[?2004h>  for _, load := range loads { result = append(result, load) }
+[?2004l[?2004h>  slices.SortFunc(result, func(a,b ResolverLoad) int { return strings.Compare(a.Resolver, b.Resolver) })
+[?2004l[?2004h>  return result
+[?2004l[?2004h> }
+[?2004l[?2004h> // Row formats the current state of a host, or returns empty for an unknown host.
+[?2004l[?2004h> func (r *Renewer) Row(host string) string {
+[?2004l[?2004h>  h, err := r.host(host); if err != nil { return "" }
+[?2004l[?2004h>  addresses := make([]string, 0, len(h.Addrs))
+[?2004l[?2004h>  for _, addr := range h.Addrs { addresses = append(addresses, addr.String()) }
+[?2004l[?2004h>  text := "-"
+[?2004l[?2004h>  if len(addresses) > 0 { text = strings.Join(addresses, ",") }
+[?2004l[?2004h>  return fmt.Sprintf("%s via %s %s addrs=%s lookups=%d/%d misses=%d due=%s", h.Name,h.Resolver,h.State,text,h.Lookups,r.policy.Attempts,h.Misses,h.Due.UTC().Forrmat(time.RFC3339))
+[?2004l[?2004h> }
+[?2004l[?2004h> // Report formats every tracked host in name order, with a final newline per row.
+[?2004l[?2004h> func (r *Renewer) Report() string {
+[?2004l[?2004h>  var b strings.Builder
+[?2004l[?2004h>  for _, name := range r.Hosts() { b.WriteString(r.Row(name)); b.WriteByte('\n') }
+[?2004l[?2004h>  return b.String()
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@a22f4882916d:/app# cat > upstream/renewer_save.go <<'EOF'
+[?2004l [?2004h> package upstream
+[?2004lot[?2004h> 
+[?2004l[?2004h> import (
+[?2004l[?2004h>  "bytes"
+[?2004l[?2004h>  "crypto/sha256"
+[?2004l[?2004h>  "encoding/base64"
+[?2004l[?2004h>  "encoding/json"
+[?2004l[?2004h>  "fmt"
+[?2004l[?2004h>  "slices"
+[?2004l[?2004h>  "strings"
+[?2004l[?2004h> 
+[?2004l[?2004h>  "github.com/miekg/dns"
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> // renewSnapshot is independent of policy: the process loading a snapshot may
+[?2004l[?2004h> // have different concurrency limits and interval bounds.
+[?2004l[?2004h> type renewSnapshot struct {
+[?2004l[?2004h>  Hosts []*renewHost
+[?2004l[?2004h>  Bars map[string]string
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // encodeRenewSnapshot uses numbered TXT records so arbitrary opaque resolver
+[?2004l[?2004h> // strings and sub-second instants survive DNS zone escaping unchanged.  The
+[?2004l[?2004h> // final digest record detects incomplete writes, including at record boundaries.
+[?2004l[?2004h> func encodeRenewSnapshot(payload []byte) []byte {
+[?2004l[?2004h>  var b strings.Builder
+[?2004l[?2004h>  b.WriteString("renewer. 0 IN TXT \"dnsproxy-renewer-v1\"\n")
+[?2004l[?2004h>  text := base64.StdEncoding.EncodeToString(payload)
+[?2004l[?2004h>  for i := 0; len(text) > 0; i++ {
+[?2004l[?2004h>   n := min(200, len(text))
+[?2004l[?2004h>   fmt.Fprintf(&b, "chunk-%d.renewer. 0 IN TXT %q\n", i, text[:n])
+[?2004l[?2004h>   text = text[n:]
+[?2004l[?2004h>  }
+[?2004l[?2004h>  fmt.Fprintf(&b, "end.renewer. 0 IN TXT \"%x\"\n", sha256.Sum256(payload))
+[?2004l[?2004h>  return []byte(b.String())
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Save returns a complete, versioned zone-file snapshot of the scheduler.
+[?2004l[?2004h> func (r *Renewer) Save() ([]byte, error) {
+[?2004l[?2004h>  snapshot := renewSnapshot{Hosts:make([]*renewHost, 0, len(r.hosts)), Bars:r.bars}
+[?2004l[?2004h>  for _, name := range r.Hosts() { snapshot.Hosts = append(snapshot.Hosts, r.hosts[name]) }
+[?2004l[?2004h>  payload, err := json.Marshal(snapshot)
+[?2004l[?2004h>  if err != nil { return nil, fmt.Errorf("%w: %v", ErrRenewerSave, err) }
+[?2004l[?2004h>  return encodeRenewSnapshot(payload), nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // LoadRenewer restores a Save snapshot under p.  It rejects malformed or partial
+[?2004l[?2004h> // snapshots before exposing any state.  In-flight work becomes retryable because
+[?2004l[?2004h> // the previous process can no longer deliver its response.
+[?2004l[?2004h> func LoadRenewer(data []byte, p RenewPolicy) (*Renewer, error) {
+[?2004l[?2004h>  r, err := NewRenewer(p)
+[?2004l[?2004h>  if err != nil { return nil, err }
+[?2004l[?2004h>  snapshot, err := decodeRenewSnapshot(data)
+[?2004l[?2004h>  if err != nil { return nil, fmt.Errorf("%w: %v", ErrRenewerSave, err) }
+[?2004l[?2004h>  for _, h := range snapshot.Hosts {
+[?2004l[?2004h>   if h == nil || h.Name == "" || dns.CanonicalName(h.Name) != h.Name || h.Resolver == "" || h.State < HostUnresolved || h.State > HostRemoved || h.Lookups < 0  || h.Misses < 0 || h.Changes < 0 || len(h.Codes) > 4 || h.Codes == nil || r.hosts[h.Name] != nil {
+[?2004l[?2004h>    return nil, ErrRenewerSave
+[?2004l[?2004h>   }
+[?2004l[?2004h>   if h.Answered {
+[?2004l[?2004h>    if len(h.Addrs) == 0 || h.Refresh <= 0 || h.Retry <= 0 || h.Changes < 1 { return nil, ErrRenewerSave }
+[?2004l[?2004h>    for i, addr := range h.Addrs {
+[?2004l[?2004h>     if !addr.IsValid() || (i > 0 && h.Addrs[i-1].Compare(addr) >= 0) { return nil, ErrRenewerSave }
+[?2004l[?2004h>    }
+[?2004l[?2004h>    h.Refresh = clampInterval(h.Refresh, p.MinRefresh, p.MaxRefresh)
+[?2004l[?2004h>    h.Retry = clampInterval(h.Retry, p.MinRetry, p.MaxRetry)
+[?2004l[?2004h>   } else if len(h.Addrs) != 0 || h.Refresh != 0 || h.Retry != 0 || !h.Expiry.IsZero() || h.Changes != 0 || h.State == HostResolved {
+[?2004l[?2004h>    return nil, ErrRenewerSave
+[?2004l[?2004h>   }
+[?2004l[?2004h>   if h.State == HostResolving { h.State = HostRetrying }
+[?2004l[?2004h>   r.hosts[h.Name] = h
+[?2004l[?2004h>  }
+[?2004l[?2004h>  for resolver, host := range snapshot.Bars {
+[?2004l[?2004h>   if resolver == "" || host == "" || dns.CanonicalName(host) != host { return nil, ErrRenewerSave }
+[?2004l[?2004h>   r.bars[resolver] = host
+[?2004l[?2004h>  }
+[?2004l[?2004h>  return r, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> func decodeRenewSnapshot(data []byte) (snapshot renewSnapshot, err error) {
+[?2004l[?2004h>  parser := dns.NewZoneParser(bytes.NewReader(data), "", "renewer")
+[?2004l[?2004h>  records := []*dns.TXT{}
+[?2004l[?2004h>  for rr, ok := parser.Next(); ok; rr, ok = parser.Next() {
+[?2004l[?2004h>   txt, isTXT := rr.(*dns.TXT)
+[?2004l[?2004h>   if !isTXT || len(txt.Txt) != 1 { return snapshot, ErrRenewerSave }
+[?2004l[?2004h>   records = append(records, txt)
+[?2004l[?2004h>  }
+[?2004l[?2004h>  if parser.Err() != nil || len(records) < 3 || records[0].Txt[0] != "dnsproxy-renewer-v1" { return snapshot, ErrRenewerSave }
+[?2004l[?2004h>  var encoded strings.Builder
+[?2004l[?2004h>  for _, rr := range records[1:len(records)-1] { encoded.WriteString(rr.Txt[0]) }
+[?2004l[?2004h>  payload, err := base64.StdEncoding.DecodeString(encoded.String())
+[?2004l[?2004h>  if err != nil { return snapshot, err }
+[?2004l[?2004h>  // Exact framing also rejects unknown versions, extra records, changed owners,
+[?2004l[?2004h>  // noncanonical encodings and missing final newlines.
+[?2004l[?2004h>  if !bytes.Equal(data, encodeRenewSnapshot(payload)) { return snapshot, ErrRenewerSave }
+[?2004l[?2004h>  if err = json.Unmarshal(payload, &snapshot); err != nil { return snapshot, err }
+[?2004l[?2004h>  // Ensure the payload itself is one this writer can produce (no unknown fields,
+[?2004l[?2004h>  // duplicate keys, omitted fields or reordered hosts).
+[?2004l[?2004h>  canonical, err := json.Marshal(snapshot)
+[?2004l[?2004h>  if err != nil || !bytes.Equal(payload, canonical) || snapshot.Hosts == nil || snapshot.Bars == nil { return snapshot, ErrRenewerSave }
+[?2004l[?2004h>  if !slices.IsSortedFunc(snapshot.Hosts, func(a,b *renewHost) int {
+[?2004l[?2004h>   if a == nil || b == nil { return 0 }
+[?2004l[?2004h>   return strings.Compare(a.Name, b.Name)
+[?2004l[?2004h>  }) { return snapshot, ErrRenewerSave }
+[?2004l[?2004h>  return snapshot, nil
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@a22f4882916d:/app# gofmt -w upstream/renewer*.go upstream/resolver.go upstream/upstream.go
+[?2004l[?2004hroot@a22f4882916d:/app# go test ./upstream -run '^$'
+[?2004lok  	github.com/AdguardTeam/dnsproxy/upstream	0.004s [no tests to run]
+[?2004hroot@a22f4882916d:/app# git diff --stat; git diff -- upstream/resolver.go upstream/upstream.go; grep -R -A35 'func IPFromRR' proxyutil; grep '^func Test' upstreaam/resolver*test.go upstream/upstream*test.go
+[?2004l go.sum               | 146 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
++++[m
+ upstream/resolver.go |  30 [32m++++++++++++++++++[m[31m---------[m
+ upstream/upstream.go |  34 [32m+++++++++++++++++++++++++++++++[m
+ 3 files changed, 201 insertions(+), 9 deletions(-)
+[1mdiff --git a/upstream/resolver.go b/upstream/resolver.go[m
+[1mindex d084d10..2d73672 100644[m
+[1m--- a/upstream/resolver.go[m
+[1m+++ b/upstream/resolver.go[m
+[36m@@ -229,24 +229,36 @@[m [mfunc (r *UpstreamResolver) request([m
+ 		return res, err[m
+ 	}[m
+ [m
+[31m-	res = &ipResult{[m
+[31m-		expire: time.Now(),[m
+[31m-		addrs:  make([]netip.Addr, 0, len(resp.Answer)),[m
+[32m+[m	[32maddrs, ttl := AnswerAddrs(resp)[m
+[32m+[m	[32mres = &ipResult{expire: time.Now().Add(ttl), addrs: addrs}[m
+[32m+[m
+[32m+[m	[32mreturn res, nil[m
+[32m+[m[32m}[m
+[32m+[m
+[32m+[m[32m// AnswerAddrs returns valid answer-section addresses in record order and their[m
+[32m+[m[32m// smallest TTL.  Non-address records do not affect the TTL.[m
+[32m+[m[32mfunc AnswerAddrs(resp *dns.Msg) (addrs []netip.Addr, ttl time.Duration) {[m
+[32m+[m	[32mif resp == nil {[m
+[32m+[m		[32mreturn nil, 0[m
+ 	}[m
+ 	var minTTL uint32 = math.MaxUint32[m
+[31m-[m
+ 	for _, rr := range resp.Answer {[m
+[32m+[m		[32mswitch rr.(type) {[m
+[32m+[m		[32mcase *dns.A, *dns.AAAA:[m
+[32m+[m		[32mdefault:[m
+[32m+[m			[32mcontinue[m
+[32m+[m		[32m}[m
+ 		ip := proxyutil.IPFromRR(rr)[m
+ 		if !ip.IsValid() {[m
+ 			continue[m
+ 		}[m
+[31m-[m
+[31m-		res.addrs = append(res.addrs, ip)[m
+[32m+[m		[32maddrs = append(addrs, ip)[m
+ 		minTTL = min(minTTL, rr.Header().Ttl)[m
+[7m--More--[27m[Kproxyutil/dns.go:func IPFromRR(rr dns.RR) (ip netip.Addr) {
+proxyutil/dns.go-	var data []byte
+proxyutil/dns.go-	switch rr := rr.(type) {
+proxyutil/dns.go-	case *dns.A:
+proxyutil/dns.go-		data = rr.A.To4()
+proxyutil/dns.go-	case *dns.AAAA:
+proxyutil/dns.go-		data = rr.AAAA
+proxyutil/dns.go-	default:
+proxyutil/dns.go-		return netip.Addr{}
+proxyutil/dns.go-	}
+proxyutil/dns.go-
+proxyutil/dns.go-	ip, _ = netip.AddrFromSlice(data)
+proxyutil/dns.go-
+proxyutil/dns.go-	return ip
+proxyutil/dns.go-}
+upstream/resolver_test.go:func TestNewUpstreamResolver(t *testing.T) {
+upstream/resolver_test.go:func TestNewUpstreamResolver_validity(t *testing.T) {
+upstream/resolver_test.go:func TestCachingResolver_staleness(t *testing.T) {
+upstream/upstream_internal_test.go:func TestMain(m *testing.M) {
+upstream/upstream_internal_test.go:func TestUpstream_bootstrapTimeout(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreams(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream_bads(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreamDoTBootstrap(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreamsInvalidBootstrap(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream_StaticResolver(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddPort(t *testing.T) {
+[?2004hroot@a22f4882916d:/app# export GIT_PAGER=cat; git restore go.sum; git status --short; grep -R -A35 'func IPFromRR' proxyutil; grep '^func Test' upstream/resolverr*test.go upstream/upstream*test.go
+[?2004l [31mM[m upstream/resolver.go
+ [31mM[m upstream/upstream.go
+[31m??[m upstream/renewer.go
+[31m??[m upstream/renewer_read.go
+[31m??[m upstream/renewer_save.go
+proxyutil/dns.go:func IPFromRR(rr dns.RR) (ip netip.Addr) {
+proxyutil/dns.go-	var data []byte
+proxyutil/dns.go-	switch rr := rr.(type) {
+proxyutil/dns.go-	case *dns.A:
+proxyutil/dns.go-		data = rr.A.To4()
+proxyutil/dns.go-	case *dns.AAAA:
+proxyutil/dns.go-		data = rr.AAAA
+proxyutil/dns.go-	default:
+proxyutil/dns.go-		return netip.Addr{}
+proxyutil/dns.go-	}
+proxyutil/dns.go-
+proxyutil/dns.go-	ip, _ = netip.AddrFromSlice(data)
+proxyutil/dns.go-
+proxyutil/dns.go-	return ip
+proxyutil/dns.go-}
+upstream/resolver_test.go:func TestNewUpstreamResolver(t *testing.T) {
+upstream/resolver_test.go:func TestNewUpstreamResolver_validity(t *testing.T) {
+upstream/resolver_test.go:func TestCachingResolver_staleness(t *testing.T) {
+upstream/upstream_internal_test.go:func TestMain(m *testing.M) {
+upstream/upstream_internal_test.go:func TestUpstream_bootstrapTimeout(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreams(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream_bads(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreamDoTBootstrap(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreamsInvalidBootstrap(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream_StaticResolver(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddPort(t *testing.T) {
+[?2004hroot@a22f4882916d:/app# cat > /tmp/renewer-smoke.go <<'EOF'
+[?2004l[?2004h> package main
+[?2004l[?2004h> import (
+[?2004l[?2004h>  "bytes"
+[?2004l[?2004h>  "fmt"
+[?2004l[?2004h>  "net"
+[?2004l[?2004h>  "time"
+[?2004l[?2004h>  "errors"
+[?2004l[?2004h>  u "github.com/AdguardTeam/dnsproxy/upstream"
+[?2004l[?2004h>  "github.com/miekg/dns"
+[?2004l[?2004h> )
+[?2004l[?2004h> func must(ok bool) { if !ok { panic("check failed") } }
+[?2004l[?2004h> func main() {
+[?2004l[?2004h>  p:=u.RenewPolicy{Attempts:2, MinRefresh:time.Second, MaxRefresh:time.Hour, MinRetry:time.Second, MaxRetry:time.Minute, Grace:time.Minute, PerResolver:1, Slotss:2}
+[?2004l[?2004h>  r,e:=u.NewRenewer(p); must(e==nil)
+[?2004l[?2004h>  at:=time.Date(2026,11,10,9,0,0,123,time.UTC)
+[?2004l[?2004h>  must(r.Track("B.Test", "r", at)==nil)
+[?2004l[?2004h>  must(r.Track("a.test", "r", at)==nil)
+[?2004l[?2004h>  must(r.Track("c.test", "s", at)==nil)
+[?2004l[?2004h>  fmt.Println(r.Start(at)); must(r.InFlight("r")==1)
+[?2004l[?2004h>  m:=new(dns.Msg); m.SetQuestion("A.TEST.",dns.TypeA)
+[?2004l[?2004h>  m.Answer=[]dns.RR{&dns.A{Hdr:dns.RR_Header{Name:"other.",Rrtype:dns.TypeA,Class:dns.ClassINET,Ttl:60},A:net.ParseIP("192.0.2.53")}}
+[?2004l[?2004h>  must(r.Learned("a.test",at,m)==nil)
+[?2004l[?2004h>  must(r.Missed("c.test",at,u.RcodeNoReply)==nil)
+[?2004l[?2004h>  must(r.Defer("b.test",at.Add(time.Hour))==nil)
+[?2004l[?2004h>  data,e:=r.Save(); must(e==nil)
+[?2004l[?2004h>  restored,e:=u.LoadRenewer(data,p); if e!=nil {panic(e)}
+[?2004l[?2004h>  must(restored.Report()==r.Report())
+[?2004l[?2004h>  again,e:=restored.Save(); must(e==nil && bytes.Equal(data,again))
+[?2004l[?2004h>  for i:=0;i<len(data);i++ { _,e=u.LoadRenewer(data[:i],p);must(errors.Is(e,u.ErrRenewerSave)) }
+[?2004l[?2004h>  must(r.Wake("B.TEST")); fmt.Println(r.Start(at.Add(time.Minute)))
+[?2004l[?2004h>  data,e=r.Save(); must(e==nil); restored,e=u.LoadRenewer(data,p);must(e==nil)
+[?2004l[?2004h>  state,ok:=restored.HostStateOf("b.test");must(ok && state==u.HostRetrying)
+[?2004l[?2004h>  must(r.Missed("c.test",at,dns.RcodeServerFailure)==nil);must(r.Barred("s"))
+[?2004l[?2004h>  fmt.Print(r.Report());fmt.Println(r.Census());fmt.Println(r.Resolvers())
+[?2004l[?2004h>  for _,addr:=range []string{"dns.example:53","https://DNS.Example/dns-query","tls://[2001:db8::1]:853","2001:db8::1","[2001:db8::1]","sdns://anything","dns.exaample:99999","bad://dns.example","tls://bad host"} {h,ok,e:=u.BootstrapHost(addr);fmt.Println(addr,h,ok,e)}
+[?2004l[?2004h>  fmt.Println("smoke checks passed")
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@a22f4882916d:/app# go run /tmp/renewer-smoke.go
+[?2004l[a.test. c.test.]
+[b.test. c.test.]
+a.test. via r resolved addrs=192.0.2.53 lookups=0/2 misses=0 due=2026-11-10T09:01:00Z
+b.test. via r resolving addrs=- lookups=1/2 misses=0 due=2026-11-10T09:00:00Z
+c.test. via s stale addrs=- lookups=2/2 misses=2 due=2026-11-10T09:00:01Z
+hosts=3 unresolved=0 resolving=1 resolved=1 retrying=0 stale=1 removed=0 misses=2 changes=1
+[{r 2 1 0 false} {s 1 0 1 true}]
+dns.example:53 dns.example. true <nil>
+https://DNS.Example/dns-query dns.example. true <nil>
+tls://[2001:db8::1]:853  false <nil>
+2001:db8::1  false <nil>
+[2001:db8::1]  false <nil>
+sdns://anything  false <nil>
+dns.example:99999  false invalid port 99999: strconv.ParseUint: parsing "99999": value out of range
+bad://dns.example  false unsupported url scheme: bad
+tls://bad host  false parse "tls://bad host": invalid character " " in host name
+smoke checks passed
+[?2004hroot@a22f4882916d:/app# grep -R -A35 'func IPFromRR' proxyutil; grep '^func Test' upstream/resolver*test.go upstream/upstream*test.go; git status --short; git diiff --check
+[?2004lproxyutil/dns.go:func IPFromRR(rr dns.RR) (ip netip.Addr) {
+proxyutil/dns.go-	var data []byte
+proxyutil/dns.go-	switch rr := rr.(type) {
+proxyutil/dns.go-	case *dns.A:
+proxyutil/dns.go-		data = rr.A.To4()
+proxyutil/dns.go-	case *dns.AAAA:
+proxyutil/dns.go-		data = rr.AAAA
+proxyutil/dns.go-	default:
+proxyutil/dns.go-		return netip.Addr{}
+proxyutil/dns.go-	}
+proxyutil/dns.go-
+proxyutil/dns.go-	ip, _ = netip.AddrFromSlice(data)
+proxyutil/dns.go-
+proxyutil/dns.go-	return ip
+proxyutil/dns.go-}
+upstream/resolver_test.go:func TestNewUpstreamResolver(t *testing.T) {
+upstream/resolver_test.go:func TestNewUpstreamResolver_validity(t *testing.T) {
+upstream/resolver_test.go:func TestCachingResolver_staleness(t *testing.T) {
+upstream/upstream_internal_test.go:func TestMain(m *testing.M) {
+upstream/upstream_internal_test.go:func TestUpstream_bootstrapTimeout(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreams(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream_bads(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreamDoTBootstrap(t *testing.T) {
+upstream/upstream_internal_test.go:func TestUpstreamsInvalidBootstrap(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddressToUpstream_StaticResolver(t *testing.T) {
+upstream/upstream_internal_test.go:func TestAddPort(t *testing.T) {
+ [31mM[m upstream/resolver.go
+ [31mM[m upstream/upstream.go
+[31m??[m upstream/renewer.go
+[31m??[m upstream/renewer_read.go
+[31m??[m upstream/renewer_save.go
+[?2004hroot@a22f4882916d:/app# go test ./... -run '^$'
+[?2004l?   	github.com/AdguardTeam/dnsproxy	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/dnsproxytest	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/internal/bootstrap	0.012s [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/internal/cmd	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/dnsmsg	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/dnsproxytest	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/internal/fastip	0.009s [no tests to run]
+ok  	github.com/AdguardTeam/dnsproxy/internal/middleware	0.005s [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/internal/nettest	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/netutil	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/proxy	0.005s [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/proxyutil	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/ratelimit	0.004s [no tests to run]
+ok  	github.com/AdguardTeam/dnsproxy/upstream	(cached) [no tests to run]
+[?2004hroot@a22f4882916d:/app# go test ./upstream -run '^(TestAddressToUpstream|TestAddressToUpstream_bads|TestNewUpstreamResolver_validity|TestCachingResolver_stalenesss|TestAddPort)$' -count=1
+[?2004lok  	github.com/AdguardTeam/dnsproxy/upstream	0.058s
+[?2004hroot@a22f4882916d:/app# sed -n '360,550p' upstream/upstream_internal_test.go; sed -n '150,290p' upstream/resolver_test.go
+[?2004l	}, {
+		addr: "tcp://123",
+		wantErrMsg: `invalid address 123: bad domain name "123": bad top-level domain name ` +
+			`label "123": all octets are numeric`,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.addr, func(t *testing.T) {
+			_, err := AddressToUpstream(tc.addr, nil)
+			testutil.AssertErrorMsg(t, tc.wantErrMsg, err)
+		})
+	}
+}
+
+func TestUpstreamDoTBootstrap(t *testing.T) {
+	t.Parallel()
+
+	upstreams := []struct {
+		address   string
+		bootstrap string
+	}{{
+		address:   "tls://one.one.one.one/",
+		bootstrap: "tls://1.1.1.1",
+	}, {
+		address:   "tls://one.one.one.one/",
+		bootstrap: "https://1.1.1.1/dns-query",
+	}}
+
+	for _, tc := range upstreams {
+		t.Run(tc.address, func(t *testing.T) {
+			rslv, err := NewUpstreamResolver(tc.bootstrap, &Options{
+				Logger:  testLogger,
+				Timeout: testTimeout,
+			})
+			require.NoError(t, err)
+
+			u, err := AddressToUpstream(tc.address, &Options{
+				Logger:    testLogger,
+				Bootstrap: NewCachingResolver(rslv),
+				Timeout:   testTimeout,
+			})
+			require.NoErrorf(t, err, "failed to generate upstream from address %s", tc.address)
+			testutil.CleanupAndRequireSuccess(t, u.Close)
+
+			checkUpstream(t, u, tc.address, testTimeout)
+		})
+	}
+}
+
+// Test for DoH and DoT upstreams with two bootstraps (only one is valid)
+func TestUpstreamsInvalidBootstrap(t *testing.T) {
+	t.Parallel()
+
+	upstreams := []struct {
+		address   string
+		bootstrap []string
+	}{{
+		address:   "tls://dns.adguard.com",
+		bootstrap: []string{"1.1.1.1:555", "8.8.8.8:53"},
+	}, {
+		address:   "tls://dns.adguard.com:853",
+		bootstrap: []string{"1.0.0.1", "8.8.8.8:535"},
+	}, {
+		address:   "https://1dot1dot1dot1.cloudflare-dns.com/dns-query",
+		bootstrap: []string{"8.8.8.1", "1.0.0.1"},
+	}, {
+		// Cloudflare DNS (DoH)
+		address:   "sdns://AgcAAAAAAAAABzEuMC4wLjGgENk8mGSlIfMGXMOlIlCcKvq7AVgcrZxtjon911-ep0cg63Ul-I8NlFj4GplQGb_TTLiczclX57DvMV8Q-JdjgRgSZG5zLmNsb3VkZmxhcmUuY29tCi9kbnMtcXVlcnk",
+		bootstrap: []string{"8.8.8.8:53", "8.8.8.1:53"},
+	}, {
+		// AdGuard DNS (DNS-over-TLS)
+		address:   "sdns://AwAAAAAAAAAAAAAPZG5zLmFkZ3VhcmQuY29t",
+		bootstrap: []string{"1.2.3.4:55", "8.8.8.8"},
+	}}
+
+	l := testLogger
+	const upstreamTimeout = 5 * time.Second
+
+	for _, tc := range upstreams {
+		t.Run(tc.address, func(t *testing.T) {
+			t.Parallel()
+
+			var rslv ConsequentResolver
+			for _, b := range tc.bootstrap {
+				r, err := NewUpstreamResolver(b, &Options{
+					Logger:  l,
+					Timeout: testTimeout,
+				})
+				require.NoError(t, err)
+
+				rslv = append(rslv, NewCachingResolver(r))
+			}
+
+			u, err := AddressToUpstream(tc.address, &Options{
+				Logger:    l,
+				Bootstrap: rslv,
+				Timeout:   upstreamTimeout,
+			})
+			require.NoErrorf(t, err, "failed to generate upstream from address %s", tc.address)
+			testutil.CleanupAndRequireSuccess(t, u.Close)
+
+			checkUpstream(t, u, tc.address, upstreamTimeout)
+		})
+	}
+
+	t.Run("bad_bootstrap", func(t *testing.T) {
+		_, err := NewUpstreamResolver("asdfasdf", nil)
+		assert.Error(t, err) // bad bootstrap "asdfasdf"
+	})
+}
+
+func TestAddressToUpstream_StaticResolver(t *testing.T) {
+	t.Parallel()
+
+	h := func(w dns.ResponseWriter, m *dns.Msg) {
+		require.NoError(testutil.PanicT{}, w.WriteMsg(respondToTestMessage(m)))
+	}
+	dotSrv := startDoTServer(t, h)
+	dohSrv := startDoHServer(t, testDoHServerOptions{})
+	_, dohPort, err := net.SplitHostPort(dohSrv.addr)
+	require.NoError(t, err)
+
+	badResolver := &UpstreamResolver{Upstream: nil}
+
+	dotStamp := (&dnsstamps.ServerStamp{
+		ServerAddrStr: netip.AddrPortFrom(netutil.IPv4Localhost(), uint16(dotSrv.port)).String(),
+		Proto:         dnsstamps.StampProtoTypeTLS,
+		ProviderName:  netip.AddrPortFrom(netutil.IPv4Localhost(), uint16(dotSrv.port)).String(),
+	}).String()
+	dohStamp := (&dnsstamps.ServerStamp{
+		ServerAddrStr: dohSrv.addr,
+		Proto:         dnsstamps.StampProtoTypeDoH,
+		ProviderName:  dohSrv.addr,
+		Path:          "/dns-query",
+	}).String()
+
+	upstreams := []struct {
+		rslv    Resolver
+		name    string
+		address string
+	}{{
+		rslv:    StaticResolver{netutil.IPv4Localhost()},
+		name:    "dot",
+		address: fmt.Sprintf("tls://some.dns.server:%d", dotSrv.port),
+	}, {
+		rslv:    StaticResolver{netutil.IPv4Localhost()},
+		name:    "doh",
+		address: fmt.Sprintf("https://some.dns.server:%s/dns-query", dohPort),
+	}, {
+		rslv:    badResolver,
+		name:    "dot_stamp",
+		address: dotStamp,
+	}, {
+		rslv:    badResolver,
+		name:    "doh_stamp",
+		address: dohStamp,
+	}}
+
+	for _, tc := range upstreams {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			opts := &Options{
+				Logger:             testLogger,
+				Bootstrap:          tc.rslv,
+				Timeout:            testTimeout,
+				InsecureSkipVerify: true,
+			}
+			u, uErr := AddressToUpstream(tc.address, opts)
+			require.NoError(t, uErr)
+			testutil.CleanupAndRequireSuccess(t, u.Close)
+
+			assert.NotPanics(t, func() {
+				checkUpstream(t, u, tc.address, testTimeout)
+			})
+		})
+	}
+}
+
+func TestAddPort(t *testing.T) {
+	testCases := []struct {
+		name string
+		want string
+		host string
+		port uint16
+	}{{
+		name: "empty",
+		want: ":0",
+		host: "",
+		port: 0,
+	}, {
+			hdr.Ttl = uint32(largeTTL.Seconds())
+			rr = &dns.AAAA{Hdr: hdr, AAAA: ip6.AsSlice()}
+		default:
+			require.Contains(testutil.PanicT{}, []uint16{dns.TypeA, dns.TypeAAAA}, q.Qtype)
+		}
+		resp.Answer = append(resp.Answer, rr)
+
+		return resp, nil
+	}
+
+	ups := &dnsproxytest.Upstream{
+		OnAddress:  func() (_ string) { panic(testutil.UnexpectedCall()) },
+		OnClose:    func() (_ error) { panic(testutil.UnexpectedCall()) },
+		OnExchange: onExchange,
+	}
+
+	r := upstream.NewCachingResolver(&upstream.UpstreamResolver{Upstream: ups})
+
+	require.True(t, t.Run("resolve", func(t *testing.T) {
+		testCases := []struct {
+			name    string
+			network bootstrap.Network
+			want    []netip.Addr
+		}{{
+			name:    "ip4",
+			network: bootstrap.NetworkIP4,
+			want:    []netip.Addr{ip4},
+		}, {
+			name:    "ip6",
+			network: bootstrap.NetworkIP6,
+			want:    []netip.Addr{ip6},
+		}, {
+			name:    "both",
+			network: bootstrap.NetworkIP,
+			want:    []netip.Addr{ip4, ip6},
+		}}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.name != "both" {
+					t.Skip(`TODO(e.burkov):  Bootstrap now only uses "ip" network, see TODO there.`)
+				}
+
+				res, err := r.LookupNetIP(context.Background(), tc.network, fqdn)
+				require.NoError(t, err)
+
+				assert.ElementsMatch(t, tc.want, res)
+			})
+		}
+	}))
+
+	t.Run("staleness", func(t *testing.T) {
+		now := time.Now()
+		cached := r.FindCached(fqdn, now)
+		require.ElementsMatch(t, []netip.Addr{ip4, ip6}, cached)
+
+		cached = r.FindCached(fqdn, now.Add(smallTTL+time.Second))
+		require.Empty(t, cached)
+	})
+}
+[?2004hroot@a22f4882916d:/app# python3 - <<'PY'
+[?2004l[?2004h> p='upstream/resolver.go'
+[?2004l[?2004h> s=open(p).read().replace('addrs, ttl := AnswerAddrs(resp)\n\tres =', 'addrs, ttl := AnswerAddrs(resp)\n\tif addrs == nil {\n\t\taddrs = []netip.Addr{}\n\t}\n\ttres =')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@a22f4882916d:/app# gofmt -w upstream/resolver.go
+[?2004l[?2004hroot@a22f4882916d:/app# go test ./... -run '^$' > /tmp/renewer-build.log 2>&1; cat /tmp/renewer-build.log
+[?2004lgo test ./upstream -run '^(TestAddressToUpstream|TestAddressToUpstream_bads|TestNewUpstreamResolver_validity|TestCachingResolver_staleness|TestAddPort)$' -count=1 > /tmp/renewer-tests.log 2>&1; cat /tmp/renewer-tests.log
+?   	github.com/AdguardTeam/dnsproxy	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/dnsproxytest	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/internal/bootstrap	(cached) [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/internal/cmd	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/dnsmsg	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/dnsproxytest	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/internal/fastip	(cached) [no tests to run]
+ok  	github.com/AdguardTeam/dnsproxy/internal/middleware	(cached) [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/internal/nettest	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/netutil	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/proxy	(cached) [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/proxyutil	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/ratelimit	(cached) [no tests to run]
+ok  	github.com/AdguardTeam/dnsproxy/upstream	0.005s [no tests to run]
+[?2004hroot@a22f4882916d:/app# go test ./upstream -run '^(TestAddressToUpstream|TestAddressToUpstream_bads|TestNewUpstreamResolver_validity|TestCachingResolver_stalenesss|TestAddPort)$' -count=1 > /tmp/renewer-tests.log 2>&1; cat /tmp/renewer-tests.log
+[?2004lok  	github.com/AdguardTeam/dnsproxy/upstream	0.065s
+[?2004hroot@a22f4882916d:/app# cat /tmp/renewer-build.log /tmp/renewer-tests.log; git diff --check; git status --short
+[?2004l?   	github.com/AdguardTeam/dnsproxy	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/dnsproxytest	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/internal/bootstrap	(cached) [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/internal/cmd	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/dnsmsg	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/dnsproxytest	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/internal/fastip	(cached) [no tests to run]
+ok  	github.com/AdguardTeam/dnsproxy/internal/middleware	(cached) [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/internal/nettest	[no test files]
+?   	github.com/AdguardTeam/dnsproxy/internal/netutil	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/proxy	(cached) [no tests to run]
+?   	github.com/AdguardTeam/dnsproxy/proxyutil	[no test files]
+ok  	github.com/AdguardTeam/dnsproxy/ratelimit	(cached) [no tests to run]
+ok  	github.com/AdguardTeam/dnsproxy/upstream	0.005s [no tests to run]
+ok  	github.com/AdguardTeam/dnsproxy/upstream	0.065s
+ [31mM[m upstream/resolver.go
+ [31mM[m upstream/upstream.go
+[31m??[m upstream/renewer.go
+[31m??[m upstream/renewer_read.go
+[31m??[m upstream/renewer_save.go
+[?2004hroot@a22f4882916d:/app# 

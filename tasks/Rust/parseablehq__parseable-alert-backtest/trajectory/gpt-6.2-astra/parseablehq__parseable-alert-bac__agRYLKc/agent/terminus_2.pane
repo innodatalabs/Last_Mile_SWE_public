@@ -1,0 +1,2796 @@
+[?2004hroot@697745d03a2d:/app# ls; ls src; ls src/alerts; rg -n 'create_alert|CreateAlert|Mttr|MTTR' src | head -100; rg -n 'datafusion|arrow|sqlparser|chrono|duration'' Cargo.toml
+[?2004lCITATION.cff	    Cross.toml	      Makefile	  docker-compose-distributed-test-with-kafka.yaml  helm				 scripts
+CNAME		    Dockerfile	      README.md   docker-compose-distributed-test.yaml		   helm-reindex.sh		 src
+CODE_OF_CONDUCT.md  Dockerfile.debug  USERS.md	  docker-compose-gcs-distributed-test.yaml	   helm-releases		 systemd
+CONTRIBUTING.md     Dockerfile.dev    about.hbs   docker-compose-local.yaml			   index.yaml			 target
+Cargo.lock	    Dockerfile.kafka  about.toml  docker-compose-test-with-kafka.yaml		   parseable-ingest-haproxy.cfg
+Cargo.toml	    LICENSE	      build.rs	  docker-compose-test.yaml			   resources
+about.rs      banner.rs   correlation.rs  hottier.rs	  main.rs      migration  otel	     query	  static_schema.rs  telemetry.rs  validator.rs
+alerts	      catalog	  enterprise	  interactive.rs  metadata.rs  oauth	  otel.rs    rbac	  stats.rs	    tenants
+analytics.rs  cli.rs	  event		  lib.rs	  metastore    oidc.rs	  parseable  response.rs  storage	    users
+apikeys.rs    connectors  handlers	  livetail.rs	  metrics      option.rs  prism      sse	  sync.rs	    utils
+alert_enums.rs	alert_structs.rs  alert_traits.rs  alert_types.rs  alerts_utils.rs  mod.rs  target.rs
+bash: rg: command not found
+bash: rg: command not found
+[?2004hroot@697745d03a2d:/app# grep -RInE 'create_alert|CreateAlert|Mttr' src | head -100; grep -nE 'datafusion|arrow|sqlparser|chrono|duration' Cargo.toml; head -100 ssrc/alerts/mod.rs; ls target; df -h /app; ls ~/.cargo
+[?2004l12:arrow = "58.0.0"
+13:arrow-array = "58.0.0"
+14:arrow-flight = { version = "58.0.0", features = [
+18:arrow-ipc = { version = "58.0.0", features = ["zstd"] }
+19:arrow-json = "58.0.0"
+20:arrow-schema = { version = "58.0.0", features = ["serde"] }
+21:arrow-select = "58.0.0"
+22:datafusion = "53.0.0"
+133:chrono = "0.4"
+134:chrono-humanize = "0.2"
+217:arrow = "58.0.0"
+/*
+ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
+use actix_web::http::StatusCode;
+use actix_web::http::header::ContentType;
+use arrow_schema::{ArrowError, DataType, Schema};
+use async_trait::async_trait;
+use chrono::Utc;
+use datafusion::logical_expr::{LogicalPlan, Projection};
+use datafusion::prelude::Expr;
+use datafusion::sql::sqlparser::parser::ParserError;
+use derive_more::FromStrError;
+use serde_json::{Error as SerdeError, Value as JsonValue};
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::sync::Arc;
+use std::thread;
+// use std::time::Duration;
+use tokio::sync::oneshot::{Receiver, Sender};
+use tokio::sync::{RwLock, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{error, trace, warn};
+use ulid::Ulid;
+
+pub mod alert_enums;
+pub mod alert_structs;
+pub mod alert_traits;
+pub mod alert_types;
+pub mod alerts_utils;
+pub mod target;
+
+pub use crate::alerts::alert_enums::{
+    AggregateFunction, AlertOperator, AlertState, AlertTask, AlertType, AlertVersion, EvalConfig,
+    LogicalOperator, NotificationState, Severity, WhereConfigOperator,
+};
+pub use crate::alerts::alert_structs::{
+    AlertConfig, AlertInfo, AlertRequest, AlertStateEntry, Alerts, AlertsInfo, AlertsInfoByState,
+    AlertsSummary, BasicAlertFields, Context, DeploymentInfo, RollingWindow, StateTransition,
+    ThresholdConfig,
+};
+use crate::alerts::alert_traits::{AlertManagerTrait, AlertTrait};
+use crate::alerts::alert_types::ThresholdAlert;
+use crate::alerts::target::{NotificationConfig, TARGETS};
+use crate::handlers::http::fetch_schema;
+use crate::metastore::MetastoreError;
+use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
+use crate::query::{QUERY_SESSION, resolve_stream_names};
+use crate::rbac::map::{SessionKey, sessions};
+use crate::sse::{SSE_HANDLER, SSEAlertInfo, SSEEvent};
+use crate::storage;
+use crate::storage::ObjectStorageError;
+use crate::sync::alert_runtime;
+use crate::utils::{get_tenant_id_from_key, user_auth_for_query};
+
+// these types describe the scheduled task for an alert
+pub type ScheduledTaskHandlers = (JoinHandle<()>, Receiver<()>, Sender<()>);
+
+pub const CURRENT_ALERTS_VERSION: &str = "v2";
+
+pub static ALERTS: RwLock<Option<Arc<dyn AlertManagerTrait>>> = RwLock::const_new(None);
+
+pub async fn get_alert_manager() -> Arc<dyn AlertManagerTrait> {
+    let guard = ALERTS.read().await;
+    if let Some(manager) = guard.as_ref() {
+        manager.clone()
+    } else {
+        drop(guard);
+        let mut write_guard = ALERTS.write().await;
+        if write_guard.is_none() {
+            *write_guard = Some(Arc::new(create_default_alerts_manager()));
+        }
+        write_guard.as_ref().unwrap().clone()
+    }
+}
+
+pub async fn set_alert_manager(manager: Arc<dyn AlertManagerTrait>) {
+    *ALERTS.write().await = Some(manager);
+}
+
+pub fn create_default_alerts_manager() -> Alerts {
+    let (tx, rx) = mpsc::channel::<AlertTask>(1000);
+    let alerts = Alerts {
+        alerts: RwLock::new(HashMap::new()),
+        sender: tx,
+    };
+CACHEDIR.TAG  debug
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         243G  182G   61G  76% /
+ls: cannot access '/root/.cargo': No such file or directory
+[?2004hroot@697745d03a2d:/app# grep -nE 'Aggregate|LogicalPlan|user_auth_for_query|QUERY_SESSION' src/alerts/mod.rs; grep -RInE 'scope\("/alerts|resource\("/alerts|/\{aalert_id\}' src |head -100; ls src/handlers/http; env | grep -Ei 'cargo|rust'; grep -nA20 -E 'struct ThresholdConfig|struct RollingWindow|enum EvalConfig|enum AllertOperator' src/alerts/*.rs; ls -la .cargo
+[?2004l24:use datafusion::logical_expr::{LogicalPlan, Projection};
+48:    AggregateFunction, AlertOperator, AlertState, AlertTask, AlertType, AlertVersion, EvalConfig,
+62:use crate::query::{QUERY_SESSION, resolve_stream_names};
+68:use crate::utils::{get_tenant_id_from_key, user_auth_for_query};
+213:    ) -> Result<AggregateFunction, AlertError> {
+224:            "avg" => Ok(AggregateFunction::Avg),
+225:            "count" => Ok(AggregateFunction::Count),
+226:            "countdistinct" => Ok(AggregateFunction::CountDistinct),
+227:            "min" => Ok(AggregateFunction::Min),
+228:            "max" => Ok(AggregateFunction::Max),
+229:            "sum" => Ok(AggregateFunction::Sum),
+238:        aggregate_function: &AggregateFunction,
+246:            AggregateFunction::CountDistinct => {
+259:                } else if matches!(aggregate_function, AggregateFunction::Count) && column != "*" {
+630:            if user_auth_for_query(&session, &self.query).await.is_ok()
+741:    let mut session_state = QUERY_SESSION.get_ctx().state();
+763:    let mut session_state = QUERY_SESSION.get_ctx().state();
+780:fn _get_aggregate_projection(plan: &LogicalPlan) -> Result<String, AlertError> {
+782:        LogicalPlan::Aggregate(agg) => {
+790:        LogicalPlan::Projection(Projection { input, .. }) => _get_aggregate_projection(input),
+792:        LogicalPlan::Subquery(_) | LogicalPlan::RecursiveQuery(_) => {
+811:pub fn extract_aggregate_aliases(plan: &LogicalPlan) -> Vec<(String, Option<String>)> {
+816:        LogicalPlan::Projection(projection) => {
+823:        LogicalPlan::Aggregate(aggregate) => {
+864:        Expr::AggregateFunction(agg_func) => {
+878:        // Handle built-in aggregate functions that might not be AggregateFunction
+945:fn _get_number_of_agg_exprs(plan: &LogicalPlan) -> Result<usize, AlertError> {
+948:        LogicalPlan::Aggregate(agg) => Ok(agg.aggr_expr.len()),
+951:        LogicalPlan::Projection(Projection { input, .. }) => _get_number_of_agg_exprs(input),
+954:        LogicalPlan::Subquery(_) | LogicalPlan::RecursiveQuery(_) => {
+1196:                    if user_auth_for_query(&session.clone(), &alert.query)
+1217:                    if user_auth_for_query(&session, &alert.query).await.is_ok() {
+src/handlers/http/alerts.rs:332:// GET /alerts/{alert_id}
+src/handlers/http/alerts.rs:351:// DELETE /alerts/{alert_id}
+src/handlers/http/alerts.rs:391:// PATCH /alerts/{alert_id}/update_notification_state
+src/handlers/http/alerts.rs:449:// PATCH /alerts/{alert_id}/disable
+src/handlers/http/alerts.rs:479:// PATCH /alerts/{alert_id}/enable
+src/handlers/http/alerts.rs:522:// PUT /alerts/{alert_id}
+src/handlers/http/alerts.rs:609:// PUT /alerts/{alert_id}/evaluate_alert
+src/handlers/http/modal/server.rs:256:        web::scope("/alerts")
+src/handlers/http/modal/server.rs:270:                web::resource("/{alert_id}")
+src/handlers/http/modal/server.rs:284:                web::resource("/{alert_id}/disable").route(
+src/handlers/http/modal/server.rs:291:                web::resource("/{alert_id}/enable").route(
+src/handlers/http/modal/server.rs:298:                web::resource("/{alert_id}/update_notification_state").route(
+src/handlers/http/modal/server.rs:305:                web::resource("/{alert_id}/evaluate_alert").route(
+about.rs   cluster	   demo_data.rs     ingest.rs	llm.rs	      middleware.rs  modal    prism_home.rs	  query.rs  resource_check.rs  targets.rs
+alerts.rs  correlation.rs  health_check.rs  kinesis.rs	logstream.rs  mod.rs	     oidc.rs  prism_logstream.rs  rbac.rs   role.rs	       users
+CARGO_NET_OFFLINE=true
+CARGO_HOME=/usr/local/cargo
+CARGO_BUILD_JOBS=2
+RUSTUP_HOME=/usr/local/rustup
+RUST_VERSION=1.96.1
+PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+src/alerts/alert_enums.rs:121:pub enum AlertOperator {
+src/alerts/alert_enums.rs-122-    #[serde(rename = ">")]
+src/alerts/alert_enums.rs-123-    GreaterThan,
+src/alerts/alert_enums.rs-124-    #[serde(rename = "<")]
+src/alerts/alert_enums.rs-125-    LessThan,
+src/alerts/alert_enums.rs-126-    #[serde(rename = "=")]
+src/alerts/alert_enums.rs-127-    Equal,
+src/alerts/alert_enums.rs-128-    #[serde(rename = "!=")]
+src/alerts/alert_enums.rs-129-    NotEqual,
+src/alerts/alert_enums.rs-130-    #[serde(rename = ">=")]
+src/alerts/alert_enums.rs-131-    GreaterThanOrEqual,
+src/alerts/alert_enums.rs-132-    #[serde(rename = "<=")]
+src/alerts/alert_enums.rs-133-    LessThanOrEqual,
+src/alerts/alert_enums.rs-134-}
+src/alerts/alert_enums.rs-135-
+src/alerts/alert_enums.rs-136-impl Display for AlertOperator {
+src/alerts/alert_enums.rs-137-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+src/alerts/alert_enums.rs-138-        match self {
+src/alerts/alert_enums.rs-139-            AlertOperator::GreaterThan => write!(f, ">"),
+src/alerts/alert_enums.rs-140-            AlertOperator::LessThan => write!(f, "<"),
+src/alerts/alert_enums.rs-141-            AlertOperator::Equal => write!(f, "="),
+--
+src/alerts/alert_enums.rs:240:pub enum EvalConfig {
+src/alerts/alert_enums.rs-241-    RollingWindow(RollingWindow),
+src/alerts/alert_enums.rs-242-}
+src/alerts/alert_enums.rs-243-
+src/alerts/alert_enums.rs-244-#[derive(
+src/alerts/alert_enums.rs-245-    Debug,
+src/alerts/alert_enums.rs-246-    serde::Serialize,
+src/alerts/alert_enums.rs-247-    serde::Deserialize,
+src/alerts/alert_enums.rs-248-    Clone,
+src/alerts/alert_enums.rs-249-    Copy,
+src/alerts/alert_enums.rs-250-    PartialEq,
+src/alerts/alert_enums.rs-251-    Default,
+src/alerts/alert_enums.rs-252-    FromStr,
+src/alerts/alert_enums.rs-253-    Eq,
+src/alerts/alert_enums.rs-254-    PartialOrd,
+src/alerts/alert_enums.rs-255-    Ord,
+src/alerts/alert_enums.rs-256-)]
+src/alerts/alert_enums.rs-257-#[serde(rename_all = "camelCase")]
+src/alerts/alert_enums.rs-258-pub enum AlertState {
+src/alerts/alert_enums.rs-259-    Triggered,
+src/alerts/alert_enums.rs-260-    #[default]
+--
+src/alerts/alert_structs.rs:252:pub struct ThresholdConfig {
+src/alerts/alert_structs.rs-253-    pub operator: AlertOperator,
+src/alerts/alert_structs.rs-254-    pub value: f64,
+src/alerts/alert_structs.rs-255-}
+src/alerts/alert_structs.rs-256-
+src/alerts/alert_structs.rs-257-#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+src/alerts/alert_structs.rs-258-#[serde(rename_all = "camelCase")]
+src/alerts/alert_structs.rs:259:pub struct RollingWindow {
+src/alerts/alert_structs.rs-260-    // x minutes (25m)
+src/alerts/alert_structs.rs-261-    pub eval_start: String,
+src/alerts/alert_structs.rs-262-    // should always be "now"
+src/alerts/alert_structs.rs-263-    pub eval_end: String,
+src/alerts/alert_structs.rs-264-    // x minutes (5m)
+src/alerts/alert_structs.rs-265-    pub eval_frequency: u64,
+src/alerts/alert_structs.rs-266-}
+src/alerts/alert_structs.rs-267-
+src/alerts/alert_structs.rs-268-impl Default for RollingWindow {
+src/alerts/alert_structs.rs-269-    fn default() -> Self {
+src/alerts/alert_structs.rs-270-        Self {
+src/alerts/alert_structs.rs-271-            eval_start: "10m".into(),
+src/alerts/alert_structs.rs-272-            eval_end: "now".into(),
+src/alerts/alert_structs.rs-273-            eval_frequency: 10,
+src/alerts/alert_structs.rs-274-        }
+src/alerts/alert_structs.rs-275-    }
+src/alerts/alert_structs.rs-276-}
+src/alerts/alert_structs.rs-277-
+src/alerts/alert_structs.rs-278-#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+src/alerts/alert_structs.rs-279-#[serde(rename_all = "camelCase")]
+ls: cannot access '.cargo': No such file or directory
+[?2004hroot@697745d03a2d:/app# sed -n '250,282p' src/handlers/http/modal/server.rs; head -200 src/handlers/http/alerts.rs; sed -n '730,784p' src/alerts/mod.rs; grep -RIInE 'fn user_auth_for_query|recovery_times_seconds|fn resolve_stream_names' src; ls /usr/local/cargo/registry/src/* | grep datafusion-expr; ls -lh target/debug/ddeps/libparseable*; cat Cargo.toml |grep -E 'humantime|regex|decimal'; ls -la /app/target/debug |head -50
+[?2004l                            .authorize(Action::DeleteCorrelation),
+                    ),
+            )
+    }
+
+    pub fn get_alerts_webscope() -> Scope {
+        web::scope("/alerts")
+            .service(
+                web::resource("")
+                    .route(web::get().to(alerts::list).authorize(Action::GetAlert))
+                    .route(web::post().to(alerts::post).authorize(Action::PutAlert)),
+            )
+            .service(
+                web::resource("/list_tags").route(
+                    web::get()
+                        .to(alerts::list_tags)
+                        .authorize(Action::ListDashboard),
+                ),
+            )
+            .service(
+                web::resource("/{alert_id}")
+                    .route(web::get().to(alerts::get).authorize(Action::GetAlert))
+                    .route(
+                        web::put()
+                            .to(alerts::modify_alert)
+                            .authorize(Action::PutAlert),
+                    )
+                    .route(
+                        web::delete()
+                            .to(alerts::delete)
+                            .authorize(Action::DeleteAlert),
+                    ),
+            )
+/*
+ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
+use std::{collections::HashMap, str::FromStr};
+
+use crate::{
+    alerts::{
+        ALERTS, AlertError, AlertState, Severity,
+        alert_enums::{AlertType, NotificationState},
+        alert_structs::{AlertConfig, AlertRequest, AlertStateEntry, NotificationStateRequest},
+        alert_traits::AlertTrait,
+        alert_types::ThresholdAlert,
+        target::Retry,
+    },
+    metastore::metastore_traits::MetastoreObject,
+    parseable::PARSEABLE,
+    utils::{actix::extract_session_key_from_req, get_tenant_id_from_request, user_auth_for_query},
+};
+use actix_web::{
+    HttpRequest, Responder,
+    web::{self, Json, Path},
+};
+use chrono::{DateTime, Utc};
+use ulid::Ulid;
+
+// Reserved query parameter names that are not treated as other_fields filters
+const RESERVED_PARAMS: [&str; 3] = ["tags", "offset", "limit"];
+const MAX_LIMIT: usize = 1000;
+const DEFAULT_LIMIT: usize = 100;
+
+/// Query parameters for listing alerts
+struct ListQueryParams {
+    tags_list: Vec<String>,
+    offset: usize,
+    limit: usize,
+    other_fields_filters: HashMap<String, String>,
+}
+
+/// Parse and validate query parameters for listing alerts
+fn parse_list_query_params(
+    query_map: &HashMap<String, String>,
+) -> Result<ListQueryParams, AlertError> {
+    let mut tags_list = Vec::new();
+    let mut offset = 0usize;
+    let mut limit = DEFAULT_LIMIT;
+    let mut other_fields_filters: HashMap<String, String> = HashMap::new();
+
+    if query_map.is_empty() {
+        return Ok(ListQueryParams {
+            tags_list,
+            offset,
+            limit,
+            other_fields_filters,
+        });
+    }
+
+    // Parse tags parameter
+    if let Some(tags) = query_map.get("tags") {
+        tags_list = tags
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tags_list.is_empty() {
+            return Err(AlertError::InvalidQueryParameter(
+                "empty tags not allowed with query param tags".to_string(),
+            ));
+        }
+    }
+
+    // Parse offset parameter
+    if let Some(offset_str) = query_map.get("offset") {
+        offset = offset_str.parse().map_err(|_| {
+            AlertError::InvalidQueryParameter("offset is not a valid number".to_string())
+        })?;
+    }
+
+    // Parse limit parameter
+    if let Some(limit_str) = query_map.get("limit") {
+        limit = limit_str.parse().map_err(|_| {
+            AlertError::InvalidQueryParameter("limit is not a valid number".to_string())
+        })?;
+
+        // Validate limit bounds
+        if limit == 0 || limit > MAX_LIMIT {
+            return Err(AlertError::InvalidQueryParameter(
+                "limit should be between 1 and 1000".to_string(),
+            ));
+        }
+    }
+
+    // Collect all other query parameters as potential other_fields filters
+    for (key, value) in query_map.iter() {
+        if !RESERVED_PARAMS.contains(&key.as_str()) {
+            other_fields_filters.insert(key.clone(), value.clone());
+        }
+    }
+
+    Ok(ListQueryParams {
+        tags_list,
+        offset,
+        limit,
+        other_fields_filters,
+    })
+}
+
+/// Filter alerts by other_fields
+fn filter_by_other_fields(
+    mut alerts_summary: Vec<serde_json::Map<String, serde_json::Value>>,
+    filters: &HashMap<String, String>,
+) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    if filters.is_empty() {
+        return alerts_summary;
+    }
+
+    alerts_summary.retain(|alert_summary| {
+        // Check if all specified other_fields filters match
+        filters.iter().all(|(filter_key, filter_value)| {
+            alert_summary
+                .get(filter_key)
+                .map(|v| {
+                    // Convert JSON value to string for comparison
+                    let value_as_string = if v.is_string() {
+                        // For strings, use the raw string value without quotes
+                        v.as_str().unwrap_or("").to_string()
+                    } else {
+                        // For numbers, booleans, arrays, objects, use JSON representation
+                        v.to_string()
+                    };
+                    value_as_string == *filter_value
+                })
+                .unwrap_or(false)
+        })
+    });
+
+    alerts_summary
+}
+
+/// Sort alerts by state, severity, and title
+fn sort_alerts(alerts_summary: &mut [serde_json::Map<String, serde_json::Value>]) {
+    alerts_summary.sort_by(|a, b| {
+        // Parse state and severity from JSON values back to enums
+        let state_a = a
+            .get("state")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<AlertState>().ok())
+            .unwrap_or(AlertState::NotTriggered); // Default to lowest priority
+
+        let state_b = b
+            .get("state")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<AlertState>().ok())
+            .unwrap_or(AlertState::NotTriggered);
+
+        let severity_a = a
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<Severity>().ok())
+            .unwrap_or(Severity::Low); // Default to lowest priority
+
+        let severity_b = b
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<Severity>().ok())
+            .unwrap_or(Severity::Low);
+
+        let title_a = a.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let title_b = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
+
+        // First sort by state, then by severity, then by title
+        state_a
+            .cmp(&state_b)
+            .then_with(|| severity_a.cmp(&severity_b))
+            .then_with(|| title_a.cmp(title_b))
+    });
+}
+
+/// Paginate alerts
+fn paginate_alerts(
+    alerts_summary: Vec<serde_json::Map<String, serde_json::Value>>,
+    offset: usize,
+    limit: usize,
+) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    alerts_summary
+        .into_iter()
+        }
+
+        map
+    }
+}
+
+/// Check if a query is an aggregate query that returns a single value without executing it
+pub async fn get_number_of_agg_exprs(
+    query: &str,
+    tenant_id: &Option<String>,
+) -> Result<usize, AlertError> {
+    let mut session_state = QUERY_SESSION.get_ctx().state();
+    session_state
+        .config_mut()
+        .options_mut()
+        .catalog
+        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+
+    // Parse the query into a logical plan
+    let logical_plan = session_state
+        .create_logical_plan(query)
+        .await
+        .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
+
+    // Check if the plan structure indicates an aggregate query
+    _get_number_of_agg_exprs(&logical_plan)
+}
+
+/// Extract the projection which deals with aggregation
+pub async fn get_aggregate_projection(
+    query: &str,
+    tenant_id: &Option<String>,
+) -> Result<String, AlertError> {
+    let mut session_state = QUERY_SESSION.get_ctx().state();
+    session_state
+        .config_mut()
+        .options_mut()
+        .catalog
+        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+
+    // Parse the query into a logical plan
+    let logical_plan = session_state
+        .create_logical_plan(query)
+        .await
+        .map_err(|err| AlertError::CustomError(format!("Failed to parse query: {err}")))?;
+
+    // Check if the plan structure indicates an aggregate query
+    _get_aggregate_projection(&logical_plan)
+}
+
+fn _get_aggregate_projection(plan: &LogicalPlan) -> Result<String, AlertError> {
+    match plan {
+        LogicalPlan::Aggregate(agg) => {
+            // let fields = exprlist_to_fields(&agg.aggr_expr, &agg.input)?;
+            match &agg.aggr_expr[0] {
+src/alerts/alert_structs.rs:633:    pub recovery_times_seconds: Vec<i64>,
+src/alerts/alert_structs.rs:676:            recovery_times_seconds: recovery_times,
+src/alerts/alert_structs.rs:689:            recovery_times_seconds: Vec::new(),
+src/alerts/alert_structs.rs:747:                all_recovery_times.extend(alert_stats.recovery_times_seconds.iter());
+src/query/mod.rs:698:pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
+src/utils/mod.rs:146:pub async fn user_auth_for_query(
+datafusion-expr-53.1.0
+datafusion-expr-common-53.1.0
+-rw-r--r-- 1 root root 985M Nov 28 12:41 target/debug/deps/libparseable-2635e84bc883aaad.rlib
+-rw-r--r-- 2 root root  25M Nov 28 12:40 target/debug/deps/libparseable-2635e84bc883aaad.rmeta
+humantime = "2.1.0"
+humantime-serde = "1.1"
+regex = "1.12.2"
+total 168
+drwxr-xr-x   7 root root   4096 Nov 28 12:33 .
+drwxr-xr-x   3 root root   4096 Nov 28 12:40 ..
+-rw-r--r--   1 root root      0 Nov 28 12:33 .cargo-artifact-lock
+-rw-r--r--   1 root root      0 Nov 28 12:33 .cargo-build-lock
+-rw-r--r--   1 root root      0 Nov 28 12:33 .cargo-lock
+drwxr-xr-x 666 root root  36864 Nov 28 12:33 .fingerprint
+drwxr-xr-x 130 root root  12288 Nov 28 12:33 build
+drwxr-xr-x   2 root root 106496 Nov 28 12:41 deps
+drwxr-xr-x   2 root root   4096 Nov 28 12:33 examples
+drwxr-xr-x   6 root root   4096 Nov 28 12:41 incremental
+[?2004hroot@697745d03a2d:/app# sed -n '610,704p' src/alerts/alert_structs.rs; sed -n '135,220p' src/utils/mod.rs; sed -n '690,755p' src/query/mod.rs; sed -n '210,265p'  src/handlers/http/alerts.rs; d=$(echo $CARGO_HOME/registry/src/*/datafusion-expr-53*); grep -n 'with_subqueries' $d/src/logical_plan/tree_node.rs; grep -RIn 'puub fn get_ctx' src/query; cat target/debug/.fingerprint/parseable-2635e84bc883aaad/lib-parseable.json|cut -c1-500; grep -nE 'deny|warn' src/lib.rs
+[?2004l    }
+}
+
+#[derive(Deserialize)]
+pub struct NotificationStateRequest {
+    pub state: String,
+}
+
+/// MTTR (Mean Time To Recovery) statistics
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MTTRStats {
+    /// Total number of incidents (triggered -> not-triggered cycles)
+    pub total_incidents: usize,
+    /// Mean recovery time in seconds
+    pub mean_seconds: f64,
+    /// Median recovery time in seconds
+    pub median_seconds: f64,
+    /// Minimum recovery time in seconds
+    pub min_seconds: f64,
+    /// Maximum recovery time in seconds
+    pub max_seconds: f64,
+    /// All individual recovery times in seconds
+    pub recovery_times_seconds: Vec<i64>,
+}
+
+impl MTTRStats {
+    /// Check if there are no incidents recorded
+    pub fn is_empty(&self) -> bool {
+        self.total_incidents == 0
+    }
+
+    /// Create MTTRStats from a list of recovery times
+    pub fn from_recovery_times(recovery_times: Vec<i64>) -> MTTRStats {
+        if recovery_times.is_empty() {
+            return MTTRStats::default();
+        }
+
+        let total_incidents = recovery_times.len();
+        let total_recovery_time: i64 = recovery_times.iter().sum();
+        let mean_seconds = total_recovery_time as f64 / total_incidents as f64;
+
+        let min_seconds = *recovery_times.iter().min().unwrap() as f64;
+        let max_seconds = *recovery_times.iter().max().unwrap() as f64;
+
+        // Calculate median
+        let median_seconds = if total_incidents == 1 {
+            recovery_times[0] as f64
+        } else {
+            let mut sorted_times = recovery_times.clone();
+            sorted_times.sort_unstable();
+
+            if total_incidents.is_multiple_of(2) {
+                let mid = total_incidents / 2;
+                (sorted_times[mid - 1] + sorted_times[mid]) as f64 / 2.0
+            } else {
+                sorted_times[total_incidents / 2] as f64
+            }
+        };
+
+        MTTRStats {
+            total_incidents,
+            mean_seconds,
+            median_seconds,
+            min_seconds,
+            max_seconds,
+            recovery_times_seconds: recovery_times,
+        }
+    }
+}
+
+impl Default for MTTRStats {
+    fn default() -> Self {
+        Self {
+            total_incidents: 0,
+            mean_seconds: 0.0,
+            median_seconds: 0.0,
+            min_seconds: 0.0,
+            max_seconds: 0.0,
+            recovery_times_seconds: Vec::new(),
+        }
+    }
+}
+
+/// Aggregated MTTR statistics across multiple alerts
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregatedMTTRStats {
+    /// Overall MTTR statistics
+    pub overall: MTTRStats,
+    /// Number of alerts included in the calculation
+    pub total_alerts: usize,
+    /// Number of alerts that had incidents
+    pub alerts_with_incidents: usize,
+    /// Per-alert breakdown (optional, for detailed analysis)
+        None
+    }
+}
+
+pub fn get_hash(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    let result = format!("{:x}", hasher.finalize());
+    result
+}
+
+pub async fn user_auth_for_query(
+    session_key: &SessionKey,
+    query: &str,
+) -> Result<(), actix_web::error::Error> {
+    let tables = resolve_stream_names(query).map_err(|e| {
+        actix_web::error::ErrorBadRequest(format!("Failed to extract table names: {e}"))
+    })?;
+    let tenant_id = get_tenant_id_from_key(session_key);
+    let permissions = Users.get_permissions(session_key);
+    user_auth_for_datasets(&permissions, &tables, &tenant_id).await
+}
+
+pub async fn user_auth_for_datasets(
+    permissions: &[Permission],
+    tables: &[String],
+    tenant_id: &Option<String>,
+) -> Result<(), actix_web::error::Error> {
+    for table_name in tables {
+        let mut authorized = false;
+
+        // in permission check if user can run query on the stream.
+        // also while iterating add any filter tags for this stream
+        for permission in permissions.iter() {
+            match permission {
+                Permission::Resource(Action::All, _) => {
+                    authorized = true;
+                    break;
+                }
+                Permission::Resource(
+                    Action::Query,
+                    Some(ParseableResourceType::Stream(stream)),
+                ) => {
+                    if !PARSEABLE.check_or_load_stream(stream, tenant_id).await {
+                        return Err(actix_web::error::ErrorUnauthorized(format!(
+                            "Stream not found: {table_name}"
+                        )));
+                    }
+                    let is_internal =
+                        PARSEABLE
+                            .get_stream(table_name, tenant_id)
+                            .is_ok_and(|stream| {
+                                stream
+                                    .get_stream_type()
+                                    .eq(&crate::storage::StreamType::Internal)
+                            });
+
+                    if stream == table_name || stream == "*" || is_internal {
+                        authorized = true;
+                    }
+                }
+                // global query role
+                Permission::Resource(Action::Query, None) => {
+                    authorized = true;
+                }
+                Permission::Resource(action, Some(ParseableResourceType::All))
+                    if ![
+                        Action::All,
+                        Action::PutUser,
+                        Action::PutRole,
+                        Action::DeleteUser,
+                        Action::DeleteRole,
+                        Action::ModifyUserGroup,
+                        Action::CreateUserGroup,
+                        Action::DeleteUserGroup,
+                        Action::DeleteNode,
+                    ]
+                    .contains(action) =>
+                {
+                    authorized = true;
+                }
+                _ => (),
+            }
+        }
+
+        if !authorized {
+#[derive(Debug, Serialize, Clone, Deserialize)]
+pub struct CountsResponse {
+    /// Fields in the log stream
+    pub fields: Vec<String>,
+    /// Records in the response
+    pub records: Vec<CountsRecord>,
+}
+
+pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
+    let normalized_sql = sql.replace('`', "\"");
+    let dialect = &PostgreSqlDialect {};
+    let statement = DFParser::parse_sql_with_dialect(&normalized_sql, dialect)?
+        .pop_back()
+        .ok_or(anyhow::anyhow!("Failed to parse sql"))?;
+    let (table_refs, _) = resolve_table_references(&statement, true)?;
+    let mut tables = Vec::new();
+    for table in table_refs {
+        tables.push(table.table().to_string());
+    }
+    Ok(tables)
+}
+
+pub async fn get_manifest_list(
+    stream_name: &str,
+    time_range: &TimeRange,
+    tenant_id: &Option<String>,
+) -> Result<Vec<Manifest>, QueryError> {
+    // get object store
+    let object_store_format: ObjectStoreFormat = serde_json::from_slice(
+        &PARSEABLE
+            .metastore
+            .get_stream_json(stream_name, false, tenant_id)
+            .await?,
+    )?;
+
+    // all the manifests will go here
+    let mut merged_snapshot: Snapshot = Snapshot::default();
+
+    // get a list of manifests
+    if PARSEABLE.options.mode == Mode::Query || PARSEABLE.options.mode == Mode::Prism {
+        let obs = PARSEABLE
+            .metastore
+            .get_all_stream_jsons(stream_name, None, tenant_id)
+            .await;
+        if let Ok(obs) = obs {
+            for ob in obs {
+                if let Ok(object_store_format) = serde_json::from_slice::<ObjectStoreFormat>(&ob) {
+                    let snapshot = object_store_format.snapshot;
+                    for manifest in snapshot.manifest_list {
+                        merged_snapshot.manifest_list.push(manifest);
+                    }
+                }
+            }
+        }
+    } else {
+        merged_snapshot = object_store_format.snapshot;
+    }
+
+    // Download all the manifest files
+    let time_filter = [
+        PartialTimeFilter::Low(Bound::Included(time_range.start.naive_utc())),
+        PartialTimeFilter::High(Bound::Included(time_range.end.naive_utc())),
+    ];
+
+    let mut all_manifest_files = Vec::new();
+    for manifest_item in merged_snapshot.manifests(&time_filter) {
+    let session_key = extract_session_key_from_req(&req)?;
+    let query_map = web::Query::<HashMap<String, String>>::from_query(req.query_string())
+        .map_err(|_| AlertError::InvalidQueryParameter("malformed query parameters".to_string()))?;
+
+    // Parse and validate query parameters
+    let params = parse_list_query_params(&query_map)?;
+
+    // Get alerts from the manager
+    let guard = ALERTS.read().await;
+    let alerts = if let Some(alerts) = guard.as_ref() {
+        alerts
+    } else {
+        return Err(AlertError::CustomError("No AlertManager set".into()));
+    };
+
+    // Fetch alerts for the user
+    let alerts = alerts
+        .list_alerts_for_user(session_key, params.tags_list)
+        .await?;
+    let mut alerts_summary = alerts
+        .iter()
+        .map(|alert| alert.to_summary())
+        .collect::<Vec<_>>();
+
+    // Filter by other_fields
+    alerts_summary = filter_by_other_fields(alerts_summary, &params.other_fields_filters);
+
+    // Sort alerts
+    sort_alerts(&mut alerts_summary);
+
+    // Paginate results
+    let paginated_alerts = paginate_alerts(alerts_summary, params.offset, params.limit);
+
+    Ok(web::Json(paginated_alerts))
+}
+
+// POST /alerts
+pub async fn post(
+    req: HttpRequest,
+    Json(alert): Json<AlertRequest>,
+) -> Result<impl Responder, AlertError> {
+    let tenant_id = get_tenant_id_from_request(&req);
+    let mut alert: AlertConfig = alert.into(tenant_id.clone()).await?;
+
+    if alert.notification_config.interval > alert.get_eval_frequency() {
+        return Err(AlertError::ValidationFailure(
+            "Notification interval cannot exceed evaluation frequency".into(),
+        ));
+    }
+
+    if alert.get_eval_frequency().eq(&0) {
+        return Err(AlertError::ValidationFailure(
+            "Eval frequency cannot be 0".into(),
+        ));
+    }
+    if alert.notification_config.interval.eq(&0) {
+22://! * [`LogicalPlan::visit_with_subqueries`]: recursively visit the node and all of its inputs, including subqueries
+26://! * [`LogicalPlan::apply_with_subqueries`]: recursively visit all inputs and embedded subqueries.
+34://! * [`LogicalPlan::rewrite_with_subqueries`]: recursively rewrite the node and all of its inputs, including subqueries
+667:    pub fn visit_with_subqueries<V: for<'n> TreeNodeVisitor<'n, Node = Self>>(
+674:                self.apply_subqueries(|c| c.visit_with_subqueries(visitor))?
+676:                        self.apply_children(|c| c.visit_with_subqueries(visitor))
+686:    pub fn rewrite_with_subqueries<R: TreeNodeRewriter<Node = Self>>(
+692:            |c| c.rewrite_with_subqueries(rewriter),
+700:    pub fn apply_with_subqueries<F: FnMut(&Self) -> Result<TreeNodeRecursion>>(
+705:        fn apply_with_subqueries_impl<
+712:                node.apply_subqueries(|c| apply_with_subqueries_impl(c, f))?
+714:                        node.apply_children(|c| apply_with_subqueries_impl(c, f))
+719:        apply_with_subqueries_impl(self, &mut f)
+725:    pub fn transform_with_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
+729:        self.transform_up_with_subqueries(f)
+735:    pub fn transform_down_with_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
+740:        fn transform_down_with_subqueries_impl<
+747:                n.map_subqueries(|c| transform_down_with_subqueries_impl(c, f))?
+749:                        n.map_children(|c| transform_down_with_subqueries_impl(c, f))
+754:        transform_down_with_subqueries_impl(self, &mut f)
+760:    pub fn transform_up_with_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
+765:        fn transform_up_with_subqueries_impl<
+771:            node.map_subqueries(|c| transform_up_with_subqueries_impl(c, f))?
+773:                    n.map_children(|c| transform_up_with_subqueries_impl(c, f))
+778:        transform_up_with_subqueries_impl(self, &mut f)
+784:    pub fn transform_down_up_with_subqueries<
+793:        fn transform_down_up_with_subqueries_impl<
+803:                |c| transform_down_up_with_subqueries_impl(c, f_down, f_up),
+808:        transform_down_up_with_subqueries_impl(self, &mut f_down, &mut f_up)
+src/query/mod.rs:106:    pub fn get_ctx(&self) -> SessionContext {
+{"rustc":9777074978655410247,"features":"[]","declared_features":"[\"debug\", \"hotpath\", \"hotpath-alloc\", \"hotpath-cpu\", \"kafka\", \"rdkafka\", \"sasl2-sys\"]","target":2097356504230515369,"profile":8731458305071235362,"path":10763286916239946207,"deps":[[195694931015811426,"tempfile",false,6371707837888973768],[220404222042344000,"arrow_array",false,5795015120929084678],[302948626015856208,"futures_core",false,3563244924490022260],[530211389790465181,"hex",false,13273118911503082556],[82
+[?2004hroot@697745d03a2d:/app# sed -n '98,119p;698,734p' src/query/mod.rs; grep -nE 'default_schema|user_auth_for|QUERY_SESSION|table_reference' src/handlers/http/queryy.rs; d=$(echo $CARGO_HOME/registry/src/*/datafusion-53*); grep -nE 'struct SQLOptions|fn verify_plan|sql_with_options' $d/src/execution/context/mod.rs; sed -n ''145,175p' src/alerts/alert_enums.rs; grep -A18 'pub struct NotificationConfig' src/alerts/target.rs; grep -n 'fn extract_session_key_from_req' src/utils/actix.rrs; grep -n 'serde_json' Cargo.toml; ls target/debug/deps/parseable*|head
+[?2004l    }
+});
+
+pub struct InMemorySessionContext {
+    session_context: Arc<RwLock<SessionContext>>,
+}
+
+impl InMemorySessionContext {
+    pub fn get_ctx(&self) -> SessionContext {
+        let ctx = self
+            .session_context
+            .read()
+            .expect("SessionContext should be readable");
+        ctx.clone()
+    }
+
+    pub fn add_schema(&self, tenant_id: &str) {
+        self.session_context
+            .write()
+            .expect("SessionContext should be writeable")
+            .catalog("datafusion")
+            .expect("Default catalog should be available")
+pub fn resolve_stream_names(sql: &str) -> Result<Vec<String>, anyhow::Error> {
+    let normalized_sql = sql.replace('`', "\"");
+    let dialect = &PostgreSqlDialect {};
+    let statement = DFParser::parse_sql_with_dialect(&normalized_sql, dialect)?
+        .pop_back()
+        .ok_or(anyhow::anyhow!("Failed to parse sql"))?;
+    let (table_refs, _) = resolve_table_references(&statement, true)?;
+    let mut tables = Vec::new();
+    for table in table_refs {
+        tables.push(table.table().to_string());
+    }
+    Ok(tables)
+}
+
+pub async fn get_manifest_list(
+    stream_name: &str,
+    time_range: &TimeRange,
+    tenant_id: &Option<String>,
+) -> Result<Vec<Manifest>, QueryError> {
+    // get object store
+    let object_store_format: ObjectStoreFormat = serde_json::from_slice(
+        &PARSEABLE
+            .metastore
+            .get_stream_json(stream_name, false, tenant_id)
+            .await?,
+    )?;
+
+    // all the manifests will go here
+    let mut merged_snapshot: Snapshot = Snapshot::default();
+
+    // get a list of manifests
+    if PARSEABLE.options.mode == Mode::Query || PARSEABLE.options.mode == Mode::Prism {
+        let obs = PARSEABLE
+            .metastore
+            .get_all_stream_jsons(stream_name, None, tenant_id)
+            .await;
+        if let Ok(obs) = obs {
+53:use crate::query::{CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, execute};
+59:use crate::utils::{get_tenant_id_from_request, user_auth_for_datasets};
+87:    let mut session_state = QUERY_SESSION.get_ctx().state();
+98:        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+104:    user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+119:    let mut session_state = QUERY_SESSION.get_ctx().state();
+131:        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+137:    user_auth_for_datasets(&permissions, &tables, &tenant_id).await?;
+380:    user_auth_for_datasets(&permissions, std::slice::from_ref(&body.stream), &tenant_id).await?;
+591:    /// default implementations. See [`Self::sql_with_options`].
+615:        self.sql_with_options(sql, SQLOptions::new()).await
+635:    ///     .sql_with_options("CREATE TABLE foo (x INTEGER)", options)
+645:    pub async fn sql_with_options(
+687:    /// SQL, see [`Self::sql_with_options`] and
+2130:/// See [`SessionContext::sql_with_options`] for more details.
+2132:pub struct SQLOptions {
+2177:    pub fn verify_plan(&self, plan: &LogicalPlan) -> Result<()> {
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, FromStr, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WhereConfigOperator {
+    #[serde(rename = "=")]
+    Equal,
+    #[serde(rename = "!=")]
+    NotEqual,
+    #[serde(rename = "<")]
+    LessThan,
+    #[serde(rename = ">")]
+    GreaterThan,
+    #[serde(rename = "<=")]
+    LessThanOrEqual,
+    #[serde(rename = ">=")]
+    GreaterThanOrEqual,
+    #[serde(rename = "is null")]
+    IsNull,
+    #[serde(rename = "is not null")]
+    IsNotNull,
+    #[serde(rename = "ilike")]
+    ILike,
+    #[serde(rename = "contains")]
+    Contains,
+    #[serde(rename = "begins with")]
+    BeginsWith,
+    #[serde(rename = "ends with")]
+    EndsWith,
+pub struct NotificationConfigVerifier {
+    interval: Option<u64>,
+    times: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetVerifier {
+    pub name: String,
+    #[serde(flatten)]
+    pub target: TargetType,
+    #[serde(default)]
+    pub notification_config: Option<NotificationConfigVerifier>,
+    #[serde(default = "Ulid::new")]
+    pub id: Ulid,
+    pub tenant_id: Option<String>,
+}
+
+impl TryFrom<TargetVerifier> for Target {
+--
+pub struct NotificationConfig {
+    pub interval: u64,
+    #[serde(skip)]
+    pub times: Retry,
+    #[serde(skip)]
+    pub state: Arc<Mutex<TimeoutState>>,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            interval: 1,
+            times: Retry::default(),
+            state: Arc::<Mutex<TimeoutState>>::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+53:pub fn extract_session_key_from_req(req: &HttpRequest) -> Result<SessionKey, Error> {
+77:serde_json = "1.0.150"
+target/debug/deps/parseable-182eacb1580bd58f
+target/debug/deps/parseable-182eacb1580bd58f.d
+target/debug/deps/parseable-2635e84bc883aaad.d
+target/debug/deps/parseable-66e6b782b946cb28
+target/debug/deps/parseable-66e6b782b946cb28.d
+[?2004hroot@697745d03a2d:/app# sed -n '70,160p' src/handlers/http/query.rs; grep -nE 'fn .*table|fn .*plan' src/query/mod.rs; grep -RIn 'fn get_queried|fn get_table_nammes' src || true; grep -nE 'fn (qualified_column|index_of_column)' $CARGO_HOME/registry/src/*/datafusion-common-53*/src/dfschema.rs; grep -nE 'fn (group_expr_lenn|group_expr)' $CARGO_HOME/registry/src/*/datafusion-expr-53*/src/logical_plan/plan.rs; grep -A15 'pub enum Retry' src/alerts/target.rs; ls /tmp |head -100
+[?2004l    pub send_null: bool,
+    #[serde(skip)]
+    pub fields: bool,
+    #[serde(skip)]
+    pub streaming: bool,
+    #[serde(skip)]
+    pub filter_tags: Option<Vec<String>>,
+}
+
+/// A function to execute the query and fetch QueryResponse
+/// This won't look in the cache
+/// TODO: Improve this function and make this a part of the query API
+pub async fn get_records_and_fields(
+    query_request: &Query,
+    creds: &SessionKey,
+    tenant_id: &Option<String>,
+) -> Result<(Option<Vec<RecordBatch>>, Option<Vec<String>>), QueryError> {
+    let mut session_state = QUERY_SESSION.get_ctx().state();
+    let time_range =
+        TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
+    let tables = resolve_stream_names(&query_request.query)?;
+    // check or load streams in memory
+    create_streams_for_distributed(tables.clone(), tenant_id).await?;
+
+    session_state
+        .config_mut()
+        .options_mut()
+        .catalog
+        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+
+    let query: LogicalQuery = into_query(query_request, &session_state, time_range).await?;
+
+    let permissions = Users.get_permissions(creds);
+
+    user_auth_for_datasets(&permissions, &tables, tenant_id).await?;
+
+    let (records, fields) = execute(query, false, tenant_id).await?;
+
+    let records = match records {
+        Either::Left(vec_rb) => vec_rb,
+        Either::Right(_) => {
+            return Err(QueryError::CustomError("Reject streaming response".into()));
+        }
+    };
+
+    Ok((Some(records), Some(fields)))
+}
+
+pub async fn query(req: HttpRequest, query_request: Query) -> Result<HttpResponse, QueryError> {
+    let mut session_state = QUERY_SESSION.get_ctx().state();
+    let time_range =
+        TimeRange::parse_human_time(&query_request.start_time, &query_request.end_time)?;
+    let tables = resolve_stream_names(&query_request.query)?;
+    // check or load streams in memory
+    create_streams_for_distributed(tables.clone(), &get_tenant_id_from_request(&req)).await?;
+
+    let tenant_id = get_tenant_id_from_request(&req);
+    session_state
+        .config_mut()
+        .options_mut()
+        .catalog
+        .default_schema = tenant_id.as_deref().unwrap_or("public").to_owned();
+
+    let query: LogicalQuery = into_query(&query_request, &session_state, time_range).await?;
+    let creds = extract_session_key_from_req(&req)?;
+    let permissions = Users.get_permissions(&creds);
+
+    user_auth_for_datasets(&permissions, &tables, &tenant_id).await?;
+    let time = Instant::now();
+
+    // Track billing metrics for query calls
+    let current_date = chrono::Utc::now().date_naive().to_string();
+    increment_query_calls_by_date(
+        &current_date,
+        tenant_id.as_deref().unwrap_or(DEFAULT_TENANT),
+    );
+
+    // if the query is `select count(*) from <dataset>`
+    // we use the `get_bin_density` method to get the count of records in the dataset
+    // instead of executing the query using datafusion
+    if let Some(column_name) = query.is_logical_plan_count_without_filters() {
+        let table = tables
+            .first()
+            .ok_or_else(|| QueryError::MalformedQuery("No table name found in query"))?;
+        return handle_count_query(&query_request, table, column_name, time, &tenant_id).await;
+    }
+
+    // if the query request has streaming = false (default)
+    // we use datafusion's `execute` method to get the records
+    if !query_request.streaming {
+        return handle_non_streaming_query(query, tables, &query_request, time, &tenant_id).await;
+377:    fn final_logical_plan(&self, tenant_id: &Option<String>) -> LogicalPlan {
+417:    pub fn is_logical_plan_count_without_filters(&self) -> Option<&String> {
+456:fn get_total_bytes_scanned(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+841:fn table_contains_any_time_filters(
+374:    pub fn index_of_column_by_name(
+410:    pub fn index_of_column(&self, col: &Column) -> Result<usize> {
+3681:    pub fn group_expr_len(&self) -> Result<usize> {
+pub enum Retry {
+    Infinite,
+    Finite(usize),
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Retry::Finite(1)
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+#[serde(try_from = "TargetVerifier")]
+pub struct Target {
+    pub name: String,
+tmux-0
+[?2004hroot@697745d03a2d:/app# grep -nE 'fract|decimal|parse_fraction' $CARGO_HOME/registry/src/*/humantime-*/src/duration.rs|head -40; grep -nE 'TimestampMillisecond|TTimestampSecond|p_timestamp' src/query/mod.rs|head -50; sed -n '90,123p' src/alerts/alert_enums.rs; sed -n '20,67p' src/handlers/http/query.rs; grep -n 'fn creatte_streams_for_distributed' -R src; grep -n 'fn verify_plan\|pub fn with_allow' $CARGO_HOME/registry/src/*/datafusion-53*/src/execution/context/mod.rs
+[?2004l122:            let mut frac = None; // fractional part
+137:                        // decimal separator, the fractional part begins now
+138:                        frac = Some(self.parse_fractional_part(&mut off)?);
+189:    fn parse_fractional_part(&mut self, off: &mut usize) -> Result<Fraction, Error> {
+269:        // add the fractional part
+538:    fn test_fractional_bad_input() {
+559:    fn test_fractional_units() {
+565:                "fractions of nanoseconds should fail, but got {bad_ns_frac:?}"
+578:                "too small fractions of microseconds should fail, but got {bad_ms_frac:?}"
+672:    fn test_fractional_combined() {
+}
+
+impl Display for LogicalOperator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LogicalOperator::And => write!(f, "AND"),
+            LogicalOperator::Or => write!(f, "OR"),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum AlertType {
+    Threshold,
+    Anomaly(AnomalyConfig),
+    Forecast(ForecastConfig),
+}
+
+impl Display for AlertType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AlertType::Threshold => write!(f, "threshold"),
+            AlertType::Anomaly(_) => write!(f, "anomaly"),
+            AlertType::Forecast(_) => write!(f, "forecast"),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub enum AlertOperator {
+    #[serde(rename = ">")]
+    GreaterThan,
+use crate::handlers::http::fetch_schema;
+use crate::metastore::MetastoreError;
+use crate::option::Mode;
+use crate::rbac::map::SessionKey;
+use crate::utils::arrow::record_batches_to_json;
+use actix_web::http::StatusCode;
+use actix_web::http::header::ContentType;
+use actix_web::web::{self, Json};
+use actix_web::{Either, FromRequest, HttpRequest, HttpResponse, Responder};
+use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use datafusion::error::DataFusionError;
+use datafusion::execution::context::SessionState;
+use datafusion::sql::sqlparser::parser::ParserError;
+use futures::stream::once;
+use futures::{Stream, StreamExt, future};
+use futures_util::Future;
+use itertools::Itertools;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::task::JoinSet;
+use tracing::{error, warn};
+
+use crate::event::{DEFAULT_TIMESTAMP_KEY, commit_schema};
+use crate::metrics::{QUERY_EXECUTE_TIME, increment_query_calls_by_date};
+use crate::parseable::{DEFAULT_TENANT, PARSEABLE, StreamNotFound};
+use crate::query::error::ExecuteError;
+use crate::query::resolve_stream_names;
+use crate::query::{CountsRecord, CountsRequest, QUERY_SESSION, Query as LogicalQuery, execute};
+use crate::rbac::Users;
+use crate::response::QueryResponse;
+use crate::storage::ObjectStorageError;
+use crate::utils::actix::extract_session_key_from_req;
+use crate::utils::time::{TimeParseError, TimeRange};
+use crate::utils::{get_tenant_id_from_request, user_auth_for_datasets};
+
+pub const TIME_ELAPSED_HEADER: &str = "p-time-elapsed";
+/// Query Request through http endpoint.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Query {
+    pub query: String,
+    pub start_time: String,
+src/handlers/http/query.rs:519:pub async fn create_streams_for_distributed(
+2158:    pub fn with_allow_ddl(mut self, allow: bool) -> Self {
+2164:    pub fn with_allow_dml(mut self, allow: bool) -> Self {
+2170:    pub fn with_allow_statements(mut self, allow: bool) -> Self {
+2177:    pub fn verify_plan(&self, plan: &LogicalPlan) -> Result<()> {
+[?2004hroot@697745d03a2d:/app# sed -i '/pub mod alerts_utils;/a pub mod backtest;' src/alerts/mod.rs
+[?2004l[?2004hroot@697745d03a2d:/app# cat > src/alerts/backtest.rs <<'RS'
+[?2004l[?2004h> //! Replay a read-only alert query without changing its dataset or the live alert state.
+[?2004l[?2004h> use std::{collections::{BTreeMap, BTreeSet, HashSet}, fmt::Display, sync::LazyLock};
+[?2004l[?2004h> 
+[?2004l{[?2004h> use arrow::util::display::array_value_to_string;
+[?2004l[?2004h> use arrow_array::Array;
+[?2004l[?2004h> use arrow_schema::{DataType, TimeUnit};
+[?2004l[?2004h> use chrono::{DateTime, Utc};
+[?2004l[?2004h> use datafusion::{common::{Column, ScalarValue, TableReference, tree_node::{Transformed, TreeNodeRecursion}}, execution::context::SQLOptions, logical_expr::{Exppr, LogicalPlan, LogicalPlanBuilder}, prelude::{SessionContext, lit}};
+[?2004l[?2004h> use serde::{Deserialize, Serialize};
+[?2004l[?2004h> use serde_json::Number;
+[?2004l[?2004h> use super::{AlertOperator, EvalConfig, ThresholdConfig, alert_structs::MTTRStats};
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, thiserror::Error)]
+[?2004l[?2004h> pub enum BacktestError {
+[?2004l[?2004h>     #[error("{0}")] InvalidRequest(String),
+[?2004l[?2004h>     #[error("{0}")] Query(String),
+[?2004l[?2004h> }
+[?2004l[?2004h> fn invalid(message: &str) -> BacktestError { BacktestError::InvalidRequest(message.into()) }
+[?2004l[?2004h> fn query_err(error: impl Display) -> BacktestError { BacktestError::Query(error.to_string()) }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Deserialize)]
+[?2004l[?2004h> #[serde(rename_all="camelCase")]
+[?2004l[?2004h> pub struct BacktestRequest {
+[?2004l[?2004h>     pub(crate) query: String,
+[?2004l[?2004h>     threshold_config: ThresholdConfig,
+[?2004l:[?2004h>     eval_config: EvalConfig,
+[?2004l[?2004h>     start_time: String,
+[?2004l[?2004h>     end_time: String,
+[?2004lf[?2004h>     #[serde(default="one")] trigger_after: u64,
+[?2004l[?2004h>     #[serde(default="one")] resolve_after: u64,
+[?2004l[?2004h>     #[serde(default)] no_data: NoData,
+[?2004l[?2004h>     #[serde(default)] notification_config: Notifications,
+[?2004l[?2004h>     #[serde(default)] mutes: Vec<Mute>,
+[?2004l[?2004h> }
+[?2004l[?2004h> fn one() -> u64 { 1 }
+[?2004l[?2004h> #[derive(Deserialize, Default, PartialEq)]
+[?2004lqu[?2004h> #[serde(rename_all="lowercase")]
+[?2004l[?2004h> enum NoData { #[default] Ok, Breaching, Ignore }
+[?2004l[?2004h> #[derive(Deserialize)]
+[?2004l    [?2004h> struct Mute { start: String, end: String }
+[?2004l[?2004h> #[derive(Deserialize)]
+[?2004l[?2004h> #[serde(untagged)]
+[?2004l[?2004h> enum Times { Count(u64), Named(String) }
+[?2004l[?2004h> #[derive(Deserialize, Default)]
+[?2004le).[?2004h> struct Notifications { interval: Option<u64>, times: Option<Times> }
+[?2004le[?2004h> 
+[?2004lx[?2004h> struct Schedule {
+[?2004l[?2004h>     ticks: Vec<i64>, end: DateTime<Utc>, window: i64,
+[?2004l[?2004h>     mutes: Vec<(DateTime<Utc>,DateTime<Utc>)>, interval: u64, limit: u64,
+[?2004l[?2004h> }
+[?2004l[?2004h> fn instant(s: &str) -> Result<DateTime<Utc>, BacktestError> {
+[?2004l     plan[?2004h>     DateTime::parse_from_rfc3339(s).map(|d| d.to_utc()).map_err(|_| invalid("expected an RFC 3339 timestamp with timezone"))
+[?2004l[?2004h> }
+[?2004l[?2004h> fn ceil_second(t: DateTime<Utc>) -> i128 { i128::from(t.timestamp()) + i128::from(t.timestamp_subsec_nanos() != 0) }
+[?2004l[?2004h> impl BacktestRequest {
+[?2004l[?2004h>     fn schedule(&self) -> Result<Schedule, BacktestError> {
+[?2004l[?2004h>         let (start,end) = (instant(&self.start_time)?, instant(&self.end_time)?);
+[?2004l[?2004h>         if end <= start { return Err(invalid("endTime must be after startTime")); }
+[?2004l[?2004h>         let EvalConfig::RollingWindow(cfg) = &self.eval_config;
+[?2004l[?2004h>         static WINDOW: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^(?:[0-9]+(?:\.[0-9]+)?[smhd])(?: *[0-9]+(?:\.[0-9]+)?[smhd])*$").unwrap()));
+[?2004l[?2004h>         let duration = humantime::parse_duration(&cfg.eval_start).ok().filter(|d| WINDOW.is_match(&cfg.eval_start) && d.subsec_nanos()==0 && !d.is_zero());
+[?2004l[?2004h>         let window = duration.and_then(|d| i64::try_from(d.as_secs()).ok()).ok_or_else(|| invalid("invalid evalStart"))?;
+[?2004l[?2004h>         if cfg.eval_end != "now" || cfg.eval_frequency == 0 { return Err(invalid("invalid rolling window schedule")); }
+[?2004l[?2004h>         let interval = self.notification_config.interval.unwrap_or(1);
+[?2004l[?2004h>         let limit = match &self.notification_config.times { None => 1, Some(Times::Count(n)) => *n, Some(Times::Named(s)) if s=="infinite" => u64::MAX, _=> retturn Err(invalid("invalid notification times")) };
+[?2004l[?2004h>         if [interval,limit,self.trigger_after,self.resolve_after].contains(&0) { return Err(invalid("counts and intervals must be positive")); }
+[?2004l[?2004h>         let mut mutes = Vec::new();
+[?2004l[?2004h>         for m in &self.mutes {
+[?2004l[?2004h>             let pair = (instant(&m.start)?, instant(&m.end)?);
+[?2004l[?2004h>             if pair.0 >= pair.1 { return Err(invalid("mute end must be after start")); }
+[?2004l[?2004h>             mutes.push(pair);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let step = i128::from(cfg.eval_frequency)*60;
+[?2004l[?2004h>         let s = ceil_second(start);
+[?2004l[?2004h>         let mut t = s + (-s).rem_euclid(step);
+[?2004l[?2004h>         let mut ticks = Vec::new();
+[?2004l[?2004h>         while t < ceil_second(end) {
+[?2004l[?2004h>             if ticks.len()==10000 { return Err(invalid("more than 10000 evaluations")); }
+[?2004l[?2004h>             ticks.push(t as i64); t += step;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(Schedule { ticks, end, window, mutes, interval, limit })
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Follow projected columns back to the aggregate node. In particular, grouped
+[?2004l[?2004h> // columns may precede, follow, or be interleaved with aggregates in SELECT.
+[?2004l[?2004h> fn aggregate_outputs(plan: &LogicalPlan) -> Vec<bool> {
+[?2004l[?2004h>     match plan {
+[?2004l[?2004h>         LogicalPlan::Aggregate(a) => (0..a.schema.fields().len()).map(|i| i >= a.schema.fields().len()-a.aggr_expr.len()).collect(),
+[?2004l[?2004h>         LogicalPlan::Projection(p) => {
+[?2004l[?2004h>             let input = aggregate_outputs(&p.input);
+[?2004l[?2004h>             p.expr.iter().map(|expr| {
+[?2004l[?2004h>                 let mut expr = expr;
+[?2004l[?2004h>                 while let Expr::Alias(a) = expr { expr = &a.expr; }
+[?2004l[?2004h>                 if let Expr::Column(c) = expr { p.input.schema().index_of_column(c).ok().and_then(|i| input.get(i)).copied().unwrap_or(false) } else { false } M>                 if let Expr::Column(c) = expr { p.input.schema().index_of_column(c).ok().and_then(|i| input.get(i)).copied().unwrap_or(false) } else { false [K}
+[?2004l[?2004h>             }).collect()
+[?2004l[?2004h>         }
+[?2004l[?2004h>         LogicalPlan::SubqueryAlias(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Distinct(_) | LogicalPlan::Repartiition(_) => aggregate_outputs(plan.inputs()[0]),
+[?2004l[?2004h>         _ => vec![false; plan.schema().fields().len()],
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> pub(crate) struct Prepared {
+[?2004l[?2004h>     plan: LogicalPlan, aggregate: usize, group_names: Vec<String>,
+[?2004l[?2004h>     pub(crate) dataset: TableReference, schedule: Schedule, request: BacktestRequest,
+[?2004l[?2004h> }
+[?2004l[?2004h> impl Prepared {
+[?2004l[?2004h>     pub(crate) async fn new(ctx: &SessionContext, request: BacktestRequest) -> Result<Self, BacktestError> {
+[?2004l[?2004h>         let schedule = request.schedule()?;
+[?2004l[?2004h>         let plan = ctx.state().create_logical_plan(&request.query).await.map_err(query_err)?;
+[?2004l[?2004h>         SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false).verify_plan(&plan).map_err(|_|invalid("expected a read-only  query"))?;
+[?2004l[?2004h>         let mut datasets = HashSet::new(); let mut missing_timestamp = false;
+[?2004l[?2004h>         let state = ctx.state();
+[?2004l[?2004h>         let catalog = &state.config().options().catalog;
+[?2004l[?2004h>         plan.apply_with_subqueries(|node| {
+[?2004l[?2004h>             if let LogicalPlan::TableScan(s) = node {
+[?2004l[?2004h>                 datasets.insert(s.table_name.clone().resolve(&catalog.default_catalog,&catalog.default_schema));
+[?2004l[?2004h>                 missing_timestamp |= s.source.schema().field_with_name("p_timestamp").is_err();
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Ok(TreeNodeRecursion::Continue)
+[?2004l[?2004h>         }).map_err(query_err)?;
+[?2004l[?2004h>         if datasets.len()!=1 { return Err(invalid("expected exactly one dataset")); }
+[?2004l[?2004h>         if missing_timestamp { return Err(invalid("dataset has no p_timestamp")); }
+[?2004l[?2004h>         let dataset = datasets.into_iter().next().unwrap().into();
+[?2004l[?2004h>         let outputs = aggregate_outputs(&plan);
+[?2004l[?2004h>         let indices: Vec<_> = outputs.iter().enumerate().filter_map(|(i,b)| b.then_some(i)).collect();
+[?2004l[?2004h>         let [aggregate] = indices[..] else { return Err(invalid("expected exactly one aggregate result column")); };
+[?2004l[?2004h>         let group_names = plan.schema().fields().iter().enumerate().filter(|(i,_)| *i!=aggregate).map(|(_,f)| f.name().clone()).collect();
+[?2004l[?2004h>         Ok(Self { request, schedule, plan, dataset, aggregate, group_names })
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> RS
+[?2004l[?2004hroot@697745d03a2d:/app# cat >> src/alerts/backtest.rs <<'RS'
+[?2004l[?2004h> 
+[?2004l[?2004h> // Variant order gives the required bytewise sort with nulls last.
+[?2004lgroups: Vec<Group>, notific[?2004h> #[derive(Clone,PartialEq,Eq,PartialOrd,Ord)]
+[?2004l[?2004h> enum Part { Text(String), Null }
+[?2004l[?2004h> type Key = Vec<Part>;
+[?2004l[?2004h> type Group = BTreeMap<String,Option<String>>;
+[?2004l[?2004h> fn group(names: &[String], key: &Key) -> Group {
+[?2004l[?2004h>     names.iter().cloned().zip(key.iter().map(|k| match k { Part::Text(s)=>Some(s.clone()), Part::Null=>None })).collect()
+[?2004l_data_evaluations: usize, incidents: usize, open_incident: bool,
+    triggered_seconds: f64, notifications_sent: usize, notifications_muted: usize, [?2004h> }
+[?2004l[?2004h> #[derive(Debug,Serialize)]
+[?2004l[?2004h> struct Row { group: Group, value: Option<Number>, breached: bool }
+[?2004l[?2004h> 
+[?2004l[?2004h> // Use a literal matching the column type, both for precision and so the
+[?2004l[?2004h> // dataset provider can push the timestamp predicate down into storage.
+[?2004l[?2004h> fn timestamp_bound(col: Expr, ty: &DataType, sec: i128, lower: bool) -> Expr {
+[?2004l[?2004h>     let (scale,tz) = match ty {
+[?2004l[?2004h>         DataType::Timestamp(unit,tz) => (match unit { TimeUnit::Second=>1, TimeUnit::Millisecond=>1000, TimeUnit::Microsecond=>1_000_000, TimeUnit::Nanosecond==>1_000_000_000 },tz.clone()),
+[?2004l[?2004h>         _ => (1,None),
+[?2004l[?2004h>     };
+[?2004l[?2004h>     let Ok(n) = i64::try_from(sec * scale) else { return lit((sec<0)==lower); };
+[?2004l[?2004h>     let val = match scale {
+[?2004l[?2004h>         1000 => ScalarValue::TimestampMillisecond(Some(n),tz),
+[?2004l[?2004h>         1_000_000 => ScalarValue::TimestampMicrosecond(Some(n),tz),
+[?2004l[?2004h>         1_000_000_000 => ScalarValue::TimestampNanosecond(Some(n),tz),
+[?2004l[?2004h>         _ => ScalarValue::TimestampSecond(Some(n),tz),
+[?2004l[?2004h>     };
+[?2004l[?2004h>     if lower { col.gt_eq(lit(val)) } else { col.lt(lit(val)) }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl Prepared {
+[?2004l[?2004h>     async fn evaluate(&self,ctx:&SessionContext,t:i64) -> Result<Vec<(Key,Row)>,BacktestError> {
+[?2004l[?2004h>         let plan = self.plan.clone().transform_up_with_subqueries(|plan| {
+[?2004lta[?2004h>             let LogicalPlan::TableScan(scan) = &plan else { return Ok(Transformed::no(plan)); };
+[?2004l[?2004h>             let schema = scan.source.schema();
+[?2004l[?2004h>             let ty = schema.field_with_name("p_timestamp")?.data_type();
+[?2004l[?2004h>             let ts = Expr::Column(Column::new(Some(scan.table_name.clone()), "p_timestamp"));
+[?2004l[?2004h>             let filter = timestamp_bound(ts.clone(),ty,i128::from(t)-i128::from(self.schedule.window),true)
+[?2004l[?2004h>                 .and(timestamp_bound(ts,ty,t.into(),false));
+[?2004l[?2004h>             Ok(Transformed::yes(LogicalPlanBuilder::from(plan).filter(filter)?.build()?))
+[?2004l[?2004h>         }).map_err(query_err)?.data;
+[?2004l[?2004h>         let batches = ctx.execute_logical_plan(plan).await.map_err(query_err)?.collect().await.map_err(query_err)?;
+[?2004l[?2004h>         let mut rows = Vec::new();
+[?2004l[?2004h>         for batch in batches {
+[?2004l[?2004h>             for i in 0..batch.num_rows() {
+[?2004l[?2004h>                 let mut key = Vec::new(); let mut value = None;
+[?2004l[?2004h>                 for (j,array) in batch.columns().iter().enumerate() {
+[?2004l[?2004h>                     let text = (!array.is_null(i)).then(||array_value_to_string(array,i)).transpose().map_err(query_err)?;
+[?2004l[?2004h>                     if j == self.aggregate {
+[?2004l[?2004h>                         value = text.map(|s| s.parse::<Number>()).transpose().map_err(query_err)?;
+[?2004lg[?2004h>                     } else { key.push(text.map_or(Part::Null,Part::Text)); }
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 let breached = value.as_ref().and_then(Number::as_f64).is_some_and(|v| {
+[?2004l[?2004h>                     let x = self.request.threshold_config.value;
+[?2004l[?2004h>                     match self.request.threshold_config.operator {
+[?2004l[?2004h>                         AlertOperator::GreaterThan => v>x, AlertOperator::LessThan=>v<x, AlertOperator::Equal=>v==x,
+[?2004la[?2004h>                         AlertOperator::NotEqual=>v!=x, AlertOperator::GreaterThanOrEqual=>v>=x, AlertOperator::LessThanOrEqual=>v<=x,
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                 });
+[?2004lte[?2004h>                 let group = group(&self.group_names,&key);
+[?2004l[?2004h>                 rows.push((key,Row {group,value,breached}));
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004ln[?2004h>         rows.sort_by(|a,b| a.0.cmp(&b.0));
+[?2004l[?2004h>         Ok(rows)
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug,Serialize)]
+[?2004l[?2004h> #[serde(rename_all="camelCase")]
+[?2004ln[?2004h> struct Evaluation { time: DateTime<Utc>, results: Vec<Row>, no_data: bool, breached: bool, state: &'static str }
+[?2004l[?2004h> #[derive(Debug,Serialize)]
+[?2004l[?2004h> struct Notification { time: DateTime<Utc>, kind: &'static str, muted: bool }
+[?2004l[?2004h> #[derive(Debug,Serialize)]
+[?2004l[?2004h> #[serde(rename_all="camelCase")]
+[?2004lm[?2004h> struct Incident {
+[?2004l[?2004h>     started_at: DateTime<Utc>, first_breach_at: DateTime<Utc>, resolved_at: Option<DateTime<Utc>>, duration_seconds: Option<i64>,
+[?2004l[?2004h>     breached_groups: Vec<Group>, notifications: Vec<Notification>,
+[?2004l[?2004h> }
+[?2004l[?2004h> #[derive(Debug,Default,Serialize)]
+[?2004lB[?2004h> #[serde(rename_all="camelCase")]
+[?2004l[?2004h> struct Summary {
+[?2004l[?2004h>     evaluations: usize, breached_evaluations: usize, no_data_evaluations: usize, incidents: usize, open_incident: bool,
+[?2004l[?2004h>     triggered_seconds: f64, notifications_sent: usize, notifications_muted: usize, mttr: MTTRStats,
+[?2004l.[?2004h> }
+[?2004l[?2004h> #[derive(Debug,Serialize)]
+[?2004ln[?2004h> pub struct BacktestReport { evaluations: Vec<Evaluation>, incidents: Vec<Incident>, summary: Summary }
+[?2004l[?2004h> 
+[?2004lt[?2004h> impl Prepared {
+[?2004l[?2004h>     pub(crate) async fn replay(self,ctx:&SessionContext) -> Result<BacktestReport,BacktestError> {
+[?2004l[?2004h>         let mut evaluations = Vec::new(); let mut incidents = Vec::new(); let mut summary = Summary::default();
+[?2004l[?2004h>         let mut open: Option<Incident> = None;
+[?2004l[?2004h>         // A single streak counter suffices: it counts breaches when closed and
+[?2004l[?2004h>         // recoveries when open. Ignored ticks do not change it in either state.
+[?2004l[?2004h>         let mut streak = 0; let mut first = None; let mut groups = BTreeSet::new();
+[?2004l[?2004h>         for &t in &self.schedule.ticks {
+[?2004l[?2004h>             let time = DateTime::from_timestamp(t,0).unwrap();
+[?2004l[?2004h>             let notify = |kind| Notification { kind, time, muted: self.schedule.mutes.iter().any(|(s,e)| *s<=time && time<*e) };
+[?2004l[?2004h>             let rows = self.evaluate(ctx,t).await?;
+[?2004l[?2004h>             let no_data = rows.iter().all(|(_,r)| r.value.is_none());
+[?2004l[?2004h>             let breached = rows.iter().any(|(_,r)|r.breached) || no_data && self.request.no_data==NoData::Breaching;
+[?2004l[?2004h>             let ignored = no_data && self.request.no_data==NoData::Ignore;
+[?2004l[?2004h>             let mut results = Vec::new();
+[?2004l[?2004h>             for (key,row) in rows {
+[?2004l[?2004h>                 if row.breached { groups.insert(key); }
+[?2004l[?2004h>                 results.push(row);
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if let Some(incident) = open.as_mut() {
+[?2004l[?2004h>                 if !ignored { streak = if breached {0} else {streak+1}; }
+[?2004l[?2004h>                 if streak == self.request.resolve_after {
+[?2004l[?2004h>                     let mut incident = open.take().unwrap();
+[?2004l[?2004h>                     incident.resolved_at = Some(time);
+[?2004l[?2004h>                     incident.duration_seconds = Some((time-incident.started_at).num_seconds());
+[?2004l[?2004h>                     incident.notifications.push(notify("resolved"));
+[?2004l[?2004h>                     incident.breached_groups = groups.iter().map(|key|group(&self.group_names,key)).collect();
+[?2004l[?2004h>                     incidents.push(incident); groups.clear(); streak=0;
+[?2004l[?2004h>                 } else if (incident.notifications.len() as u64) < self.schedule.limit &&
+[?2004l[?2004h>                     (time-incident.notifications.last().unwrap().time).num_minutes() as u64 >= self.schedule.interval {
+[?2004l[?2004h>                     incident.notifications.push(notify("repeat"));
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             } else if !ignored {
+[?2004l[?2004h>                 if breached {
+[?2004l[?2004h>                     first.get_or_insert(time); streak+=1;
+[?2004l[?2004h>                     if streak==self.request.trigger_after {
+[?2004l[?2004h>                         open = Some(Incident { started_at:time, first_breach_at:first.take().unwrap(), resolved_at:None,duration_seconds:None,breached_groups:VVec::new(), notifications:vec![notify("triggered")] }); streak=0;
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                 } else { streak=0; first=None; groups.clear(); }
+[?2004l[?2004h>             }
+[?2004l[?2004h>             summary.breached_evaluations+=usize::from(breached); summary.no_data_evaluations+=usize::from(no_data);
+[?2004l[?2004h>             evaluations.push(Evaluation { time,results,no_data,breached,state:if open.is_some(){"triggered"}else{"not-triggered"} });
+[?2004l[?2004h>         }
+[?2004l[?2004h>         summary.open_incident=open.is_some();
+[?2004l[?2004h>         if let Some(mut incident) = open {
+[?2004l[?2004h>             incident.breached_groups = groups.iter().map(|key|group(&self.group_names,key)).collect();
+[?2004l[?2004h>             incidents.push(incident);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         summary.evaluations=evaluations.len(); summary.incidents=incidents.len();
+[?2004l[?2004h>         summary.mttr=MTTRStats::from_recovery_times(incidents.iter().filter_map(|i|i.duration_seconds).collect());
+[?2004l[?2004h>         for i in &incidents {
+[?2004l[?2004h>             summary.triggered_seconds += (i.resolved_at.unwrap_or(self.schedule.end)-i.started_at).as_seconds_f64();
+[?2004l[?2004h>             for n in &i.notifications { if n.muted { summary.notifications_muted+=1; } else { summary.notifications_sent+=1; } }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(BacktestReport { evaluations,incidents,summary })
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> /// Replay an alert against the tables registered in `ctx`.
+[?2004l[?2004h> pub async fn run_backtest(ctx:&SessionContext, request:BacktestRequest) -> Result<BacktestReport,BacktestError> {
+[?2004l[?2004h>     Prepared::new(ctx,request).await?.replay(ctx).await
+[?2004l[?2004h> }
+[?2004l[?2004h> RS
+[?2004l[?2004hroot@697745d03a2d:/app# sed -n '519,560p' src/handlers/http/query.rs; grep -n 'thiserror' Cargo.toml; cargo build --lib >/tmp/backtest-build 2>&1 &
+[?2004lpub async fn create_streams_for_distributed(
+    streams: Vec<String>,
+    tenant_id: &Option<String>,
+) -> Result<(), QueryError> {
+    if PARSEABLE.options.mode != Mode::Query && PARSEABLE.options.mode != Mode::Prism {
+        return Ok(());
+    }
+    let mut join_set = JoinSet::new();
+    for stream_name in streams {
+        let id = tenant_id.to_owned();
+        join_set.spawn(async move {
+            let result = PARSEABLE
+                .create_stream_and_schema_from_storage(&stream_name, &id)
+                .await;
+
+            if let Err(e) = &result {
+                warn!("Failed to create stream '{}': {}", stream_name, e);
+            }
+
+            (stream_name, result)
+        });
+    }
+
+    while let Some(result) = join_set.join_next().await {
+        if let Err(join_error) = result {
+            warn!("Task join error: {}", join_error);
+        }
+    }
+
+    Ok(())
+}
+
+impl FromRequest for Query {
+    type Error = actix_web::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self, Self::Error>>>>;
+
+    fn from_request(req: &HttpRequest, payload: &mut actix_web::dev::Payload) -> Self::Future {
+        let query = Json::<Query>::from_request(req, payload);
+        let params = web::Query::<HashMap<String, bool>>::from_request(req, payload)
+            .into_inner()
+            .map(|x| x.0)
+            .unwrap_or_default();
+179:thiserror = "2.0"
+[1] 487
+[?2004hroot@697745d03a2d:/app# cat /tmp/backtest-build | tail -40; cat $CARGO_HOME/config.toml|head -80; head -80 src/lib.rs; grep -n 'serde(rename_all' -B3 -A3 src/aleerts/alert_enums.rs|grep -A4 'enum EvalConfig'; which clang lld mold
+[?2004l   Compiling winnow v0.7.14
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling cargo_toml v0.22.3
+   Compiling parseable v2.9.1 (/app)
+cat: /usr/local/cargo/config.toml: No such file or directory
+/*
+ * Parseable Server (C) 2022 - 2025 Parseable, Inc.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
+pub mod about;
+pub mod alerts;
+pub mod analytics;
+pub mod apikeys;
+pub mod banner;
+pub mod catalog;
+mod cli;
+#[cfg(feature = "kafka")]
+pub mod connectors;
+pub mod correlation;
+pub mod enterprise;
+pub mod event;
+pub mod handlers;
+pub mod hottier;
+pub mod interactive;
+mod livetail;
+mod metadata;
+pub mod metastore;
+pub mod metrics;
+pub mod migration;
+pub mod oauth;
+pub mod oidc;
+pub mod option;
+pub mod otel;
+pub mod parseable;
+pub mod prism;
+pub mod query;
+pub mod rbac;
+mod response;
+pub mod sse;
+mod static_schema;
+mod stats;
+pub mod storage;
+pub mod sync;
+pub mod telemetry;
+pub mod tenants;
+pub mod users;
+pub mod utils;
+pub mod validator;
+use std::time::Duration;
+
+// Public re-exports of crates being used in enterprise
+pub use datafusion;
+pub use handlers::http::modal::{
+    ParseableServer, ingest_server::IngestServer, query_server::QueryServer, server::Server,
+};
+#[cfg(feature = "hotpath")]
+pub use hotpath;
+use once_cell::sync::Lazy;
+pub use openid;
+use parseable::PARSEABLE;
+use reqwest::{Client, ClientBuilder};
+pub use {opentelemetry, opentelemetry_otlp, opentelemetry_proto, opentelemetry_sdk};
+pub use {tracing_actix_web, tracing_opentelemetry, tracing_subscriber};
+
+// It is very unlikely that panic will occur when dealing with locks.
+pub const LOCK_EXPECT: &str = "Thread shouldn't panic while holding a lock";
+
+/// Describes the duration at the end of which in-memory buffers are flushed,
+/// arrows files are "finished" and compacted into parquet files.
+pub const LOCAL_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+
+240-pub enum EvalConfig {
+241-    RollingWindow(RollingWindow),
+242-}
+--
+254-    PartialOrd,
+[?2004hroot@697745d03a2d:/app# python3 - <<'PY'
+[?2004l[?2004h> p='src/handlers/http/modal/server.rs'
+[?2004l[?2004h> s=open(p).read().replace('            .service(\n                web::resource("/{alert_id}")','            .service(\n                web::resource("/backtestt").route(web::post().to(alerts::backtest).authorize(Action::PutAlert)),\n            )\n            .service(\n                web::resource("/{alert_id}")',1);;open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@697745d03a2d:/app# cat >> src/handlers/http/alerts.rs <<'RS'
+[?2004l[?2004h> 
+[?2004l[?2004h> /// POST /alerts/backtest
+[?2004l[?2004h> pub async fn backtest(
+[?2004l[?2004h>     req: HttpRequest,
+[?2004l[?2004h>     Json(request): Json<crate::alerts::backtest::BacktestRequest>,
+[?2004l[?2004h> ) -> actix_web::Result<impl Responder> {
+[?2004l[?2004h>     use crate::alerts::backtest::{Prepared,BacktestError};
+[?2004l[?2004h>     use crate::query::{resolve_stream_names,QUERY_SESSION};
+[?2004l[?2004h>     use crate::rbac::Users;
+[?2004l[?2004h>     use actix_web::error::{ErrorBadRequest,ErrorInternalServerError,ErrorForbidden};
+[?2004l[?2004h>     use datafusion::prelude::SessionContext;
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn http_error(e: BacktestError) -> actix_web::Error {
+[?2004l[?2004h>         match e { BacktestError::InvalidRequest(_) => ErrorBadRequest(e), BacktestError::Query(_) => ErrorInternalServerError(e) }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     let creds = extract_session_key_from_req(&req)?;
+[?2004l[?2004h>     let tenant = get_tenant_id_from_request(&req);
+[?2004l[?2004h>     let schema = tenant.as_deref().unwrap_or("public");
+[?2004l[?2004h>     let tables = resolve_stream_names(&request.query).map_err(ErrorInternalServerError)?;
+[?2004l[?2004h>     super::query::create_streams_for_distributed(tables,&tenant).await?;
+[?2004l[?2004h>     let mut state = QUERY_SESSION.get_ctx().state();
+[?2004l[?2004h>     let catalog = &mut state.config_mut().options_mut().catalog;
+[?2004l[?2004h>     catalog.default_schema = schema.to_owned();
+[?2004l[?2004h>     let catalog = catalog.default_catalog.clone();
+[?2004l[?2004h>     let ctx = SessionContext::new_with_state(state);
+[?2004l[?2004h>     let prepared = Prepared::new(&ctx,request).await.map_err(http_error)?;
+[?2004l[?2004h>     if prepared.dataset.schema()!=Some(schema) || prepared.dataset.catalog()!=Some(catalog.as_str()) {
+[?2004l[?2004h>         return Err(ErrorForbidden("dataset is outside this tenant"));
+[?2004l[?2004h>     }
+[?2004l[?2004h>     crate::utils::user_auth_for_datasets(&Users.get_permissions(&creds), &[prepared.dataset.table().to_owned()], &tenant).await?;
+[?2004l[?2004h>     Ok(Json(prepared.replay(&ctx).await.map_err(http_error)?))
+[?2004l[?2004h> }
+[?2004l[?2004h> RS
+[?2004l[?2004hroot@697745d03a2d:/app# cargo fmt --all >/tmp/btfmt 2>&1; git status --short; tail -80 /tmp/backtest-build
+[?2004l [31mM[m Cargo.lock
+ [31mM[m src/alerts/mod.rs
+ [31mM[m src/handlers/http/alerts.rs
+ [31mM[m src/handlers/http/modal/server.rs
+[31m??[m src/alerts/backtest.rs
+   Compiling winnow v0.7.14
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling cargo_toml v0.22.3
+   Compiling parseable v2.9.1 (/app)
+[?2004hroot@697745d03a2d:/app# tail -80 /tmp/backtest-build; git diff --stat; git diff Cargo.lock |head -80; cat /tmp/btfmt|tail; sed -n '210,310p' src/alerts/backtest..rs; ls -lh target/debug/deps/parseable-* |head -20; free -h; cat /sys/fs/cgroup/memory.max; grep -n 'as_seconds_f64' $CARGO_HOME/registry/src/*/chrono-*/src/timme_delta.rs|head
+[?2004l   Compiling winnow v0.7.14
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling cargo_toml v0.22.3
+   Compiling parseable v2.9.1 (/app)
+ Cargo.lock                        | 437 [32m++++++++++++++++++++++++++++++[m[31m-------------------------------------------------------------------------------
+---------[m
+ src/alerts/mod.rs                 |   1 [32m+[m
+ src/handlers/http/alerts.rs       |  32 [32m+++++++++[m
+ src/handlers/http/modal/server.rs |   3 [32m+[m
+ 4 files changed, 146 insertions(+), 327 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[Kdiff --git a/Cargo.lock b/Cargo.lock
+index 0bdf2bf..b19e3bf 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -487,40 +487,19 @@ version = "58.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d441fdda254b65f3e9025910eb2c2066b6295d9c8ed409522b8d2ace1ff8574c"
+ dependencies = [
+- "arrow-arith 58.1.0",
+- "arrow-array 58.1.0",
+- "arrow-buffer 58.1.0",
+- "arrow-cast 58.1.0",
+- "arrow-csv 58.1.0",
+- "arrow-data 58.1.0",
+- "arrow-ipc 58.1.0",
+- "arrow-json 58.1.0",
+- "arrow-ord 58.1.0",
+- "arrow-row 58.1.0",
+- "arrow-schema 58.1.0",
+- "arrow-select 58.1.0",
+- "arrow-string 58.1.0",
+-]
+-
+-[[package]]
+-name = "arrow"
+-version = "59.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ffaaa3e009861fd829d0a24dd6f115aa8e4634324bb092147d43baafe69ca4a7"
+-dependencies = [
+- "arrow-arith 59.0.0",
+- "arrow-array 59.0.0",
+- "arrow-buffer 59.0.0",
+- "arrow-cast 59.0.0",
+- "arrow-csv 59.0.0",
+- "arrow-data 59.0.0",
+- "arrow-ipc 59.0.0",
+- "arrow-json 59.0.0",
+- "arrow-ord 59.0.0",
+- "arrow-row 59.0.0",
+- "arrow-schema 59.0.0",
+- "arrow-select 59.0.0",
+- "arrow-string 59.0.0",
++ "arrow-arith",
++ "arrow-array",
++ "arrow-buffer",
++ "arrow-cast",
++ "arrow-csv",
++ "arrow-data",
++ "arrow-ipc",
++ "arrow-json",
++ "arrow-ord",
++ "arrow-row",
++ "arrow-schema",
++ "arrow-select",
++ "arrow-string",
+ ]
+ 
+ [[package]]
+@@ -529,24 +508,10 @@ version = "58.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ced5406f8b720cc0bc3aa9cf5758f93e8593cda5490677aa194e4b4b383f9a59"
+ dependencies = [
+- "arrow-array 58.1.0",
+- "arrow-buffer 58.1.0",
+- "arrow-data 58.1.0",
+- "arrow-schema 58.1.0",
+- "chrono",
+- "num-traits",
+-]
+-
+-[[package]]
+-name = "arrow-arith"
+-version = "59.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3ac95125e1d71c4a252b5a9c729aef111e80418f08aaa6dbabd1ba66918247fc"
+-dependencies = [
+- "arrow-array 59.0.0",
+- "arrow-buffer 59.0.0",
+- "arrow-data 59.0.0",
+- "arrow-schema 59.0.0",
+error: 'cargo-fmt' is not installed for the toolchain '1.96.1-x86_64-unknown-linux-gnu'.
+help: run `rustup component add rustfmt` to install it
+#[serde(rename_all="camelCase")]
+struct Summary {
+    evaluations: usize, breached_evaluations: usize, no_data_evaluations: usize, incidents: usize, open_incident: bool,
+    triggered_seconds: f64, notifications_sent: usize, notifications_muted: usize, mttr: MTTRStats,
+}
+#[derive(Debug,Serialize)]
+pub struct BacktestReport { evaluations: Vec<Evaluation>, incidents: Vec<Incident>, summary: Summary }
+
+impl Prepared {
+    pub(crate) async fn replay(self,ctx:&SessionContext) -> Result<BacktestReport,BacktestError> {
+        let mut evaluations = Vec::new(); let mut incidents = Vec::new(); let mut summary = Summary::default();
+        let mut open: Option<Incident> = None;
+        // A single streak counter suffices: it counts breaches when closed and
+        // recoveries when open. Ignored ticks do not change it in either state.
+        let mut streak = 0; let mut first = None; let mut groups = BTreeSet::new();
+        for &t in &self.schedule.ticks {
+            let time = DateTime::from_timestamp(t,0).unwrap();
+            let notify = |kind| Notification { kind, time, muted: self.schedule.mutes.iter().any(|(s,e)| *s<=time && time<*e) };
+            let rows = self.evaluate(ctx,t).await?;
+            let no_data = rows.iter().all(|(_,r)| r.value.is_none());
+            let breached = rows.iter().any(|(_,r)|r.breached) || no_data && self.request.no_data==NoData::Breaching;
+            let ignored = no_data && self.request.no_data==NoData::Ignore;
+            let mut results = Vec::new();
+            for (key,row) in rows {
+                if row.breached { groups.insert(key); }
+                results.push(row);
+            }
+            if let Some(incident) = open.as_mut() {
+                if !ignored { streak = if breached {0} else {streak+1}; }
+                if streak == self.request.resolve_after {
+                    let mut incident = open.take().unwrap();
+                    incident.resolved_at = Some(time);
+                    incident.duration_seconds = Some((time-incident.started_at).num_seconds());
+                    incident.notifications.push(notify("resolved"));
+                    incident.breached_groups = groups.iter().map(|key|group(&self.group_names,key)).collect();
+                    incidents.push(incident); groups.clear(); streak=0;
+                } else if (incident.notifications.len() as u64) < self.schedule.limit &&
+                    (time-incident.notifications.last().unwrap().time).num_minutes() as u64 >= self.schedule.interval {
+                    incident.notifications.push(notify("repeat"));
+                }
+            } else if !ignored {
+                if breached {
+                    first.get_or_insert(time); streak+=1;
+                    if streak==self.request.trigger_after {
+                        open = Some(Incident { started_at:time, first_breach_at:first.take().unwrap(), resolved_at:None,duration_seconds:None,breached_groups:Vec::new(), notifications:vec![notify("triggered")] }); streak=0;
+                    }
+                } else { streak=0; first=None; groups.clear(); }
+            }
+            summary.breached_evaluations+=usize::from(breached); summary.no_data_evaluations+=usize::from(no_data);
+            evaluations.push(Evaluation { time,results,no_data,breached,state:if open.is_some(){"triggered"}else{"not-triggered"} });
+        }
+        summary.open_incident=open.is_some();
+        if let Some(mut incident) = open {
+            incident.breached_groups = groups.iter().map(|key|group(&self.group_names,key)).collect();
+            incidents.push(incident);
+        }
+        summary.evaluations=evaluations.len(); summary.incidents=incidents.len();
+        summary.mttr=MTTRStats::from_recovery_times(incidents.iter().filter_map(|i|i.duration_seconds).collect());
+        for i in &incidents {
+            summary.triggered_seconds += (i.resolved_at.unwrap_or(self.schedule.end)-i.started_at).as_seconds_f64();
+            for n in &i.notifications { if n.muted { summary.notifications_muted+=1; } else { summary.notifications_sent+=1; } }
+        }
+        Ok(BacktestReport { evaluations,incidents,summary })
+    }
+}
+
+/// Replay an alert against the tables registered in `ctx`.
+pub async fn run_backtest(ctx:&SessionContext, request:BacktestRequest) -> Result<BacktestReport,BacktestError> {
+    Prepared::new(ctx,request).await?.replay(ctx).await
+}
+-rw-r--r-- 1 root root 101K Nov 28 12:48 target/debug/deps/parseable-102e072fb8085f5b.d
+-rwxr-xr-x 1 root root  41M Nov 28 12:41 target/debug/deps/parseable-182eacb1580bd58f
+-rw-r--r-- 1 root root  143 Nov 28 12:41 target/debug/deps/parseable-182eacb1580bd58f.d
+-rw-r--r-- 1 root root 177K Nov 28 12:40 target/debug/deps/parseable-2635e84bc883aaad.d
+-rwxr-xr-x 1 root root 896M Nov 28 12:41 target/debug/deps/parseable-66e6b782b946cb28
+-rw-r--r-- 1 root root 133K Nov 28 12:40 target/debug/deps/parseable-66e6b782b946cb28.d
+bash: free: command not found
+8589934592
+317:    pub fn as_seconds_f64(self) -> f64 {
+819:    fn test_duration_as_seconds_f64() {
+820:        assert_eq!(TimeDelta::seconds(1).as_seconds_f64(), 1.0);
+821:        assert_eq!(TimeDelta::seconds(-1).as_seconds_f64(), -1.0);
+822:        assert_eq!(TimeDelta::seconds(100).as_seconds_f64(), 100.0);
+823:        assert_eq!(TimeDelta::seconds(-100).as_seconds_f64(), -100.0);
+825:        assert_eq!(TimeDelta::milliseconds(500).as_seconds_f64(), 0.5);
+826:        assert_eq!(TimeDelta::milliseconds(-500).as_seconds_f64(), -0.5);
+827:        assert_eq!(TimeDelta::milliseconds(1_500).as_seconds_f64(), 1.5);
+828:        assert_eq!(TimeDelta::milliseconds(-1_500).as_seconds_f64(), -1.5);
+[?2004hroot@697745d03a2d:/app# export GIT_PAGER=cat; tail -80 /tmp/backtest-build; cat /tmp/btfmt|tail; ls -lh target/debug/deps/parseable-*|head -15; free -h; cat /syss/fs/cgroup/memory.max; grep -n 'as_seconds_f64' $CARGO_HOME/registry/src/*/chrono-*/src/time_delta.rs|head
+[?2004l   Compiling winnow v0.7.14
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling cargo_toml v0.22.3
+   Compiling parseable v2.9.1 (/app)
+error: 'cargo-fmt' is not installed for the toolchain '1.96.1-x86_64-unknown-linux-gnu'.
+help: run `rustup component add rustfmt` to install it
+-rw-r--r-- 1 root root 101K Nov 28 12:48 target/debug/deps/parseable-102e072fb8085f5b.d
+-rwxr-xr-x 1 root root  41M Nov 28 12:41 target/debug/deps/parseable-182eacb1580bd58f
+-rw-r--r-- 1 root root  143 Nov 28 12:41 target/debug/deps/parseable-182eacb1580bd58f.d
+-rw-r--r-- 1 root root 177K Nov 28 12:40 target/debug/deps/parseable-2635e84bc883aaad.d
+-rwxr-xr-x 1 root root 896M Nov 28 12:41 target/debug/deps/parseable-66e6b782b946cb28
+-rw-r--r-- 1 root root 133K Nov 28 12:40 target/debug/deps/parseable-66e6b782b946cb28.d
+bash: free: command not found
+8589934592
+317:    pub fn as_seconds_f64(self) -> f64 {
+819:    fn test_duration_as_seconds_f64() {
+820:        assert_eq!(TimeDelta::seconds(1).as_seconds_f64(), 1.0);
+821:        assert_eq!(TimeDelta::seconds(-1).as_seconds_f64(), -1.0);
+822:        assert_eq!(TimeDelta::seconds(100).as_seconds_f64(), 100.0);
+823:        assert_eq!(TimeDelta::seconds(-100).as_seconds_f64(), -100.0);
+825:        assert_eq!(TimeDelta::milliseconds(500).as_seconds_f64(), 0.5);
+826:        assert_eq!(TimeDelta::milliseconds(-500).as_seconds_f64(), -0.5);
+827:        assert_eq!(TimeDelta::milliseconds(1_500).as_seconds_f64(), 1.5);
+828:        assert_eq!(TimeDelta::milliseconds(-1_500).as_seconds_f64(), -1.5);
+[?2004hroot@697745d03a2d:/app# find / -name rustfmt -type f 2>/dev/null|head; tail -50 /tmp/backtest-build; ps -eo pid,rss,etime,comm --sort=-rss|head; git diff Cargo.llock|head -40; sed -n '15,44p' Cargo.toml; cat target/debug/.fingerprint/parseable-2635e84bc883aaad/lib-parseable.json|tail -c 300
+[?2004l   Compiling winnow v0.7.14
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling cargo_toml v0.22.3
+   Compiling parseable v2.9.1 (/app)
+warning: field `dataset` is never read
+   --> src/alerts/backtest.rs:105:16
+    |
+103 | pub(crate) struct Prepared {
+    |                   -------- field in this struct
+104 |     plan: LogicalPlan, aggregate: usize, group_names: Vec<String>,
+105 |     pub(crate) dataset: TableReference, schedule: Schedule, request: BacktestRequest,
+    |                ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+bash: ps: command not found
+diff --git a/Cargo.lock b/Cargo.lock
+index 0bdf2bf..b19e3bf 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -487,40 +487,19 @@ version = "58.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d441fdda254b65f3e9025910eb2c2066b6295d9c8ed409522b8d2ace1ff8574c"
+ dependencies = [
+- "arrow-arith 58.1.0",
+- "arrow-array 58.1.0",
+- "arrow-buffer 58.1.0",
+- "arrow-cast 58.1.0",
+- "arrow-csv 58.1.0",
+- "arrow-data 58.1.0",
+- "arrow-ipc 58.1.0",
+- "arrow-json 58.1.0",
+- "arrow-ord 58.1.0",
+- "arrow-row 58.1.0",
+- "arrow-schema 58.1.0",
+- "arrow-select 58.1.0",
+- "arrow-string 58.1.0",
+-]
+-
+-[[package]]
+-name = "arrow"
+-version = "59.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ffaaa3e009861fd829d0a24dd6f115aa8e4634324bb092147d43baafe69ca4a7"
+-dependencies = [
+- "arrow-arith 59.0.0",
+- "arrow-array 59.0.0",
+- "arrow-buffer 59.0.0",
+- "arrow-cast 59.0.0",
+- "arrow-csv 59.0.0",
+- "arrow-data 59.0.0",
+- "arrow-ipc 59.0.0",
+- "arrow-json 59.0.0",
+- "arrow-ord 59.0.0",
+- "arrow-row 59.0.0",
+- "arrow-schema 59.0.0",
+    "tls-aws-lc",
+    "tls-native-roots",
+] }
+arrow-ipc = { version = "58.0.0", features = ["zstd"] }
+arrow-json = "58.0.0"
+arrow-schema = { version = "58.0.0", features = ["serde"] }
+arrow-select = "58.0.0"
+datafusion = "53.0.0"
+object_store = { version = "0.13.1", features = [
+    "cloud",
+    "aws",
+    "azure",
+    "gcp",
+] }
+parquet = "58.0.0"
+
+# Web server and HTTP-related
+actix-cors = "0.7.0"
+actix-web-lab = "0.26.0"
+actix-web = { version = "4.9.0", features = ["rustls-0_23"] }
+actix-web-httpauth = "0.8"
+actix-web-prometheus = { version = "0.1", default-features = false }
+actix-web-static-files = "4.0"
+http = "1.0"
+http-auth-basic = "0.3.3"
+tonic = { version = "0.14.1", features = [
+    "tls-aws-lc",
+    "tls-native-roots",
+    "transport",
+    "gzip",
+18112009879309521262,"argon2",false,5907922877046115537],[18361894353739432590,"semver",false,4516504486584405029]],"local":[{"CheckDepInfo":{"dep_info":"debug/.fingerprint/parseable-2635e84bc883aaad/dep-lib-parseable","checksum":false}}],"rustflags":[],"config":8247474407144887393,"compile_kind":0}[?2004hroot@697745d03a2d:/app# cat >> src/alerts/backtest.rs <<'RS'
+[?2004l[?2004h> 
+[?2004l[?2004h> #[cfg(test)]
+[?2004l[?2004h> mod tests {
+[?2004l[?2004h>     use super::*;
+[?2004l[?2004h>     use serde_json::{Value,json};
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn request(sql: &str) -> Value {
+[?2004l[?2004h>         json!({
+[?2004l[?2004h>             "query":sql,"thresholdConfig":{"operator":">","value":1},
+[?2004l[?2004h>             "evalConfig":{"rollingWindow":{"evalStart":"1m","evalEnd":"now","evalFrequency":1}},
+[?2004l[?2004h>             "startTime":"1969-12-31T23:59:59.999Z","endTime":"1970-01-01T00:06:00Z"
+[?2004l[?2004h>         })
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[tokio::test]
+[?2004l[?2004h>     async fn replay_grouped_cte() {
+[?2004l[?2004h>         let ctx = SessionContext::new();
+[?2004l[?2004h>         ctx.sql("CREATE TABLE events AS SELECT to_timestamp_millis(ms) AS p_timestamp, g, cast(v as decimal(10,2)) as v FROM (VALUES (0, NULL, 3), (59999, 'a',, 4), (120000, 'b', 2), (240000, 'a', 0)) x(ms,g,v)").await.unwrap();
+[?2004l[?2004h>         let mut body = request("WITH base AS (SELECT g,v FROM events) SELECT sum(v) AS n, g FROM base GROUP BY g");
+[?2004l[?2004h>         body["noData"] = json!("ignore");
+[?2004l[?2004h>         body["triggerAfter"] = json!(2);
+[?2004l[?2004h>         body["notificationConfig"] = json!({"times":"infinite"});
+[?2004l[?2004h>         body["mutes"] = json!([{"start":"1970-01-01T00:04:00Z","end":"1970-01-01T00:05:00Z"}]);
+[?2004l[?2004h>         let report = run_backtest(&ctx,serde_json::from_value(body).unwrap()).await.unwrap();
+[?2004l[?2004h>         assert_eq!(report.evaluations.len(),6);
+[?2004l[?2004h>         assert!(report.evaluations[0].no_data);
+[?2004l[?2004h>         let rows = &report.evaluations[1].results;
+[?2004l[?2004h>         assert_eq!(rows[0].group["g"].as_deref(),Some("a"));
+[?2004l[?2004h>         assert_eq!(rows[1].group["g"],None);
+[?2004l[?2004h>         assert_eq!(rows[0].value.as_ref().unwrap().as_f64(),Some(4.0));
+[?2004l[?2004h>         let incident = &report.incidents[0];
+[?2004l[?2004h>         assert_eq!(incident.first_breach_at.timestamp(),60);
+[?2004l[?2004h>         assert_eq!(incident.started_at.timestamp(),180);
+[?2004l[?2004h>         assert_eq!(incident.breached_groups.len(),3);
+[?2004l[?2004h>         assert_eq!(incident.notifications[1].kind,"repeat");
+[?2004l[?2004h>         assert!(incident.notifications[1].muted);
+[?2004l[?2004h>         assert_eq!(report.summary.mttr.recovery_times_seconds,vec![120]);
+[?2004l[?2004h>         assert_eq!(report.summary.notifications_sent,2);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[tokio::test]
+[?2004l[?2004h>     async fn validates_even_when_range_contains_no_ticks() {
+[?2004l[?2004h>         let ctx = SessionContext::new();
+[?2004l[?2004h>         ctx.sql("CREATE TABLE events AS SELECT to_timestamp_millis(0) AS p_timestamp").await.unwrap();
+[?2004l[?2004h>         ctx.sql("CREATE TABLE other AS SELECT 1 AS x").await.unwrap();
+[?2004l[?2004h>         for (sql,expected) in [
+[?2004l[?2004h>             ("select count(*) from events", "ok"),
+[?2004l[?2004h>             ("select count(*) from missing", "query"),
+[?2004l[?2004h>             ("select count(*) from other", "invalid"),
+[?2004l[?2004h>             ("select count(*) from events, other", "invalid"),
+[?2004l[?2004h>             ("select p_timestamp from events", "invalid"),
+[?2004l[?2004h>             ("select count(*), max(p_timestamp) from events", "invalid"),
+[?2004l[?2004h>         ] {
+[?2004l[?2004h>             let mut r = request(sql);
+[?2004l[?2004h>             r["startTime"] = json!("1970-01-01T00:05:01Z");
+[?2004l[?2004h>             let result = run_backtest(&ctx,serde_json::from_value(r).unwrap()).await;
+[?2004l[?2004h>             assert_eq!(match result { Ok(report) => {assert!(report.evaluations.is_empty()); "ok"}, Err(BacktestError::Query(_)) => "query", Err(BacktestError:::InvalidRequest(_)) => "invalid" },expected,"{sql}");
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> RS
+[?2004l[1]+  Done                    cargo build --lib > /tmp/backtest-build 2>&1
+[?2004hroot@697745d03a2d:/app# cargo test -j1 --lib >/tmp/backtest-tests 2>&1 &
+[?2004l[1] 1259
+[?2004hroot@697745d03a2d:/app# tail -40 /tmp/backtest-tests; tail -20 /tmp/backtest-build; which rustfmt; ls /usr/bin/*fmt*; ls /var/cache/apt/archives|head; ls $CARGO__HOME/registry/src/*|grep -E 'prettyplease|rustfmt'; git diff Cargo.lock |head -50; ps -eo pid,rss,etime,comm --sort=-rss|head
+[?2004l   Compiling parseable v2.9.1 (/app)
+   Compiling winnow v0.7.14
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling cargo_toml v0.22.3
+   Compiling parseable v2.9.1 (/app)
+warning: field `dataset` is never read
+   --> src/alerts/backtest.rs:105:16
+    |
+103 | pub(crate) struct Prepared {
+    |                   -------- field in this struct
+104 |     plan: LogicalPlan, aggregate: usize, group_names: Vec<String>,
+105 |     pub(crate) dataset: TableReference, schedule: Schedule, request: BacktestRequest,
+    |                ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `parseable` (lib) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 24s
+/usr/local/cargo/bin/rustfmt
+/usr/bin/fmt  /usr/bin/numfmt
+lock
+partial
+prettyplease-0.2.37
+diff --git a/Cargo.lock b/Cargo.lock
+index 0bdf2bf..b19e3bf 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -487,40 +487,19 @@ version = "58.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d441fdda254b65f3e9025910eb2c2066b6295d9c8ed409522b8d2ace1ff8574c"
+ dependencies = [
+- "arrow-arith 58.1.0",
+- "arrow-array 58.1.0",
+- "arrow-buffer 58.1.0",
+- "arrow-cast 58.1.0",
+- "arrow-csv 58.1.0",
+- "arrow-data 58.1.0",
+- "arrow-ipc 58.1.0",
+- "arrow-json 58.1.0",
+- "arrow-ord 58.1.0",
+- "arrow-row 58.1.0",
+- "arrow-schema 58.1.0",
+- "arrow-select 58.1.0",
+- "arrow-string 58.1.0",
+-]
+-
+-[[package]]
+-name = "arrow"
+-version = "59.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ffaaa3e009861fd829d0a24dd6f115aa8e4634324bb092147d43baafe69ca4a7"
+-dependencies = [
+- "arrow-arith 59.0.0",
+- "arrow-array 59.0.0",
+- "arrow-buffer 59.0.0",
+- "arrow-cast 59.0.0",
+- "arrow-csv 59.0.0",
+- "arrow-data 59.0.0",
+- "arrow-ipc 59.0.0",
+- "arrow-json 59.0.0",
+- "arrow-ord 59.0.0",
+- "arrow-row 59.0.0",
+- "arrow-schema 59.0.0",
+- "arrow-select 59.0.0",
+- "arrow-string 59.0.0",
++ "arrow-arith",
++ "arrow-array",
++ "arrow-buffer",
++ "arrow-cast",
++ "arrow-csv",
++ "arrow-data",
++ "arrow-ipc",
++ "arrow-json",
+bash: ps: command not found
+[?2004hroot@697745d03a2d:/app# tail -50 /tmp/backtest-tests; tail -10 /tmp/backtest-build; ls $CARGO_HOME/registry/src/*|grep -E 'prettyplease|rustfmt'; ls target/debugg/deps/libprettyplease*; ls /usr/bin/*fmt*; grep -RIn 'TimestampMillisecond(Some' src/catalog |head -30; cat /sys/fs/cgroup/memory.current
+[?2004l   Compiling parseable v2.9.1 (/app)
+103 | pub(crate) struct Prepared {
+    |                   -------- field in this struct
+104 |     plan: LogicalPlan, aggregate: usize, group_names: Vec<String>,
+105 |     pub(crate) dataset: TableReference, schedule: Schedule, request: BacktestRequest,
+    |                ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `parseable` (lib) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 24s
+prettyplease-0.2.37
+ls: cannot access 'target/debug/deps/libprettyplease*': No such file or directory
+/usr/bin/fmt  /usr/bin/numfmt
+5630054400
+[?2004hroot@697745d03a2d:/app# mkdir -p /tmp/btformat/src; cat >/tmp/btformat/Cargo.toml <<'EOF'
+[?2004l[?2004h> [package]
+[?2004l[?2004h> name="btformat"
+[?2004l[?2004h> version="0.1.0"
+[?2004l[?2004h> edition="2024"
+[?2004l[?2004h> [dependencies]
+[?2004l[?2004h> prettyplease="0.2"
+[?2004l[?2004h> syn={version="2",features=["full"]}
+[?2004l[?2004h> EOF
+[?2004l[1]+  Done                    cargo test -j1 --lib > /tmp/backtest-tests 2>&1
+[?2004hroot@697745d03a2d:/app# cat > /tmp/btformat/src/main.rs <<'EOF'
+[?2004l[?2004h> fn main() {
+[?2004l[?2004h>     let src=std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+[?2004l[?2004h>     print!("{}",prettyplease::unparse(&syn::parse_file(&src).unwrap()));
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@697745d03a2d:/app# cargo build --manifest-path /tmp/btformat/Cargo.toml >/tmp/btformat.log 2>&1 &
+[?2004l[1] 1907
+[?2004hroot@697745d03a2d:/app# tail -20 /tmp/backtest-tests; sed -n '159,221p' src/utils/mod.rs; cat /tmp/btformat.log
+[?2004ltest utils::time::tests::prefix_generation::case_8_different_date_incoherent_hours_coherent_minutes ... ok
+test utils::time::tests::prefix_generation::case_9_different_date_incoherent_hours_incoherent_minutes ... ok
+test utils::time::tests::slot_30_min_from_timestamp ... ok
+test utils::time::tests::slot_5_min_from_timestamp ... ok
+test utils::time::tests::start_time_after_end_time ... ok
+test utils::time::tests::test_granularity_edge_case ... ok
+test utils::time::tests::test_granularity_fifteen_minutes ... ok
+test utils::time::tests::test_granularity_five_minutes ... ok
+test utils::time::tests::test_granularity_hour_boundary ... ok
+test utils::time::tests::test_granularity_one_minute ... ok
+test utils::time::tests::test_granularity_thirty_minutes ... ok
+test utils::time::tests::valid_minute_to_minute_slot ... ok
+test utils::time::tests::valid_rfc3339_timestamps ... ok
+test event::format::known_schema::tests::test_boomi_webserver_log_no_match ... ok
+test event::format::known_schema::tests::test_parseable_server_logs ... ok
+test parseable::streams::tests::miss_current_arrow_file_when_converting_to_parquet has been running for over 60 seconds
+test parseable::streams::tests::miss_current_arrow_file_when_converting_to_parquet ... ok
+
+test result: ok. 266 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.79s
+
+    permissions: &[Permission],
+    tables: &[String],
+    tenant_id: &Option<String>,
+) -> Result<(), actix_web::error::Error> {
+    for table_name in tables {
+        let mut authorized = false;
+
+        // in permission check if user can run query on the stream.
+        // also while iterating add any filter tags for this stream
+        for permission in permissions.iter() {
+            match permission {
+                Permission::Resource(Action::All, _) => {
+                    authorized = true;
+                    break;
+                }
+                Permission::Resource(
+                    Action::Query,
+                    Some(ParseableResourceType::Stream(stream)),
+                ) => {
+                    if !PARSEABLE.check_or_load_stream(stream, tenant_id).await {
+                        return Err(actix_web::error::ErrorUnauthorized(format!(
+                            "Stream not found: {table_name}"
+                        )));
+                    }
+                    let is_internal =
+                        PARSEABLE
+                            .get_stream(table_name, tenant_id)
+                            .is_ok_and(|stream| {
+                                stream
+                                    .get_stream_type()
+                                    .eq(&crate::storage::StreamType::Internal)
+                            });
+
+                    if stream == table_name || stream == "*" || is_internal {
+                        authorized = true;
+                    }
+                }
+                // global query role
+                Permission::Resource(Action::Query, None) => {
+                    authorized = true;
+                }
+                Permission::Resource(action, Some(ParseableResourceType::All))
+                    if ![
+                        Action::All,
+                        Action::PutUser,
+                        Action::PutRole,
+                        Action::DeleteUser,
+                        Action::DeleteRole,
+                        Action::ModifyUserGroup,
+                        Action::CreateUserGroup,
+                        Action::DeleteUserGroup,
+                        Action::DeleteNode,
+                    ]
+                    .contains(action) =>
+                {
+                    authorized = true;
+                }
+                _ => (),
+            }
+        }
+
+        if !authorized {
+            return Err(actix_web::error::ErrorUnauthorized(format!(
+[?2004hroot@697745d03a2d:/app# cat /tmp/btformat.log; grep 'backtest::' /tmp/backtest-tests; grep '^warning:' /tmp/backtest-tests|sort -u; git status --short; grep -RInn 'TimestampMillisecond(Some' src |head -25; ls -l /tmp/btformat/target/debug/btformat
+[?2004l     Locking 5 packages to latest Rust 1.96.1 compatible versions
+   Compiling proc-macro2 v1.0.104
+   Compiling unicode-ident v1.0.22
+   Compiling quote v1.0.45
+   Compiling prettyplease v0.2.37
+   Compiling syn v2.0.117
+   Compiling btformat v0.1.0 (/tmp/btformat)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.24s
+[1]+  Done                    cargo build --manifest-path /tmp/btformat/Cargo.toml > /tmp/btformat.log 2>&1
+test alerts::backtest::tests::validates_even_when_range_contains_no_ticks ... ok
+test alerts::backtest::tests::replay_grouped_cte ... ok
+ [31mM[m Cargo.lock
+ [31mM[m src/alerts/mod.rs
+ [31mM[m src/handlers/http/alerts.rs
+ [31mM[m src/handlers/http/modal/server.rs
+[31m??[m src/alerts/backtest.rs
+src/alerts/backtest.rs:153:        1000 => ScalarValue::TimestampMillisecond(Some(n),tz),
+src/query/stream_schema_provider.rs:751:                ScalarValue::TimestampMillisecond(Some(right), None),
+src/query/stream_schema_provider.rs:905:        ScalarValue::TimestampMillisecond(Some(value), _) => Some((
+src/query/stream_schema_provider.rs:1155:                ScalarValue::TimestampMillisecond(Some(1672531200000), None),
+src/query/stream_schema_provider.rs:1268:                ScalarValue::TimestampMillisecond(Some(1672531200000), None),
+src/utils/arrow/flight.rs:143:    Expr::Literal(ScalarValue::TimestampMillisecond(Some(time), None), None)
+-rwxr-xr-x 2 root root 15006384 Nov 28 13:00 /tmp/btformat/target/debug/btformat
+[?2004hroot@697745d03a2d:/app# python3 - <<'PY'
+[?2004l[?2004h> p='src/alerts/backtest.rs';s=open(p).read().replace('return lit((sec<0)==lower);','return if (sec<0)==lower { col.is_not_null() } else { lit(false) };'); pos=ss.index('    #[tokio::test]\n    async fn validates_even');s=s[:pos]+'''    #[tokio::test]
+[?2004l[?2004h>     async fn every_read_uses_the_window() {
+[?2004l[?2004h>         let ctx = SessionContext::new();
+[?2004l[?2004h>         ctx.sql("CREATE TABLE e AS SELECT to_timestamp_millis(ms) AS p_timestamp, v FROM (VALUES (0, 1), (60000, 99)) x(ms,v)").await.unwrap();
+[?2004l[?2004h>         let mut body = request("SELECT avg(a.v + b.v) FROM e a CROSS JOIN (SELECT v FROM e) b");
+[?2004l[?2004h>         body["endTime"] = json!("1970-01-01T00:01:00.500Z");
+[?2004l[?2004h>         let report = run_backtest(&ctx,serde_json::from_value(body).unwrap()).await.unwrap();
+[?2004l[?2004h>         let empty = &report.evaluations[0];
+[?2004l[?2004h>         assert!(empty.no_data && empty.results[0].value.is_none());
+[?2004l[?2004h>         assert_eq!(report.evaluations[1].results[0].value.as_ref().unwrap().as_f64(),Some(2.0));
+[?2004l[?2004h>         assert!(report.summary.open_incident);
+[?2004l[?2004h>         assert_eq!(report.summary.triggered_seconds,0.5);
+[?2004l[?2004h>         assert_eq!(report.incidents[0].breached_groups, vec![Group::new()]);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h> '''+s[pos:];open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@697745d03a2d:/app# python3 - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> import re, subprocess as sp
+[?2004l[?2004h> fmt='/tmp/btformat/target/debug/btformat'
+[?2004l[?2004h> p=Path('src/alerts/backtest.rs');s=p.read_text();s=re.sub('^// ', '/// ', s, flags=re.M); temp=Path('/tmp/btinput.rs');temp.write_text(s);s=sp.check_output([fmmt,temp],text=True);s=s.replace('        let mut streak = 0;', '        // A streak counts breaches while closed, recoveries while open.\n        // No-data tickks in ignore mode preserve the streak in either state.\n        let mut streak = 0;');s=re.sub(r'\n}(?=\n\S)', '\n}\n',s);p.write_text(s)
+[?2004l[?2004h> p=Path('src/handlers/http/alerts.rs');s=p.read_text();i=s.index('/// POST /alerts/backtest');temp.write_text(s[i:]);p.write_text(s[:i]+sp.check_output([fmt,temmp],text=True));
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@697745d03a2d:/app# head -60 src/alerts/backtest.rs; tail -40 src/handlers/http/alerts.rs; cargo test --all-targets -j1 >/tmp/btfinal 2>&1 &
+[?2004l//! Replay a read-only alert query without changing its dataset or the live alert state.
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fmt::Display, sync::LazyLock,
+};
+use arrow::util::display::array_value_to_string;
+use arrow_array::Array;
+use arrow_schema::{DataType, TimeUnit};
+use chrono::{DateTime, Utc};
+use datafusion::{
+    common::{
+        Column, ScalarValue, TableReference, tree_node::{Transformed, TreeNodeRecursion},
+    },
+    execution::context::SQLOptions,
+    logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder},
+    prelude::{SessionContext, lit},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
+use super::{AlertOperator, EvalConfig, ThresholdConfig, alert_structs::MTTRStats};
+#[derive(Debug, thiserror::Error)]
+pub enum BacktestError {
+    #[error("{0}")]
+    InvalidRequest(String),
+    #[error("{0}")]
+    Query(String),
+}
+
+fn invalid(message: &str) -> BacktestError {
+    BacktestError::InvalidRequest(message.into())
+}
+
+fn query_err(error: impl Display) -> BacktestError {
+    BacktestError::Query(error.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BacktestRequest {
+    pub(crate) query: String,
+    threshold_config: ThresholdConfig,
+    eval_config: EvalConfig,
+    start_time: String,
+    end_time: String,
+    #[serde(default = "one")]
+    trigger_after: u64,
+    #[serde(default = "one")]
+    resolve_after: u64,
+    #[serde(default)]
+    no_data: NoData,
+    #[serde(default)]
+    notification_config: Notifications,
+    #[serde(default)]
+    mutes: Vec<Mute>,
+}
+
+fn one() -> u64 {
+    1
+}
+
+/// POST /alerts/backtest
+pub async fn backtest(
+    req: HttpRequest,
+    Json(request): Json<crate::alerts::backtest::BacktestRequest>,
+) -> actix_web::Result<impl Responder> {
+    use crate::alerts::backtest::{Prepared, BacktestError};
+    use crate::query::{resolve_stream_names, QUERY_SESSION};
+    use crate::rbac::Users;
+    use actix_web::error::{ErrorBadRequest, ErrorInternalServerError, ErrorForbidden};
+    use datafusion::prelude::SessionContext;
+    fn http_error(e: BacktestError) -> actix_web::Error {
+        match e {
+            BacktestError::InvalidRequest(_) => ErrorBadRequest(e),
+            BacktestError::Query(_) => ErrorInternalServerError(e),
+        }
+    }
+    let creds = extract_session_key_from_req(&req)?;
+    let tenant = get_tenant_id_from_request(&req);
+    let schema = tenant.as_deref().unwrap_or("public");
+    let tables = resolve_stream_names(&request.query).map_err(ErrorInternalServerError)?;
+    super::query::create_streams_for_distributed(tables, &tenant).await?;
+    let mut state = QUERY_SESSION.get_ctx().state();
+    let catalog = &mut state.config_mut().options_mut().catalog;
+    catalog.default_schema = schema.to_owned();
+    let catalog = catalog.default_catalog.clone();
+    let ctx = SessionContext::new_with_state(state);
+    let prepared = Prepared::new(&ctx, request).await.map_err(http_error)?;
+    if prepared.dataset.schema() != Some(schema)
+        || prepared.dataset.catalog() != Some(catalog.as_str())
+    {
+        return Err(ErrorForbidden("dataset is outside this tenant"));
+    }
+    crate::utils::user_auth_for_datasets(
+            &Users.get_permissions(&creds),
+            &[prepared.dataset.table().to_owned()],
+            &tenant,
+        )
+        .await?;
+    Ok(Json(prepared.replay(&ctx).await.map_err(http_error)?))
+}
+[1] 2159
+[?2004hroot@697745d03a2d:/app# tail -15 /tmp/btfinal; sed -n '115,195p' src/alerts/backtest.rs; tail -50 src/handlers/http/alerts.rs; git diff --check; df -h /app
+[?2004l   Compiling parseable v2.9.1 (/app)
+        static WINDOW: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                    r"^(?:[0-9]+(?:\.[0-9]+)?[smhd])(?: *[0-9]+(?:\.[0-9]+)?[smhd])*$",
+                )
+                .unwrap()
+        });
+        let duration = humantime::parse_duration(&cfg.eval_start)
+            .ok()
+            .filter(|d| {
+                WINDOW.is_match(&cfg.eval_start) && d.subsec_nanos() == 0 && !d.is_zero()
+            });
+        let window = duration
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .ok_or_else(|| invalid("invalid evalStart"))?;
+        if cfg.eval_end != "now" || cfg.eval_frequency == 0 {
+            return Err(invalid("invalid rolling window schedule"));
+        }
+        let interval = self.notification_config.interval.unwrap_or(1);
+        let limit = match &self.notification_config.times {
+            None => 1,
+            Some(Times::Count(n)) => *n,
+            Some(Times::Named(s)) if s == "infinite" => u64::MAX,
+            _ => return Err(invalid("invalid notification times")),
+        };
+        if [interval, limit, self.trigger_after, self.resolve_after].contains(&0) {
+            return Err(invalid("counts and intervals must be positive"));
+        }
+        let mut mutes = Vec::new();
+        for m in &self.mutes {
+            let pair = (instant(&m.start)?, instant(&m.end)?);
+            if pair.0 >= pair.1 {
+                return Err(invalid("mute end must be after start"));
+            }
+            mutes.push(pair);
+        }
+        let step = i128::from(cfg.eval_frequency) * 60;
+        let s = ceil_second(start);
+        let mut t = s + (-s).rem_euclid(step);
+        let mut ticks = Vec::new();
+        while t < ceil_second(end) {
+            if ticks.len() == 10000 {
+                return Err(invalid("more than 10000 evaluations"));
+            }
+            ticks.push(t as i64);
+            t += step;
+        }
+        Ok(Schedule {
+            ticks,
+            end,
+            window,
+            mutes,
+            interval,
+            limit,
+        })
+    }
+}
+
+/// Follow projected columns back to the aggregate node. In particular, grouped
+/// columns may precede, follow, or be interleaved with aggregates in SELECT.
+fn aggregate_outputs(plan: &LogicalPlan) -> Vec<bool> {
+    match plan {
+        LogicalPlan::Aggregate(a) => {
+            (0..a.schema.fields().len())
+                .map(|i| i >= a.schema.fields().len() - a.aggr_expr.len())
+                .collect()
+        }
+        LogicalPlan::Projection(p) => {
+            let input = aggregate_outputs(&p.input);
+            p.expr
+                .iter()
+                .map(|expr| {
+                    let mut expr = expr;
+                    while let Expr::Alias(a) = expr {
+                        expr = &a.expr;
+                    }
+                    if let Expr::Column(c) = expr {
+                        p.input
+                            .schema()
+                            .index_of_column(c)
+                            .ok()
+                            .and_then(|i| input.get(i))
+    let alerts = if let Some(alerts) = guard.as_ref() {
+        alerts
+    } else {
+        return Err(AlertError::CustomError("No AlertManager set".into()));
+    };
+    let tenant_id = get_tenant_id_from_request(&req);
+    let tags = alerts.list_tags(&tenant_id).await;
+    Ok(web::Json(tags))
+}
+
+/// POST /alerts/backtest
+pub async fn backtest(
+    req: HttpRequest,
+    Json(request): Json<crate::alerts::backtest::BacktestRequest>,
+) -> actix_web::Result<impl Responder> {
+    use crate::alerts::backtest::{Prepared, BacktestError};
+    use crate::query::{resolve_stream_names, QUERY_SESSION};
+    use crate::rbac::Users;
+    use actix_web::error::{ErrorBadRequest, ErrorInternalServerError, ErrorForbidden};
+    use datafusion::prelude::SessionContext;
+    fn http_error(e: BacktestError) -> actix_web::Error {
+        match e {
+            BacktestError::InvalidRequest(_) => ErrorBadRequest(e),
+            BacktestError::Query(_) => ErrorInternalServerError(e),
+        }
+    }
+    let creds = extract_session_key_from_req(&req)?;
+    let tenant = get_tenant_id_from_request(&req);
+    let schema = tenant.as_deref().unwrap_or("public");
+    let tables = resolve_stream_names(&request.query).map_err(ErrorInternalServerError)?;
+    super::query::create_streams_for_distributed(tables, &tenant).await?;
+    let mut state = QUERY_SESSION.get_ctx().state();
+    let catalog = &mut state.config_mut().options_mut().catalog;
+    catalog.default_schema = schema.to_owned();
+    let catalog = catalog.default_catalog.clone();
+    let ctx = SessionContext::new_with_state(state);
+    let prepared = Prepared::new(&ctx, request).await.map_err(http_error)?;
+    if prepared.dataset.schema() != Some(schema)
+        || prepared.dataset.catalog() != Some(catalog.as_str())
+    {
+        return Err(ErrorForbidden("dataset is outside this tenant"));
+    }
+    crate::utils::user_auth_for_datasets(
+            &Users.get_permissions(&creds),
+            &[prepared.dataset.table().to_owned()],
+            &tenant,
+        )
+        .await?;
+    Ok(Json(prepared.replay(&ctx).await.map_err(http_error)?))
+}
+Filesystem      Size  Used Avail Use% Mounted on
+overlay         243G  188G   55G  78% /
+[?2004hroot@697745d03a2d:/app# sed -n '727,780p;887,936p' src/query/stream_schema_provider.rs; tail -8 /tmp/btfinal; wc -l src/alerts/backtest.rs; git diff src/handlerss/http/modal/server.rs; cat /sys/fs/cgroup/memory.current
+[?2004l    }
+
+    pub fn binary_expr(&self, left: Expr) -> Expr {
+        let (op, right) = match self {
+            PartialTimeFilter::Low(Bound::Excluded(time)) => {
+                (Operator::Gt, time.and_utc().timestamp_millis())
+            }
+            PartialTimeFilter::Low(Bound::Included(time)) => {
+                (Operator::GtEq, time.and_utc().timestamp_millis())
+            }
+            PartialTimeFilter::High(Bound::Excluded(time)) => {
+                (Operator::Lt, time.and_utc().timestamp_millis())
+            }
+            PartialTimeFilter::High(Bound::Included(time)) => {
+                (Operator::LtEq, time.and_utc().timestamp_millis())
+            }
+            PartialTimeFilter::Eq(time) => (Operator::Eq, time.and_utc().timestamp_millis()),
+            _ => unimplemented!(),
+        };
+
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(left),
+            op,
+            Box::new(Expr::Literal(
+                ScalarValue::TimestampMillisecond(Some(right), None),
+                None,
+            )),
+        ))
+    }
+}
+
+fn is_overlapping_query(
+    manifest_list: &[ManifestItem],
+    time_filters: &[PartialTimeFilter],
+) -> bool {
+    // This is for backwards compatiblity. Older table format relies on listing.
+    // if the start time is lower than lower bound of first file then we consider it overlapping
+    let Some(first_entry_lower_bound) =
+        manifest_list.iter().map(|file| file.time_lower_bound).min()
+    else {
+        return true;
+    };
+
+    for filter in time_filters {
+        match filter {
+            PartialTimeFilter::Low(Bound::Excluded(time))
+            | PartialTimeFilter::Low(Bound::Included(time))
+                if time < &first_entry_lower_bound.naive_utc() =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+            Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq
+        )
+}
+
+fn extract_timestamp_bound(
+    binexpr: &BinaryExpr,
+    time_partition: &Option<String>,
+) -> Option<(Operator, NaiveDateTime)> {
+    let Expr::Literal(value, None) = binexpr.right.as_ref() else {
+        return None;
+    };
+
+    let is_time_partition = match (binexpr.left.as_ref(), time_partition) {
+        (Expr::Column(column), Some(time_partition)) => &column.name == time_partition,
+        _ => false,
+    };
+
+    match value {
+        ScalarValue::TimestampMillisecond(Some(value), _) => Some((
+            binexpr.op,
+            DateTime::from_timestamp_millis(*value).unwrap().naive_utc(),
+        )),
+        ScalarValue::TimestampNanosecond(Some(value), _) => Some((
+            binexpr.op,
+            DateTime::from_timestamp_nanos(*value).naive_utc(),
+        )),
+        ScalarValue::Utf8(Some(str_value)) if is_time_partition => {
+            match str_value.parse::<NaiveDateTime>() {
+                Ok(dt) => Some((binexpr.op, dt)),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// Extract start time and end time from filter predicate
+pub fn extract_primary_filter(
+    filters: &[Expr],
+    time_partition: &Option<String>,
+) -> Vec<PartialTimeFilter> {
+    filters
+        .iter()
+        .filter_map(|expr| {
+            let mut time_filter = None;
+            let _ = expr.apply(&mut |expr| {
+                if let Some(time) = PartialTimeFilter::try_from_expr(expr, time_partition) {
+                    time_filter = Some(time);
+                    Ok(TreeNodeRecursion::Stop) // Stop further traversal
+                } else {
+   Compiling parseable v2.9.1 (/app)
+711 src/alerts/backtest.rs
+[1mdiff --git a/src/handlers/http/modal/server.rs b/src/handlers/http/modal/server.rs[m
+[1mindex 6a03090..ea41261 100644[m
+[1m--- a/src/handlers/http/modal/server.rs[m
+[1m+++ b/src/handlers/http/modal/server.rs[m
+[36m@@ -266,6 +266,9 @@[m [mimpl Server {[m
+                         .authorize(Action::ListDashboard),[m
+                 ),[m
+             )[m
+[32m+[m[32m            .service([m
+[32m+[m[32m                web::resource("/backtest").route(web::post().to(alerts::backtest).authorize(Action::PutAlert)),[m
+[32m+[m[32m            )[m
+             .service([m
+                 web::resource("/{alert_id}")[m
+                     .route(web::get().to(alerts::get).authorize(Action::GetAlert))[m
+8585613312
+[?2004hroot@697745d03a2d:/app# tail -12 /tmp/btfinal |cut -c1-400; cat /sys/fs/cgroup/memory.events; ls -lh target/debug/deps/libparseable-*.rlib; date -u
+[?2004ltest event::format::known_schema::tests::test_parseable_server_logs ... ok
+test parseable::streams::tests::miss_current_arrow_file_when_converting_to_parquet has been running for over 60 seconds
+test parseable::streams::tests::miss_current_arrow_file_when_converting_to_parquet ... ok
+
+test result: ok. 267 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.82s
+
+     Running unittests src/main.rs (target/debug/deps/parseable-182eacb1580bd58f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1]+  Done                    cargo test --all-targets -j1 > /tmp/btfinal 2>&1
+low 0
+high 0
+max 4091
+oom 0
+oom_kill 0
+oom_group_kill 0
+-rw-r--r-- 2 root root 992M Nov 28 12:50 target/debug/deps/libparseable-102e072fb8085f5b.rlib
+-rw-r--r-- 1 root root 995M Nov 28 13:03 target/debug/deps/libparseable-2635e84bc883aaad.rlib
+Sat Nov 28 13:17:57 UTC 2026
+[?2004hroot@697745d03a2d:/app# git status --short; stat -c '%y %n' Cargo.lock Cargo.toml src/alerts/backtest.rs; grep -E 'test alerts::backtest|test result:' /tmp/btfinnal; head -12 /tmp/backtest-build; git diff --check
+[?2004l [31mM[m Cargo.lock
+ [31mM[m src/alerts/mod.rs
+ [31mM[m src/handlers/http/alerts.rs
+ [31mM[m src/handlers/http/modal/server.rs
+[31m??[m src/alerts/backtest.rs
+2026-11-28 12:33:09.000000000 +0000 Cargo.lock
+2026-11-28 12:33:07.000000000 +0000 Cargo.toml
+2026-11-28 13:02:18.626323269 +0000 src/alerts/backtest.rs
+test alerts::backtest::tests::validates_even_when_range_contains_no_ticks ... ok
+test alerts::backtest::tests::every_read_uses_the_window ... ok
+test alerts::backtest::tests::replay_grouped_cte ... ok
+test result: ok. 267 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.82s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Compiling winnow v0.7.14
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling toml_parser v1.0.6+spec-1.1.0
+   Compiling toml v0.9.11+spec-1.1.0
+   Compiling cargo_toml v0.22.3
+   Compiling parseable v2.9.1 (/app)
+warning: field `dataset` is never read
+   --> src/alerts/backtest.rs:105:16
+    |
+103 | pub(crate) struct Prepared {
+    |                   -------- field in this struct
+104 |     plan: LogicalPlan, aggregate: usize, group_names: Vec<String>,
+[?2004hroot@697745d03a2d:/app# 

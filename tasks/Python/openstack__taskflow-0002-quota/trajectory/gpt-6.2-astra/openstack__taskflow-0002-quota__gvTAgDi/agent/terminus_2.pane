@@ -1,0 +1,3375 @@
+[?2004hroot@cbeaf5b2f214:/app# cat taskflow/engines/action_engine/actions/retry.py; cat taskflow/engines/action_engine/engine.py
+[?2004l#    Copyright (C) 2012-2013 Yahoo! Inc. All Rights Reserved.
+#
+#    Licensed under the Apache License, Version 2.0 (the "License"); you may
+#    not use this file except in compliance with the License. You may obtain
+#    a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+#    Unless required by applicable law or agreed to in writing, software
+#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+#    License for the specific language governing permissions and limitations
+#    under the License.
+
+from taskflow.engines.action_engine.actions import base
+from taskflow import retry as retry_atom
+from taskflow import states
+from taskflow.types import failure
+
+
+class RetryAction(base.Action):
+    """An action that handles executing, state changes, ... of retry atoms."""
+
+    def __init__(self, storage, notifier, retry_executor):
+        super().__init__(storage, notifier)
+        self._retry_executor = retry_executor
+
+    def _get_retry_args(self, retry, revert=False, addons=None):
+        if revert:
+            arguments = self._storage.fetch_mapped_args(
+                retry.revert_rebind,
+                atom_name=retry.name,
+                optional_args=retry.revert_optional,
+            )
+        else:
+            arguments = self._storage.fetch_mapped_args(
+                retry.rebind,
+                atom_name=retry.name,
+                optional_args=retry.optional,
+            )
+        history = self._storage.get_retry_history(retry.name)
+        arguments[retry_atom.EXECUTE_REVERT_HISTORY] = history
+        if addons:
+            arguments.update(addons)
+        return arguments
+
+    def change_state(self, retry, state, result=base.Action.NO_RESULT):
+        old_state = self._storage.get_atom_state(retry.name)
+        if state in self.SAVE_RESULT_STATES:
+            save_result = None
+            if result is not self.NO_RESULT:
+                save_result = result
+            self._storage.save(retry.name, save_result, state)
+            # TODO(harlowja): combine this with the save to avoid a call
+            # back into the persistence layer...
+            if state == states.REVERTED:
+                self._storage.cleanup_retry_history(retry.name, state)
+        else:
+            if state == old_state:
+                # NOTE(imelnikov): nothing really changed, so we should not
+                # write anything to storage and run notifications.
+                return
+            self._storage.set_atom_state(retry.name, state)
+        retry_uuid = self._storage.get_atom_uuid(retry.name)
+        details = {
+            'retry_name': retry.name,
+            'retry_uuid': retry_uuid,
+            'old_state': old_state,
+        }
+        if result is not self.NO_RESULT:
+            details['result'] = result
+        self._notifier.notify(state, details)
+
+    def schedule_execution(self, retry):
+        self.change_state(retry, states.RUNNING)
+        return self._retry_executor.execute_retry(
+            retry, self._get_retry_args(retry)
+        )
+
+    def complete_reversion(self, retry, result):
+        if isinstance(result, failure.Failure):
+            self.change_state(retry, states.REVERT_FAILURE, result=result)
+        else:
+            self.change_state(retry, states.REVERTED, result=result)
+
+    def complete_execution(self, retry, result):
+        if isinstance(result, failure.Failure):
+            self.change_state(retry, states.FAILURE, result=result)
+        else:
+            self.change_state(retry, states.SUCCESS, result=result)
+
+    def schedule_reversion(self, retry):
+        self.change_state(retry, states.REVERTING)
+        arg_addons = {
+            retry_atom.REVERT_FLOW_FAILURES: self._storage.get_failures(),
+        }
+        return self._retry_executor.revert_retry(
+            retry, self._get_retry_args(retry, addons=arg_addons, revert=True)
+        )
+
+    def on_failure(self, retry, atom, last_failure):
+        self._storage.save_retry_failure(retry.name, atom.name, last_failure)
+        arguments = self._get_retry_args(retry)
+        return retry.on_failure(**arguments)
+#    Copyright (C) 2012 Yahoo! Inc. All Rights Reserved.
+#
+#    Licensed under the Apache License, Version 2.0 (the "License"); you may
+#    not use this file except in compliance with the License. You may obtain
+#    a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+#    Unless required by applicable law or agreed to in writing, software
+#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+#    License for the specific language governing permissions and limitations
+#    under the License.
+
+import collections
+import contextlib
+import itertools
+import threading
+
+from automaton import runners
+from concurrent import futures
+import fasteners
+import functools
+import networkx as nx
+from oslo_utils import excutils
+from oslo_utils import strutils
+from oslo_utils import timeutils
+
+from taskflow.engines.action_engine import builder
+from taskflow.engines.action_engine import compiler
+from taskflow.engines.action_engine import executor
+from taskflow.engines.action_engine import runtime
+from taskflow.engines import base
+from taskflow import exceptions as exc
+from taskflow import logging
+from taskflow import states
+from taskflow import storage
+from taskflow.types import failure
+from taskflow.utils import misc
+
+LOG = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _start_stop(task_executor, retry_executor):
+    # A teenie helper context manager to safely start/stop engine executors...
+    task_executor.start()
+    try:
+        retry_executor.start()
+        try:
+            yield (task_executor, retry_executor)
+        finally:
+            retry_executor.stop()
+    finally:
+        task_executor.stop()
+
+
+def _pre_check(
+    check_compiled=True, check_storage_ensured=True, check_validated=True
+):
+    """Engine state precondition checking decorator."""
+
+    def decorator(meth):
+        do_what = meth.__name__
+
+        @functools.wraps(meth)
+        def wrapper(self, *args, **kwargs):
+            if check_compiled and not self._compiled:
+                raise exc.InvalidState(
+                    "Can not %s an engine which"
+                    " has not been compiled" % do_what
+                )
+            if check_storage_ensured and not self._storage_ensured:
+                raise exc.InvalidState(
+                    "Can not %s an engine"
+                    " which has not had its storage"
+                    " populated" % do_what
+                )
+            if check_validated and not self._validated:
+                raise exc.InvalidState(
+                    "Can not %s an engine which"
+                    " has not been validated" % do_what
+                )
+            return meth(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+class ActionEngine(base.Engine):
+    """Generic action-based engine.
+
+    This engine compiles the flow (and any subflows) into a compilation unit
+    which contains the full runtime definition to be executed and then uses
+    this compilation unit in combination with the executor, runtime, machine
+    builder and storage classes to attempt to run your flow (and any
+    subflows & contained atoms) to completion.
+
+    NOTE(harlowja): during this process it is permissible and valid to have a
+    task or multiple tasks in the execution graph fail (at the same time even),
+    which will cause the process of reversion or retrying to commence. See the
+    valid states in the states module to learn more about what other states
+    the tasks and flow being ran can go through.
+
+    **Engine options:**
+
+    +----------------------+-----------------------+------+------------+
+    | Name/key             | Description           | Type | Default    |
+    +======================+=======================+======+============+
+    | ``defer_reverts``    | This option lets you  | bool | ``False``  |
+    |                      | safely nest flows     |      |            |
+    |                      | with retries inside   |      |            |
+    |                      | flows without retries |      |            |
+    |                      | and it still behaves  |      |            |
+    |                      | as a user would       |      |            |
+    |                      | expect (for example   |      |            |
+    |                      | if the retry gets     |      |            |
+    |                      | exhausted it reverts  |      |            |
+    |                      | the outer flow unless |      |            |
+    |                      | the outer flow has a  |      |            |
+    |                      | has a separate retry  |      |            |
+    |                      | behavior).            |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``never_resolve``    | When true, instead    | bool | ``False``  |
+    |                      | of reverting          |      |            |
+    |                      | and trying to resolve |      |            |
+    |                      | a atom failure the    |      |            |
+    |                      | engine will skip      |      |            |
+    |                      | reverting and abort   |      |            |
+    |                      | instead of reverting  |      |            |
+    |                      | and/or retrying.      |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``inject_transient`` | When true, values     | bool | ``True``   |
+    |                      | that are local to     |      |            |
+    |                      | each atoms scope      |      |            |
+    |                      | are injected into     |      |            |
+    |                      | storage into a        |      |            |
+    |                      | transient location    |      |            |
+    |                      | (typically a local    |      |            |
+    |                      | dictionary), when     |      |            |
+    |                      | false those values    |      |            |
+    |                      | are instead persisted |      |            |
+    |                      | into atom details     |      |            |
+    |                      | (and saved in a non-  |      |            |
+    |                      | transient manner).    |      |            |
+    +----------------------+-----------------------+------+------------+
+    """
+
+    NO_RERAISING_STATES = frozenset([states.SUSPENDED, states.SUCCESS])
+    """
+    States that if the engine stops in will **not** cause any potential
+    failures to be reraised. States **not** in this list will cause any
+    failure/s that were captured (if any) to get reraised.
+    """
+
+    IGNORABLE_STATES = frozenset(
+        itertools.chain(
+            [
+                states.SCHEDULING,
+                states.WAITING,
+                states.RESUMING,
+                states.ANALYZING,
+            ],
+            builder.META_STATES,
+        )
+    )
+    """
+    Informational states this engines internal machine yields back while
+    running, not useful to have the engine record but useful to provide to
+    end-users when doing execution iterations via :py:meth:`.run_iter`.
+    """
+
+    MAX_MACHINE_STATES_RETAINED = 10
+    """
+    During :py:meth:`~.run_iter` the last X state machine transitions will
+    be recorded (typically only useful on failure).
+    """
+
+    def __init__(self, flow, flow_detail, backend, options):
+        super().__init__(flow, flow_detail, backend, options)
+        self._runtime = None
+        self._compiled = False
+        self._compilation = None
+        self._compiler = compiler.PatternCompiler(flow)
+        self._lock = threading.RLock()
+        self._storage_ensured = False
+        self._validated = False
+        # Retries are not *currently* executed out of the engines process
+        # or thread (this could change in the future if we desire it to).
+        self._retry_executor = executor.SerialRetryExecutor()
+        self._inject_transient = strutils.bool_from_string(
+            self._options.get('inject_transient', True)
+        )
+        self._gather_statistics = strutils.bool_from_string(
+            self._options.get('gather_statistics', True)
+        )
+        self._statistics = {}
+
+    @_pre_check(
+        check_compiled=True,
+        # NOTE(harlowja): We can alter the state of the
+        # flow without ensuring its storage is setup for
+        # its atoms (since this state change does not affect
+        # those units).
+        check_storage_ensured=False,
+        check_validated=False,
+    )
+    def suspend(self):
+        self._change_state(states.SUSPENDING)
+
+    @property
+    def statistics(self):
+        return self._statistics
+
+    @property
+    def compilation(self):
+        """The compilation result.
+
+        NOTE(harlowja): Only accessible after compilation has completed (None
+        will be returned when this property is accessed before compilation has
+        completed successfully).
+        """
+        if self._compiled:
+            return self._compilation
+        else:
+            return None
+
+    @misc.cachedproperty
+    def storage(self):
+        """The storage unit for this engine.
+
+        NOTE(harlowja): the atom argument lookup strategy will change for
+        this storage unit after
+        :py:func:`~taskflow.engines.base.Engine.compile` has
+        completed (since **only** after compilation is the actual structure
+        known). Before :py:func:`~taskflow.engines.base.Engine.compile`
+        has completed the atom argument lookup strategy lookup will be
+        restricted to injected arguments **only** (this will **not** reflect
+        the actual runtime lookup strategy, which typically will be, but is
+        not always different).
+        """
+
+        def _scope_fetcher(atom_name):
+            if self._compiled:
+                return self._runtime.fetch_scopes_for(atom_name)
+            else:
+                return None
+
+        return storage.Storage(
+            self._flow_detail,
+            backend=self._backend,
+            scope_fetcher=_scope_fetcher,
+        )
+
+    def run(self, timeout=None):
+        """Runs the engine (or die trying).
+
+        :param timeout: timeout to wait for any atoms to complete (this timeout
+            will be used during the waiting period that occurs when
+            unfinished atoms are being waited on).
+        """
+        with fasteners.try_lock(self._lock) as was_locked:
+            if not was_locked:
+                raise exc.ExecutionFailure(
+                    "Engine currently locked, please try again later"
+                )
+            for _state in self.run_iter(timeout=timeout):
+                pass
+
+    def run_iter(self, timeout=None):
+        """Runs the engine using iteration (or die trying).
+
+        :param timeout: timeout to wait for any atoms to complete (this timeout
+            will be used during the waiting period that occurs after the
+            waiting state is yielded when unfinished atoms are being waited
+            on).
+
+        Instead of running to completion in a blocking manner, this will
+        return a generator which will yield back the various states that the
+        engine is going through (and can be used to run multiple engines at
+        once using a generator per engine). The iterator returned also
+        responds to the ``send()`` method from :pep:`0342` and will attempt to
+        suspend itself if a truthy value is sent in (the suspend may be
+        delayed until all active atoms have finished).
+
+        NOTE(harlowja): using the ``run_iter`` method will **not** retain the
+        engine lock while executing so the user should ensure that there is
+        only one entity using a returned engine iterator (one per engine) at a
+        given time.
+        """
+        self.compile()
+        self.prepare()
+        self.validate()
+        # Keep track of the last X state changes, which if a failure happens
+        # are quite useful to log (and the performance of tracking this
+        # should be negligible).
+        last_transitions = collections.deque(
+            maxlen=max(1, self.MAX_MACHINE_STATES_RETAINED)
+        )
+        with _start_stop(self._task_executor, self._retry_executor):
+            self._change_state(states.RUNNING)
+            if self._gather_statistics:
+                self._statistics.clear()
+                w = timeutils.StopWatch()
+                w.start()
+            else:
+                w = None
+            try:
+                closed = False
+                machine, memory = self._runtime.builder.build(
+                    self._statistics,
+                    timeout=timeout,
+                    gather_statistics=self._gather_statistics,
+                )
+                r = runners.FiniteRunner(machine)
+                for transition in r.run_iter(builder.START):
+                    last_transitions.append(transition)
+                    _prior_state, new_state = transition
+                    # NOTE(harlowja): skip over meta-states
+                    if new_state in builder.META_STATES:
+                        continue
+                    if new_state == states.FAILURE:
+                        failure.Failure.reraise_if_any(memory.failures)
+                    if closed:
+                        continue
+                    try:
+                        try_suspend = yield new_state
+                    except GeneratorExit:
+                        # The generator was closed, attempt to suspend and
+                        # continue looping until we have cleanly closed up
+                        # shop...
+                        closed = True
+                        self.suspend()
+                    except Exception:
+                        # Capture the failure, and ensure that the
+                        # machine will notice that something externally
+                        # has sent an exception in and that it should
+                        # finish up and reraise.
+                        memory.failures.append(failure.Failure())
+                        closed = True
+                    else:
+                        if try_suspend:
+                            self.suspend()
+            except Exception:
+                with excutils.save_and_reraise_exception():
+                    LOG.exception(
+                        "Engine execution has failed, something"
+                        " bad must have happened (last"
+                        " %s machine transitions were %s)",
+                        last_transitions.maxlen,
+                        list(last_transitions),
+                    )
+                    self._change_state(states.FAILURE)
+            else:
+                if last_transitions:
+                    _prior_state, new_state = last_transitions[-1]
+                    if new_state not in self.IGNORABLE_STATES:
+                        self._change_state(new_state)
+                        if new_state not in self.NO_RERAISING_STATES:
+                            e_failures = self.storage.get_execute_failures()
+                            r_failures = self.storage.get_revert_failures()
+                            er_failures = itertools.chain(
+                                e_failures.values(), r_failures.values()
+                            )
+                            failure.Failure.reraise_if_any(er_failures)
+            finally:
+                if w is not None:
+                    w.stop()
+                    self._statistics['active_for'] = w.elapsed()
+
+    @staticmethod
+    def _check_compilation(compilation):
+        """Performs post compilation validation/checks."""
+        seen = set()
+        dups = set()
+        execution_graph = compilation.execution_graph
+        for node, node_attrs in execution_graph.nodes(data=True):
+            if node_attrs['kind'] in compiler.ATOMS:
+                atom_name = node.name
+                if atom_name in seen:
+                    dups.add(atom_name)
+                else:
+                    seen.add(atom_name)
+        if dups:
+            raise exc.Duplicate(
+                "Atoms with duplicate names found: %s" % (sorted(dups))
+            )
+        return compilation
+
+    def _change_state(self, state):
+        moved, old_state = self.storage.change_flow_state(state)
+        if moved:
+            details = {
+                'engine': self,
+                'flow_name': self.storage.flow_name,
+                'flow_uuid': self.storage.flow_uuid,
+                'old_state': old_state,
+            }
+            self.notifier.notify(state, details)
+
+    def _ensure_storage(self):
+        """Ensure all contained atoms exist in the storage unit."""
+        self.storage.ensure_atoms(self._runtime.iterate_nodes(compiler.ATOMS))
+        for atom in self._runtime.iterate_nodes(compiler.ATOMS):
+            if atom.inject:
+                self.storage.inject_atom_args(
+                    atom.name, atom.inject, transient=self._inject_transient
+                )
+
+    @fasteners.locked
+    @_pre_check(check_validated=False)
+    def validate(self):
+        # At this point we can check to ensure all dependencies are either
+        # flow/task provided or storage provided, if there are still missing
+        # dependencies then this flow will fail at runtime (which we can avoid
+        # by failing at validation time).
+        if LOG.isEnabledFor(logging.TRACE):
+            execution_graph = self._compilation.execution_graph
+            LOG.trace(
+                "Validating scoping and argument visibility for"
+                " execution graph with %s nodes and %s edges with"
+                " density %0.3f",
+                execution_graph.number_of_nodes(),
+                execution_graph.number_of_edges(),
+                nx.density(execution_graph),
+            )
+        missing = set()
+        # Attempt to retain a chain of what was missing (so that the final
+        # raised exception for the flow has the nodes that had missing
+        # dependencies).
+        last_cause = None
+        last_node = None
+        missing_nodes = 0
+        for atom in self._runtime.iterate_nodes(compiler.ATOMS):
+            exec_missing = self.storage.fetch_unsatisfied_args(
+                atom.name, atom.rebind, optional_args=atom.optional
+            )
+            revert_missing = self.storage.fetch_unsatisfied_args(
+                atom.name,
+                atom.revert_rebind,
+                optional_args=atom.revert_optional,
+            )
+            atom_missing = (
+                ('execute', exec_missing),
+                ('revert', revert_missing),
+            )
+            for method, method_missing in atom_missing:
+                if method_missing:
+                    cause = exc.MissingDependencies(
+                        atom,
+                        sorted(method_missing),
+                        cause=last_cause,
+                        method=method,
+                    )
+                    last_cause = cause
+                    last_node = atom
+                    missing_nodes += 1
+                    missing.update(method_missing)
+        if missing:
+            # For when a task is provided (instead of a flow) and that
+            # task is the only item in the graph and its missing deps, avoid
+            # re-wrapping it in yet another exception...
+            if missing_nodes == 1 and last_node is self._flow:
+                raise last_cause
+            else:
+                raise exc.MissingDependencies(
+                    self._flow, sorted(missing), cause=last_cause
+                )
+        self._validated = True
+
+    @fasteners.locked
+    @_pre_check(check_storage_ensured=False, check_validated=False)
+    def prepare(self):
+        if not self._storage_ensured:
+            # Set our own state to resuming -> (ensure atoms exist
+            # in storage) -> suspended in the storage unit and notify any
+            # attached listeners of these changes.
+            self._change_state(states.RESUMING)
+            self._ensure_storage()
+            self._change_state(states.SUSPENDED)
+            self._storage_ensured = True
+        # Reset everything back to pending (if we were previously reverted).
+        if self.storage.get_flow_state() == states.REVERTED:
+            self.reset()
+
+    @fasteners.locked
+    @_pre_check(check_validated=False)
+    def reset(self):
+        # This transitions *all* contained atoms back into the PENDING state
+        # with an intention to EXECUTE (or dies trying to do that) and then
+        # changes the state of the flow to PENDING so that it can then run...
+        self._runtime.reset_all()
+        self._change_state(states.PENDING)
+
+    @fasteners.locked
+    def compile(self):
+        if self._compiled:
+            return
+        self._compilation = self._check_compilation(self._compiler.compile())
+        self._runtime = runtime.Runtime(
+            self._compilation,
+            self.storage,
+            self.atom_notifier,
+            self._task_executor,
+            self._retry_executor,
+            options=self._options,
+        )
+        self._runtime.compile()
+        self._compiled = True
+
+
+class SerialActionEngine(ActionEngine):
+    """Engine that runs tasks in serial manner."""
+
+    def __init__(self, flow, flow_detail, backend, options):
+        super().__init__(flow, flow_detail, backend, options)
+        self._task_executor = executor.SerialTaskExecutor()
+
+
+class _ExecutorTypeMatch(
+    collections.namedtuple('_ExecutorTypeMatch', ['types', 'executor_cls'])
+):
+    def matches(self, executor):
+        return isinstance(executor, self.types)
+
+
+class _ExecutorTextMatch(
+    collections.namedtuple('_ExecutorTextMatch', ['strings', 'executor_cls'])
+):
+    def matches(self, text):
+        return text.lower() in self.strings
+
+
+class ParallelActionEngine(ActionEngine):
+    """Engine that runs tasks in parallel manner.
+
+    **Additional engine options:**
+
+    * ``executor``: a object that implements a :pep:`3148` compatible executor
+      interface; it will be used for scheduling tasks. The following type are
+      applicable (other unknown types passed will cause a type error to be
+      raised).
+
+    =========================  ==============================================
+    Type provided              Executor used
+    =========================  ==============================================
+    |cft|.ThreadPoolExecutor   :class:`~.executor.ParallelThreadTaskExecutor`
+    |cfp|.ProcessPoolExecutor  :class:`~.|pe|.ParallelProcessTaskExecutor`
+    |cf|._base.Executor        :class:`~.executor.ParallelThreadTaskExecutor`
+    =========================  ==============================================
+
+    * ``executor``: a string that will be used to select a :pep:`3148`
+      compatible executor; it will be used for scheduling tasks. The following
+      string are applicable (other unknown strings passed will cause a value
+      error to be raised).
+
+    ===========================  ==============================================
+    String (case insensitive)    Executor used
+    ===========================  ==============================================
+    ``process``                  :class:`~.|pe|.ParallelProcessTaskExecutor`
+    ``processes``                :class:`~.|pe|.ParallelProcessTaskExecutor`
+    ``thread``                   :class:`~.executor.ParallelThreadTaskExecutor`
+    ``threaded``                 :class:`~.executor.ParallelThreadTaskExecutor`
+    ``threads``                  :class:`~.executor.ParallelThreadTaskExecutor`
+    ``greenthread``              :class:`~.executor.ParallelThreadTaskExecutor`
+                                  (greened version)
+    ``greedthreaded``            :class:`~.executor.ParallelThreadTaskExecutor`
+                                  (greened version)
+    ``greenthreads``             :class:`~.executor.ParallelThreadTaskExecutor`
+                                  (greened version)
+    ===========================  ==============================================
+
+    * ``max_workers``: a integer that will affect the number of parallel
+      workers that are used to dispatch tasks into (this number is bounded
+      by the maximum parallelization your workflow can support).
+
+    * ``wait_timeout``: a float (in seconds) that will affect the
+      parallel process task executor (and therefore is **only** applicable
+      when the executor provided above is of the process variant). This
+      number affects how much time the process task executor waits for
+      messages from child processes (typically indicating they have
+      finished or failed). A lower number will have high granularity but
+      *currently* involves more polling while a higher number will involve
+      less polling but a slower time for an engine to notice a task has
+      completed.
+
+    .. |cfp| replace:: concurrent.futures.process
+    .. |cft| replace:: concurrent.futures.thread
+    .. |cf| replace:: concurrent.futures
+    """
+
+    # One of these types should match when a object (non-string) is provided
+    # for the 'executor' option.
+    #
+    # NOTE(harlowja): the reason we use the library/built-in futures is to
+    # allow for instances of that to be detected and handled correctly, instead
+    # of forcing everyone to use our derivatives (futurist or other)...
+    _executor_cls_matchers = [
+        _ExecutorTypeMatch(
+            (futures.ThreadPoolExecutor,), executor.ParallelThreadTaskExecutor
+        ),
+        _ExecutorTypeMatch(
+            (futures.Executor,), executor.ParallelThreadTaskExecutor
+        ),
+    ]
+
+    # One of these should match when a string/text is provided for the
+    # 'executor' option (a mixed case equivalent is allowed since the match
+    # will be lower-cased before checking).
+    _executor_str_matchers = [
+        _ExecutorTextMatch(
+            frozenset(['thread', 'threads', 'threaded']),
+            executor.ParallelThreadTaskExecutor,
+        ),
+        _ExecutorTextMatch(
+            frozenset(['greenthread', 'greenthreads', 'greenthreaded']),
+            executor.ParallelGreenThreadTaskExecutor,
+        ),
+    ]
+
+    # Used when no executor is provided (either a string or object)...
+    _default_executor_cls = executor.ParallelThreadTaskExecutor
+
+    def __init__(self, flow, flow_detail, backend, options):
+        super().__init__(flow, flow_detail, backend, options)
+        # This ensures that any provided executor will be validated before
+        # we get to far in the compilation/execution pipeline...
+        self._task_executor = self._fetch_task_executor(self._options)
+
+    @classmethod
+    def _fetch_task_executor(cls, options):
+        kwargs = {}
+        executor_cls = cls._default_executor_cls
+        # Match the desired executor to a class that will work with it...
+        desired_executor = options.get('executor')
+        if isinstance(desired_executor, str):
+            matched_executor_cls = None
+            for m in cls._executor_str_matchers:
+                if m.matches(desired_executor):
+                    matched_executor_cls = m.executor_cls
+                    break
+            if matched_executor_cls is None:
+                expected = set()
+                for m in cls._executor_str_matchers:
+                    expected.update(m.strings)
+                raise ValueError(
+                    "Unknown executor string '%s' expected"
+                    " one of %s (or mixed case equivalent)"
+                    % (desired_executor, list(expected))
+                )
+            else:
+                executor_cls = matched_executor_cls
+        elif desired_executor is not None:
+            matched_executor_cls = None
+            for m in cls._executor_cls_matchers:
+                if m.matches(desired_executor):
+                    matched_executor_cls = m.executor_cls
+                    break
+            if matched_executor_cls is None:
+                expected = set()
+                for m in cls._executor_cls_matchers:
+                    expected.update(m.types)
+                raise TypeError(
+                    "Unknown executor '%s' (%s) expected an"
+                    " instance of %s"
+                    % (
+                        desired_executor,
+                        type(desired_executor),
+                        list(expected),
+                    )
+                )
+            else:
+                executor_cls = matched_executor_cls
+                kwargs['executor'] = desired_executor
+        try:
+            for k, value_converter in executor_cls.constructor_options:
+                try:
+                    kwargs[k] = value_converter(options[k])
+                except KeyError:
+                    pass
+        except AttributeError:
+            pass
+        return executor_cls(**kwargs)
+[?2004hroot@cbeaf5b2f214:/app# grep -RnE 'RetryAction\(|on_failure\(|RetryExecutor\(' taskflow/engines; grep -A15 'class ExecutionFailure' taskflow/exceptions.py; grep -n 'requires-python' pyproject.toml
+[?2004ltaskflow/engines/action_engine/completer.py:191:            strategy = handler.on_failure(retry, atom, failure)
+taskflow/engines/action_engine/actions/retry.py:21:class RetryAction(base.Action):
+taskflow/engines/action_engine/actions/retry.py:101:    def on_failure(self, retry, atom, last_failure):
+taskflow/engines/action_engine/actions/retry.py:104:        return retry.on_failure(**arguments)
+taskflow/engines/action_engine/runtime.py:204:        return ra.RetryAction(
+taskflow/engines/action_engine/engine.py:191:        self._retry_executor = executor.SerialRetryExecutor()
+class ExecutionFailure(TaskFlowException):
+    """Errors related to engine execution."""
+
+
+class RequestTimeout(ExecutionFailure):
+    """Raised when a worker request was not finished within allotted time."""
+
+
+class InvalidState(ExecutionFailure):
+    """Raised when a invalid state transition is attempted while executing."""
+
+
+# Other errors that do not fit the above categories (at the current time).
+
+
+class DependencyFailure(TaskFlowException):
+14:requires-python = ">=3.11"
+[?2004hroot@cbeaf5b2f214:/app# sed -n '155,380p' taskflow/engines/action_engine/engine.py
+[?2004l    """
+
+    IGNORABLE_STATES = frozenset(
+        itertools.chain(
+            [
+                states.SCHEDULING,
+                states.WAITING,
+                states.RESUMING,
+                states.ANALYZING,
+            ],
+            builder.META_STATES,
+        )
+    )
+    """
+    Informational states this engines internal machine yields back while
+    running, not useful to have the engine record but useful to provide to
+    end-users when doing execution iterations via :py:meth:`.run_iter`.
+    """
+
+    MAX_MACHINE_STATES_RETAINED = 10
+    """
+    During :py:meth:`~.run_iter` the last X state machine transitions will
+    be recorded (typically only useful on failure).
+    """
+
+    def __init__(self, flow, flow_detail, backend, options):
+        super().__init__(flow, flow_detail, backend, options)
+        self._runtime = None
+        self._compiled = False
+        self._compilation = None
+        self._compiler = compiler.PatternCompiler(flow)
+        self._lock = threading.RLock()
+        self._storage_ensured = False
+        self._validated = False
+        # Retries are not *currently* executed out of the engines process
+        # or thread (this could change in the future if we desire it to).
+        self._retry_executor = executor.SerialRetryExecutor()
+        self._inject_transient = strutils.bool_from_string(
+            self._options.get('inject_transient', True)
+        )
+        self._gather_statistics = strutils.bool_from_string(
+            self._options.get('gather_statistics', True)
+        )
+        self._statistics = {}
+
+    @_pre_check(
+        check_compiled=True,
+        # NOTE(harlowja): We can alter the state of the
+        # flow without ensuring its storage is setup for
+        # its atoms (since this state change does not affect
+        # those units).
+        check_storage_ensured=False,
+        check_validated=False,
+    )
+    def suspend(self):
+        self._change_state(states.SUSPENDING)
+
+    @property
+    def statistics(self):
+        return self._statistics
+
+    @property
+    def compilation(self):
+        """The compilation result.
+
+        NOTE(harlowja): Only accessible after compilation has completed (None
+        will be returned when this property is accessed before compilation has
+        completed successfully).
+        """
+        if self._compiled:
+            return self._compilation
+        else:
+            return None
+
+    @misc.cachedproperty
+    def storage(self):
+        """The storage unit for this engine.
+
+        NOTE(harlowja): the atom argument lookup strategy will change for
+        this storage unit after
+        :py:func:`~taskflow.engines.base.Engine.compile` has
+        completed (since **only** after compilation is the actual structure
+        known). Before :py:func:`~taskflow.engines.base.Engine.compile`
+        has completed the atom argument lookup strategy lookup will be
+        restricted to injected arguments **only** (this will **not** reflect
+        the actual runtime lookup strategy, which typically will be, but is
+        not always different).
+        """
+
+        def _scope_fetcher(atom_name):
+            if self._compiled:
+                return self._runtime.fetch_scopes_for(atom_name)
+            else:
+                return None
+
+        return storage.Storage(
+            self._flow_detail,
+            backend=self._backend,
+            scope_fetcher=_scope_fetcher,
+        )
+
+    def run(self, timeout=None):
+        """Runs the engine (or die trying).
+
+        :param timeout: timeout to wait for any atoms to complete (this timeout
+            will be used during the waiting period that occurs when
+            unfinished atoms are being waited on).
+        """
+        with fasteners.try_lock(self._lock) as was_locked:
+            if not was_locked:
+                raise exc.ExecutionFailure(
+                    "Engine currently locked, please try again later"
+                )
+            for _state in self.run_iter(timeout=timeout):
+                pass
+
+    def run_iter(self, timeout=None):
+        """Runs the engine using iteration (or die trying).
+
+        :param timeout: timeout to wait for any atoms to complete (this timeout
+            will be used during the waiting period that occurs after the
+            waiting state is yielded when unfinished atoms are being waited
+            on).
+
+        Instead of running to completion in a blocking manner, this will
+        return a generator which will yield back the various states that the
+        engine is going through (and can be used to run multiple engines at
+        once using a generator per engine). The iterator returned also
+        responds to the ``send()`` method from :pep:`0342` and will attempt to
+        suspend itself if a truthy value is sent in (the suspend may be
+        delayed until all active atoms have finished).
+
+        NOTE(harlowja): using the ``run_iter`` method will **not** retain the
+        engine lock while executing so the user should ensure that there is
+        only one entity using a returned engine iterator (one per engine) at a
+        given time.
+        """
+        self.compile()
+        self.prepare()
+        self.validate()
+        # Keep track of the last X state changes, which if a failure happens
+        # are quite useful to log (and the performance of tracking this
+        # should be negligible).
+        last_transitions = collections.deque(
+            maxlen=max(1, self.MAX_MACHINE_STATES_RETAINED)
+        )
+        with _start_stop(self._task_executor, self._retry_executor):
+            self._change_state(states.RUNNING)
+            if self._gather_statistics:
+                self._statistics.clear()
+                w = timeutils.StopWatch()
+                w.start()
+            else:
+                w = None
+            try:
+                closed = False
+                machine, memory = self._runtime.builder.build(
+                    self._statistics,
+                    timeout=timeout,
+                    gather_statistics=self._gather_statistics,
+                )
+                r = runners.FiniteRunner(machine)
+                for transition in r.run_iter(builder.START):
+                    last_transitions.append(transition)
+                    _prior_state, new_state = transition
+                    # NOTE(harlowja): skip over meta-states
+                    if new_state in builder.META_STATES:
+                        continue
+                    if new_state == states.FAILURE:
+                        failure.Failure.reraise_if_any(memory.failures)
+                    if closed:
+                        continue
+                    try:
+                        try_suspend = yield new_state
+                    except GeneratorExit:
+                        # The generator was closed, attempt to suspend and
+                        # continue looping until we have cleanly closed up
+                        # shop...
+                        closed = True
+                        self.suspend()
+                    except Exception:
+                        # Capture the failure, and ensure that the
+                        # machine will notice that something externally
+                        # has sent an exception in and that it should
+                        # finish up and reraise.
+                        memory.failures.append(failure.Failure())
+                        closed = True
+                    else:
+                        if try_suspend:
+                            self.suspend()
+            except Exception:
+                with excutils.save_and_reraise_exception():
+                    LOG.exception(
+                        "Engine execution has failed, something"
+                        " bad must have happened (last"
+                        " %s machine transitions were %s)",
+                        last_transitions.maxlen,
+                        list(last_transitions),
+                    )
+                    self._change_state(states.FAILURE)
+            else:
+                if last_transitions:
+                    _prior_state, new_state = last_transitions[-1]
+                    if new_state not in self.IGNORABLE_STATES:
+                        self._change_state(new_state)
+                        if new_state not in self.NO_RERAISING_STATES:
+                            e_failures = self.storage.get_execute_failures()
+                            r_failures = self.storage.get_revert_failures()
+                            er_failures = itertools.chain(
+                                e_failures.values(), r_failures.values()
+                            )
+                            failure.Failure.reraise_if_any(er_failures)
+            finally:
+                if w is not None:
+                    w.stop()
+                    self._statistics['active_for'] = w.elapsed()
+
+    @staticmethod
+    def _check_compilation(compilation):
+        """Performs post compilation validation/checks."""
+        seen = set()
+        dups = set()
+        execution_graph = compilation.execution_graph
+        for node, node_attrs in execution_graph.nodes(data=True):
+            if node_attrs['kind'] in compiler.ATOMS:
+                atom_name = node.name
+[?2004hroot@cbeaf5b2f214:/app# grep -nE 'Runtime\(|_change_state|finally|run_iter' taskflow/engines/action_engine/engine.py; sed -n '35,85p;192,215p' taskflow/engines/action_engine/runtime.py; grep -A70 'class SerialRetryExecutor' taskflow/engines/action_engine/executor.py; grep -B3 -A18 'def _execute_retry' taskflow/engines/action_engine/executor.py; sed -n '175,216p' taskflow/engines/action_engine/completer.py; ls -a |grep -E 'venv|tox'
+[?2004l52:        finally:
+54:    finally:
+171:    end-users when doing execution iterations via :py:meth:`.run_iter`.
+176:    During :py:meth:`~.run_iter` the last X state machine transitions will
+210:        self._change_state(states.SUSPENDING)
+268:            for _state in self.run_iter(timeout=timeout):
+271:    def run_iter(self, timeout=None):
+287:        NOTE(harlowja): using the ``run_iter`` method will **not** retain the
+302:            self._change_state(states.RUNNING)
+317:                for transition in r.run_iter(builder.START):
+354:                    self._change_state(states.FAILURE)
+359:                        self._change_state(new_state)
+367:            finally:
+391:    def _change_state(self, state):
+479:            self._change_state(states.RESUMING)
+481:            self._change_state(states.SUSPENDED)
+494:        self._change_state(states.PENDING)
+501:        self._runtime = runtime.Runtime(
+from taskflow.flow import LINK_DECIDER, LINK_DECIDER_DEPTH  # noqa
+
+# Small helper to make the edge decider tuples more easily useable...
+_EdgeDecider = collections.namedtuple(
+    '_EdgeDecider', 'from_node,kind,decider,depth'
+)
+
+LOG = logging.getLogger(__name__)
+
+
+class Runtime:
+    """A aggregate of runtime objects, properties, ... used during execution.
+
+    This object contains various utility methods and properties that represent
+    the collection of runtime components and functionality needed for an
+    action engine to run to completion.
+    """
+
+    def __init__(
+        self,
+        compilation,
+        storage,
+        atom_notifier,
+        task_executor,
+        retry_executor,
+        options=None,
+    ):
+        self._atom_notifier = atom_notifier
+        self._task_executor = task_executor
+        self._retry_executor = retry_executor
+        self._storage = storage
+        self._compilation = compilation
+        self._atom_cache = {}
+        self._options = misc.safe_copy_dict(options)
+
+    def _walk_edge_deciders(self, graph, atom):
+        """Iterates through all nodes, deciders that alter atoms execution."""
+        # This is basically a reverse breadth first exploration, with
+        # special logic to further traverse down flow nodes as needed...
+        predecessors_iter = graph.predecessors
+        nodes = collections.deque(
+            (u_node, atom) for u_node in predecessors_iter(atom)
+        )
+        visited = set()
+        while nodes:
+            u_node, v_node = nodes.popleft()
+            u_node_kind = graph.nodes[u_node]['kind']
+            u_v_data = graph.adj[u_node][v_node]
+            try:
+                decider = u_v_data[LINK_DECIDER]
+                decider_depth = u_v_data.get(LINK_DECIDER_DEPTH)
+        return sched.Scheduler(self)
+
+    @misc.cachedproperty
+    def task_scheduler(self):
+        return sched.TaskScheduler(self)
+
+    @misc.cachedproperty
+    def retry_scheduler(self):
+        return sched.RetryScheduler(self)
+
+    @misc.cachedproperty
+    def retry_action(self):
+        return ra.RetryAction(
+            self._storage, self._atom_notifier, self._retry_executor
+        )
+
+    @misc.cachedproperty
+    def task_action(self):
+        return ta.TaskAction(
+            self._storage, self._atom_notifier, self._task_executor
+        )
+
+    def _fetch_atom_metadata_entry(self, atom_name, metadata_key):
+        return self._atom_cache[atom_name][metadata_key]
+class SerialRetryExecutor:
+    """Executes and reverts retries."""
+
+    def __init__(self):
+        self._executor = futurist.SynchronousExecutor()
+
+    def start(self):
+        """Prepare to execute retries."""
+        self._executor.restart()
+
+    def stop(self):
+        """Finalize retry executor."""
+        self._executor.shutdown()
+
+    def execute_retry(self, retry, arguments):
+        """Schedules retry execution."""
+        fut = self._executor.submit(_execute_retry, retry, arguments)
+        fut.atom = retry
+        return fut
+
+    def revert_retry(self, retry, arguments):
+        """Schedules retry reversion."""
+        fut = self._executor.submit(_revert_retry, retry, arguments)
+        fut.atom = retry
+        return fut
+
+
+class TaskExecutor(metaclass=abc.ABCMeta):
+    """Executes and reverts tasks.
+
+    This class takes task and its arguments and executes or reverts it.
+    It encapsulates knowledge on how task should be executed or reverted:
+    right now, on separate thread, on another machine, etc.
+    """
+
+    @abc.abstractmethod
+    def execute_task(self, task, task_uuid, arguments, progress_callback=None):
+        """Schedules task execution."""
+
+    @abc.abstractmethod
+    def revert_task(
+        self,
+        task,
+        task_uuid,
+        arguments,
+        result,
+        failures,
+        progress_callback=None,
+    ):
+        """Schedules task reversion."""
+
+    def start(self):
+        """Prepare to execute tasks."""
+
+    def stop(self):
+        """Finalize task executor."""
+
+
+class SerialTaskExecutor(TaskExecutor):
+    """Executes tasks one after another."""
+
+    def __init__(self):
+        self._executor = futurist.SynchronousExecutor()
+
+    def start(self):
+        self._executor.restart()
+
+    def stop(self):
+        self._executor.shutdown()
+
+    def execute_task(self, task, task_uuid, arguments, progress_callback=None):
+REVERTED = 'reverted'
+
+
+def _execute_retry(retry, arguments):
+    try:
+        result = retry.execute(**arguments)
+    except Exception:
+        result = failure.Failure()
+    return (EXECUTED, result)
+
+
+def _revert_retry(retry, arguments):
+    try:
+        result = retry.revert(**arguments)
+    except Exception:
+        result = failure.Failure()
+    return (REVERTED, result)
+
+
+def _execute_task(task, arguments, progress_callback=None):
+    with notifier.register_deregister(
+        task.notifier, ta.EVENT_UPDATE_PROGRESS, callback=progress_callback
+            return True
+
+    def complete(self, node, outcome, result):
+        """Performs post-execution completion of a node result."""
+        handler = self._runtime.fetch_action(node)
+        if outcome == ex.EXECUTED:
+            handler.complete_execution(node, result)
+        else:
+            handler.complete_reversion(node, result)
+
+    def _determine_resolution(self, atom, failure):
+        """Determines which resolution strategy to activate/apply."""
+        retry = self._runtime.find_retry(atom)
+        if retry is not None:
+            # Ask retry controller what to do in case of failure.
+            handler = self._runtime.fetch_action(retry)
+            strategy = handler.on_failure(retry, atom, failure)
+            if strategy == retry_atom.RETRY:
+                return RevertAndRetry(self._runtime, retry)
+            elif strategy == retry_atom.REVERT:
+                # Ask parent retry and figure out what to do...
+                parent_resolver = self._determine_resolution(retry, failure)
+                # In the future, this will be the only behavior. REVERT
+                # should defer to the parent retry if it exists, or use the
+                # default REVERT_ALL if it doesn't.
+                if self._defer_reverts:
+                    return parent_resolver
+                # Ok if the parent resolver says something not REVERT, and
+                # it isn't just using the undefined resolver, assume the
+                # parent knows best.
+                if parent_resolver is not self._undefined_resolver:
+                    if parent_resolver.strategy != retry_atom.REVERT:
+                        return parent_resolver
+                return Revert(self._runtime, retry)
+            elif strategy == retry_atom.REVERT_ALL:
+                return RevertAll(self._runtime)
+            else:
+                raise ValueError(
+                    "Unknown atom failure resolution"
+                    " action/strategy '%s'" % strategy
+                )
+        else:
+tox.ini
+[?2004hroot@cbeaf5b2f214:/app# sed -n '316,413p;510,555p' taskflow/engines/action_engine/engine.py; sed -n '41,92p' taskflow/engines/action_engine/runtime.py; grep -A12 -B3 'runtime.Runtime' taskflow/engines/action_engine/engine.py; head -65 taskflow/engines/action_engine/engine.py; grep -A29 'class TaskFlowException' taskflow/exceptions.py; which pytest ruff; python -c 'import futurist'
+[?2004l                r = runners.FiniteRunner(machine)
+                for transition in r.run_iter(builder.START):
+                    last_transitions.append(transition)
+                    _prior_state, new_state = transition
+                    # NOTE(harlowja): skip over meta-states
+                    if new_state in builder.META_STATES:
+                        continue
+                    if new_state == states.FAILURE:
+                        failure.Failure.reraise_if_any(memory.failures)
+                    if closed:
+                        continue
+                    try:
+                        try_suspend = yield new_state
+                    except GeneratorExit:
+                        # The generator was closed, attempt to suspend and
+                        # continue looping until we have cleanly closed up
+                        # shop...
+                        closed = True
+                        self.suspend()
+                    except Exception:
+                        # Capture the failure, and ensure that the
+                        # machine will notice that something externally
+                        # has sent an exception in and that it should
+                        # finish up and reraise.
+                        memory.failures.append(failure.Failure())
+                        closed = True
+                    else:
+                        if try_suspend:
+                            self.suspend()
+            except Exception:
+                with excutils.save_and_reraise_exception():
+                    LOG.exception(
+                        "Engine execution has failed, something"
+                        " bad must have happened (last"
+                        " %s machine transitions were %s)",
+                        last_transitions.maxlen,
+                        list(last_transitions),
+                    )
+                    self._change_state(states.FAILURE)
+            else:
+                if last_transitions:
+                    _prior_state, new_state = last_transitions[-1]
+                    if new_state not in self.IGNORABLE_STATES:
+                        self._change_state(new_state)
+                        if new_state not in self.NO_RERAISING_STATES:
+                            e_failures = self.storage.get_execute_failures()
+                            r_failures = self.storage.get_revert_failures()
+                            er_failures = itertools.chain(
+                                e_failures.values(), r_failures.values()
+                            )
+                            failure.Failure.reraise_if_any(er_failures)
+            finally:
+                if w is not None:
+                    w.stop()
+                    self._statistics['active_for'] = w.elapsed()
+
+    @staticmethod
+    def _check_compilation(compilation):
+        """Performs post compilation validation/checks."""
+        seen = set()
+        dups = set()
+        execution_graph = compilation.execution_graph
+        for node, node_attrs in execution_graph.nodes(data=True):
+            if node_attrs['kind'] in compiler.ATOMS:
+                atom_name = node.name
+                if atom_name in seen:
+                    dups.add(atom_name)
+                else:
+                    seen.add(atom_name)
+        if dups:
+            raise exc.Duplicate(
+                "Atoms with duplicate names found: %s" % (sorted(dups))
+            )
+        return compilation
+
+    def _change_state(self, state):
+        moved, old_state = self.storage.change_flow_state(state)
+        if moved:
+            details = {
+                'engine': self,
+                'flow_name': self.storage.flow_name,
+                'flow_uuid': self.storage.flow_uuid,
+                'old_state': old_state,
+            }
+            self.notifier.notify(state, details)
+
+    def _ensure_storage(self):
+        """Ensure all contained atoms exist in the storage unit."""
+        self.storage.ensure_atoms(self._runtime.iterate_nodes(compiler.ATOMS))
+        for atom in self._runtime.iterate_nodes(compiler.ATOMS):
+            if atom.inject:
+                self.storage.inject_atom_args(
+                    atom.name, atom.inject, transient=self._inject_transient
+                )
+
+    @fasteners.locked
+    @_pre_check(check_validated=False)
+    def validate(self):
+        self._compiled = True
+
+
+class SerialActionEngine(ActionEngine):
+    """Engine that runs tasks in serial manner."""
+
+    def __init__(self, flow, flow_detail, backend, options):
+        super().__init__(flow, flow_detail, backend, options)
+        self._task_executor = executor.SerialTaskExecutor()
+
+
+class _ExecutorTypeMatch(
+    collections.namedtuple('_ExecutorTypeMatch', ['types', 'executor_cls'])
+):
+    def matches(self, executor):
+        return isinstance(executor, self.types)
+
+
+class _ExecutorTextMatch(
+    collections.namedtuple('_ExecutorTextMatch', ['strings', 'executor_cls'])
+):
+    def matches(self, text):
+        return text.lower() in self.strings
+
+
+class ParallelActionEngine(ActionEngine):
+    """Engine that runs tasks in parallel manner.
+
+    **Additional engine options:**
+
+    * ``executor``: a object that implements a :pep:`3148` compatible executor
+      interface; it will be used for scheduling tasks. The following type are
+      applicable (other unknown types passed will cause a type error to be
+      raised).
+
+    =========================  ==============================================
+    Type provided              Executor used
+    =========================  ==============================================
+    |cft|.ThreadPoolExecutor   :class:`~.executor.ParallelThreadTaskExecutor`
+    |cfp|.ProcessPoolExecutor  :class:`~.|pe|.ParallelProcessTaskExecutor`
+    |cf|._base.Executor        :class:`~.executor.ParallelThreadTaskExecutor`
+    =========================  ==============================================
+
+    * ``executor``: a string that will be used to select a :pep:`3148`
+      compatible executor; it will be used for scheduling tasks. The following
+      string are applicable (other unknown strings passed will cause a value
+
+LOG = logging.getLogger(__name__)
+
+
+class Runtime:
+    """A aggregate of runtime objects, properties, ... used during execution.
+
+    This object contains various utility methods and properties that represent
+    the collection of runtime components and functionality needed for an
+    action engine to run to completion.
+    """
+
+    def __init__(
+        self,
+        compilation,
+        storage,
+        atom_notifier,
+        task_executor,
+        retry_executor,
+        options=None,
+    ):
+        self._atom_notifier = atom_notifier
+        self._task_executor = task_executor
+        self._retry_executor = retry_executor
+        self._storage = storage
+        self._compilation = compilation
+        self._atom_cache = {}
+        self._options = misc.safe_copy_dict(options)
+
+    def _walk_edge_deciders(self, graph, atom):
+        """Iterates through all nodes, deciders that alter atoms execution."""
+        # This is basically a reverse breadth first exploration, with
+        # special logic to further traverse down flow nodes as needed...
+        predecessors_iter = graph.predecessors
+        nodes = collections.deque(
+            (u_node, atom) for u_node in predecessors_iter(atom)
+        )
+        visited = set()
+        while nodes:
+            u_node, v_node = nodes.popleft()
+            u_node_kind = graph.nodes[u_node]['kind']
+            u_v_data = graph.adj[u_node][v_node]
+            try:
+                decider = u_v_data[LINK_DECIDER]
+                decider_depth = u_v_data.get(LINK_DECIDER_DEPTH)
+                if decider_depth is None:
+                    decider_depth = de.Depth.ALL
+                yield _EdgeDecider(u_node, u_node_kind, decider, decider_depth)
+            except KeyError:
+                pass
+            if u_node_kind == com.FLOW and u_node not in visited:
+                # Avoid re-exploring the same flow if we get to this same
+        if self._compiled:
+            return
+        self._compilation = self._check_compilation(self._compiler.compile())
+        self._runtime = runtime.Runtime(
+            self._compilation,
+            self.storage,
+            self.atom_notifier,
+            self._task_executor,
+            self._retry_executor,
+            options=self._options,
+        )
+        self._runtime.compile()
+        self._compiled = True
+
+
+class SerialActionEngine(ActionEngine):
+#    Copyright (C) 2012 Yahoo! Inc. All Rights Reserved.
+#
+#    Licensed under the Apache License, Version 2.0 (the "License"); you may
+#    not use this file except in compliance with the License. You may obtain
+#    a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+#    Unless required by applicable law or agreed to in writing, software
+#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+#    License for the specific language governing permissions and limitations
+#    under the License.
+
+import collections
+import contextlib
+import itertools
+import threading
+
+from automaton import runners
+from concurrent import futures
+import fasteners
+import functools
+import networkx as nx
+from oslo_utils import excutils
+from oslo_utils import strutils
+from oslo_utils import timeutils
+
+from taskflow.engines.action_engine import builder
+from taskflow.engines.action_engine import compiler
+from taskflow.engines.action_engine import executor
+from taskflow.engines.action_engine import runtime
+from taskflow.engines import base
+from taskflow import exceptions as exc
+from taskflow import logging
+from taskflow import states
+from taskflow import storage
+from taskflow.types import failure
+from taskflow.utils import misc
+
+LOG = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _start_stop(task_executor, retry_executor):
+    # A teenie helper context manager to safely start/stop engine executors...
+    task_executor.start()
+    try:
+        retry_executor.start()
+        try:
+            yield (task_executor, retry_executor)
+        finally:
+            retry_executor.stop()
+    finally:
+        task_executor.stop()
+
+
+def _pre_check(
+    check_compiled=True, check_storage_ensured=True, check_validated=True
+):
+    """Engine state precondition checking decorator."""
+
+    def decorator(meth):
+        do_what = meth.__name__
+
+class TaskFlowException(Exception):
+    """Base class for *most* exceptions emitted from this library.
+
+    NOTE(harlowja): in later versions of python we can likely remove the need
+    to have a ``cause`` here as PY3+ have implemented :pep:`3134` which
+    handles chaining in a much more elegant manner.
+
+    :param message: the exception message, typically some string that is
+                    useful for consumers to view when debugging or analyzing
+                    failures.
+    :param cause: the cause of the exception being raised, when provided this
+                  should itself be an exception instance, this is useful for
+                  creating a chain of exceptions for versions of python where
+                  this is not yet implemented/supported natively.
+    """
+
+    def __init__(self, message, cause=None):
+        super().__init__(message)
+        self._cause = cause
+
+    @property
+    def cause(self):
+        return self._cause
+
+    def __str__(self):
+        return self.pformat()
+
+    def _get_message(self):
+        # We must *not* call into the __str__ method as that will reactivate
+        # the pformat method, which will end up badly (and doesn't look
+/usr/local/bin/pytest
+/usr/local/lib/python3.12/site-packages/futurist/_utils.py:34: EventletDeprecationWarning: 
+Eventlet is deprecated. It is currently being maintained in bugfix mode, and
+we strongly recommend against using it for new projects.
+
+If you are already using Eventlet, we recommend migrating to a different
+framework.  For more detail see
+https://eventlet.readthedocs.io/en/latest/asyncio/migration.html
+
+  import eventlet as _eventlet  # noqa
+[?2004hroot@cbeaf5b2f214:/app# cat > taskflow/types/quota.py <<'PY'
+[?2004l[?2004h> """Shared retry allowances and windowed pool capacity."""
+[?2004l  [?2004h> 
+[?2004l[?2004h> from collections.abc import Mapping
+[?2004l[?2004h> from dataclasses import dataclass, replace
+[?2004l[?2004h> import enum
+[?2004l[?2004h> import functools
+[?2004ln p[?2004h> import hashlib
+[?2004l:
+     [?2004h> import json
+[?2004l[?2004h> import math
+[?2004l[?2004h> import threading
+[?2004l[?2004h> 
+[?2004l[?2004h> from taskflow import exceptions
+[?2004l[?2004h> 
+[?2004l[?2004h> __all__ = ('QuotaPool', 'QuotaStage', 'QuotaView', 'RetryQuota')
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class QuotaStage(str, enum.Enum):
+[?2004l[?2004h>     WAITING = 'waiting'
+[?2004l[?2004h>     RUNNING = 'running'
+[?2004l[?2004h>     CLEARED = 'cleared'
+[?2004l[?2004h>     EXHAUSTED = 'exhausted'
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _integer(value, minimum):
+[?2004l[?2004h>     return (isinstance(value, int) and not isinstance(value, bool)
+[?2004l[?2004h>             and value >= minimum)
+[?2004l[?2004h> 
+[?2004l [?2004h> 
+[?2004l[?2004h> def _number(value):
+[?2004l[?2004h>     return isinstance(value, (int, float)) and not isinstance(value, bool)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> @dataclass(frozen=True, init=False, slots=True)
+[?2004l[?2004h> class QuotaPool:
+[?2004l[?2004h>     name: str
+[?2004l[?2004h>     retries: tuple
+[?2004l[?2004h>     max_retries: int
+[?2004l[?2004h>     capacity: int
+[?2004l[?2004h>     window: int | float
+[?2004l[?2004h>     delay: int | float
+[?2004l[?2004h>     max_delay: int | float
+[?2004l[?2004h>     _costs: tuple
+[?2004l[?2004h> 
+[?2004l [?2004h>     def __init__(self, name, retries, max_retries=3, capacity=10, window=60,
+[?2004l[?2004h>                  delay=1, max_delay=60, costs=None):
+[?2004l[?2004h>         if not isinstance(name, str) or not name:
+[?2004l[?2004h>             raise ValueError('Expected a non-empty pool name')
+[?2004l[?2004h>         if isinstance(retries, str):
+[?2004l[?2004h>             raise ValueError('Expected an iterable of retry names')
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             retries = tuple(retries)
+[?2004l[?2004h>         except TypeError as e:
+[?2004l[?2004h>             raise ValueError('Expected an iterable of retry names') from e
+[?2004l[?2004h>         if (not retries or any(not isinstance(r, str) or not r for r in retries)
+[?2004l[?2004h>                 or len(set(retries)) != len(retries)):
+[?2004l[?2004h>             raise ValueError('Expected distinct non-empty retry names')
+[?2004l[?2004h>         if not _integer(max_retries, 0) or not _integer(capacity, 1):
+[?2004l[?2004h>             raise ValueError('Invalid retry allowance or capacity')
+[?2004l[?2004h>         if not (_number(window) and window > 0 and _number(delay)
+[?2004l[?2004h>                 and delay >= 0 and _number(max_delay) and max_delay >= delay):
+[?2004l[?2004h>             raise ValueError('Invalid window or delay')
+[?2004l[?2004h>         if costs is None:
+[?2004l[?2004h>             costs = {}
+[?2004l[?2004h>         if not isinstance(costs, Mapping) or any(
+[?2004l[?2004h>             r not in retries or not _integer(c, 1) or c > capacity
+[?2004l[?2004h>             for r, c in costs.items()
+[?2004l[?2004h>         ):
+[?2004l[?2004h>             raise ValueError('Invalid retry costs')
+[?2004l[?2004h>         object.__setattr__(self, 'name', name)
+[?2004l[?2004h>         object.__setattr__(self, 'retries', retries)
+[?2004l[?2004h>         object.__setattr__(self, 'max_retries', max_retries)
+[?2004l[?2004h>         object.__setattr__(self, 'capacity', capacity)
+[?2004l[?2004h>         object.__setattr__(self, 'window', window)
+[?2004l[?2004h>         object.__setattr__(self, 'delay', delay)
+[?2004l[?2004h>         object.__setattr__(self, 'max_delay', max_delay)
+[?2004l[?2004h>         object.__setattr__(self, '_costs', tuple(costs.get(r, 1) for r in retries))
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def costs(self):
+[?2004l[?2004h>         return dict(zip(self.retries, self._costs))
+[?2004l[?2004h> 
+[?2004l [?2004h>     def cost_of(self, retry):
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             return self._costs[self.retries.index(retry)]
+[?2004l[?2004h>         except ValueError:
+[?2004l[?2004h>             raise KeyError(retry) from None
+[?2004l[?2004h> 
+[?2004ld[?2004h>     def delay_before(self, retry):
+[?2004l[?2004h>         if not _integer(retry, 1):
+[?2004l[?2004h>             raise ValueError('Retry number must be a positive integer')
+[?2004l[?2004h>         return min(self.max_delay, self.delay * retry)
+[?2004l[?2004h> 
+[?2004l [?2004h>     def window_of(self, now):
+[?2004l[?2004h>         return math.floor(now / self.window)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> @dataclass(frozen=True)
+[?2004l[?2004h> class QuotaView:
+[?2004l[?2004h>     flow: str
+[?2004l[?2004h>     retry: str
+[?2004l[?2004h>     pool: str | None
+[?2004l[?2004h>     stage: QuotaStage
+[?2004l[?2004h>     used: int
+[?2004l[?2004h>     eligible_at: int | float
+[?2004l[?2004h>     started_at: int | float | None
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def is_open(self):
+[?2004l[?2004h>         return self.stage in (QuotaStage.WAITING, QuotaStage.RUNNING)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def is_closed(self):
+[?2004l[?2004h>         return not self.is_open
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _locked(method):
+[?2004l[?2004h>     @functools.wraps(method)
+[?2004l,[?2004h>     def wrapped(self, *args, **kwargs):
+[?2004l[?2004h>         with self._lock:
+[?2004l[?2004h>             return method(self, *args, **kwargs)
+[?2004l[?2004h>     return wrapped
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class RetryQuota:
+[?2004l[?2004h>     """Track retry streaks by flow and share capacity by pool."""
+[?2004l[?2004h> 
+[?2004l [?2004h>     def __init__(self, pools=()):
+[?2004l[[?2004h>         self._lock = threading.RLock()
+[?2004l[?2004h>         self._pools = tuple(pools)
+[?2004l[?2004h>         self._by_name = {}
+[?2004l [?2004h>         self._by_retry = {}
+[?2004l[?2004h>         for p in self._pools:
+[?2004l[?2004h>             if not isinstance(p, QuotaPool) or p.name in self._by_name:
+[?2004l[?2004h>                 raise ValueError('Invalid or duplicate pool')
+[?2004l[?2004h>             self._by_name[p.name] = p
+[?2004l[?2004h>             for r in p.retries:
+[?2004l[?2004h>                 if r in self._by_retry:
+[?2004lp[?2004h>                     raise ValueError('Overlapping retry pools')
+[?2004l[?2004h>                 self._by_retry[r] = p
+[?2004l[?2004h>         self._entries = {}
+[?2004l[?2004h>         self._spent = {}
+[?2004l[?2004h>         self._tallies = dict.fromkeys(('started', 'failed', 'cleared',
+[?2004l[?2004h>                                       'released', 'exhausted'), 0)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def pools(self):
+[?2004l[?2004h>         return self._pools
+[?2004l[?2004h> 
+[?2004l[?2004h>     def pool(self, name):
+[?2004l[?2004h>         return self._by_name.get(name)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def pool_for(self, retry):
+[?2004l[?2004h>         return self._by_retry.get(retry)
+[?2004l[?2004h> 
+[?2004l [?2004h>     def governs(self, retry):
+[?2004l[?2004h>         return retry in self._by_retry
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def fail(self, flow, retry, now):
+[?2004l[?2004h>         p = self._by_retry[retry]
+[?2004l[?2004h>         v = self._entries.get((flow, retry))
+[?2004l[?2004h>         if v and v.stage not in (QuotaStage.RUNNING, QuotaStage.CLEARED):
+[?2004l[?2004h>             raise ValueError('Cannot record failure while ' + v.stage.value)
+[?2004l[?2004h>         used = v.used if v and v.is_open else 0
+[?2004le([?2004h>         if used >= p.max_retries:
+[?2004l[?2004h>             stage = QuotaStage.EXHAUSTED
+[?2004l[?2004h>             eligible = now
+[?2004l[?2004h>             self._tallies['exhausted'] += 1
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             stage = QuotaStage.WAITING
+[?2004l[?2004h>             eligible = now + p.delay_before(used + 1)
+[?2004l[?2004h>         v = QuotaView(flow, retry, p.name, stage, used, eligible, None)
+[?2004l[?2004h>         self._entries[flow, retry] = v
+[?2004l [?2004h>         self._tallies['failed'] += 1
+[?2004l[?2004h>         return v
+[?2004ll[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004lf):
+  [?2004h>     def start(self, flow, retry, now):
+[?2004l[?2004h>         v = self._entries[flow, retry]
+[?2004l[?2004h>         if v.stage != QuotaStage.WAITING or v.eligible_at > now:
+[?2004l[?2004h>             return False
+[?2004l[?2004h>         p = self._by_retry[retry]
+[?2004l[?2004h>         cost = p.cost_of(retry)
+[?2004l[?2004h>         if cost > self.capacity_left(p.name, now):
+[?2004l[?2004h>             return False
+[?2004l[?2004h>         key = (p.name, p.window_of(now))
+[?2004l[?2004h>         self._spent[key] = self._spent.get(key, 0) + cost
+[?2004l[?2004h>         self._entries[flow, retry] = replace(v, stage=QuotaStage.RUNNING,
+[?2004l[?2004h>                                              used=v.used + 1, started_at=now)
+[?2004l[?2004h>         self._tallies['started'] += 1
+[?2004l[?2004h>         return True
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def clear(self, flow, retry, now):
+[?2004l[?2004h>         v = self._entries.get((flow, retry))
+[?2004l[?2004h>         if v is None:
+[?2004l[?2004h>             return None
+[?2004l[?2004h>         if v.stage == QuotaStage.EXHAUSTED:
+[?2004l[?2004h>             raise ValueError('Cannot clear an exhausted streak')
+[?2004l[?2004h>         if v.is_open:
+[?2004l[?2004h>             self._tallies['cleared'] += 1
+[?2004l[?2004h>         v = replace(v, stage=QuotaStage.CLEARED, used=0, eligible_at=now,
+[?2004l[?2004h>                     started_at=None)
+[?2004l[?2004h>         self._entries[flow, retry] = v
+[?2004l [?2004h>         return v
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def release(self, flow, retry, now):
+[?2004l[?2004h>         v = self._entries[flow, retry]
+[?2004l[?2004h>         if v.stage != QuotaStage.RUNNING:
+[?2004l[?2004h>             raise ValueError('Can only release a running retry')
+[?2004l[?2004h>         v = replace(v, stage=QuotaStage.WAITING, used=v.used - 1,
+[?2004l[?2004h>                     eligible_at=now, started_at=None)
+[?2004l[?2004h>         self._entries[flow, retry] = v
+[?2004l[?2004h>         self._tallies['released'] += 1
+[?2004l[?2004h>         return v
+[?2004l[?2004h> 
+[?2004l [?2004h>     @_locked
+[?2004l[?2004h>     def forget(self, flow, retry):
+[?2004l[?2004h>         del self._entries[flow, retry]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _remove(self, pairs):
+[?2004l[?2004h>         for key in pairs:
+[?2004l[?2004h>             del self._entries[key]
+[?2004l[?2004h>         return len(pairs)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def forget_flow(self, flow):
+[?2004l[?2004h>         return self._remove([k for k in self._entries if k[0] == flow])
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def prune(self):
+[?2004l[?2004h>         return self._remove([k for k, v in self._entries.items()
+[?2004l[?2004h>                              if v.stage == QuotaStage.CLEARED])
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def entries(self):
+[?2004l[?2004h>         return list(self._entries)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l e[?2004h>     def view(self, flow, retry):
+[?2004l[?2004h>         return self._entries.get((flow, retry))
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def views(self, flow):
+[?2004l[?2004h>         return [v for v in self._entries.values() if v.flow == flow]
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def retries_left(self, flow, retry):
+[?2004l[?2004h>         v = self._entries[flow, retry]
+[?2004l[?2004h>         if v.pool is None or v.stage == QuotaStage.EXHAUSTED:
+[?2004l[?2004h>             return 0
+[?2004l[?2004h>         return self._by_retry[retry].max_retries - v.used
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def capacity_left(self, pool, now):
+[?2004l[?2004h>         p = self._by_name[pool]
+[?2004l[?2004h>         return max(0, p.capacity - self._spent.get((pool, p.window_of(now)), 0))
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def due(self, now):
+[?2004l[?2004h>         left = {p.name: self.capacity_left(p.name, now) for p in self.pools}
+[?2004l[?2004h>         due = []
+[?2004l[?2004h>         for k, v in self._entries.items():
+[?2004l[?2004h>             if v.stage == QuotaStage.WAITING and v.eligible_at <= now:
+[?2004l[?2004h>                 cost = self._by_retry[v.retry].cost_of(v.retry)
+[?2004l[?2004h>                 if left[v.pool] >= cost:
+[?2004l[?2004h>                     due.append(k)
+[?2004l[?2004h>                     left[v.pool] -= cost
+[?2004l[?2004h>         return due
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def next_eligible(self):
+[?2004l[?2004h>         return min((v.eligible_at for v in self._entries.values()
+[?2004l[?2004h>                     if v.stage == QuotaStage.WAITING), default=None)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def summary(self):
+[?2004l[?2004h>         counts = {s.value: 0 for s in QuotaStage}
+[?2004l[?2004h>         for v in self._entries.values():
+[?2004l[?2004h>             counts[v.stage.value] += 1
+[?2004l[?2004h>         return counts
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def report(self, now):
+[?2004l[?2004h>         result = {}
+[?2004l[?2004h>         for p in self.pools:
+[?2004l[?2004h>             row = {s.value: 0 for s in QuotaStage}
+[?2004l[?2004h>             row.update(used=0, capacity_left=self.capacity_left(p.name, now))
+[?2004l[?2004h>             result[p.name] = row
+[?2004l[?2004h>         for v in self._entries.values():
+[?2004l[?2004h>             if v.pool is not None:
+[?2004l[?2004h>                 result[v.pool][v.stage.value] += 1
+[?2004l[?2004h>                 if v.is_open:
+[?2004l[?2004h>                     result[v.pool]['used'] += v.used
+[?2004l[?2004h>         return result
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def tallies(self):
+[?2004l[?2004h>         return self._tallies.copy()
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def __len__(self):
+[?2004l[?2004h>         return len(self._entries)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def __contains__(self, pair):
+[?2004l[?2004h>         return isinstance(pair, tuple) and pair in self._entries
+[?2004l[?2004h> 
+[?2004l[?2004h>     _MAGIC = b'TaskFlow-RetryQuota-1:'
+[?2004l[?2004h> 
+[?2004l[?2004h>     @_locked
+[?2004l[?2004h>     def write(self):
+[?2004l[?2004h>         entries = [(v.flow, v.retry, v.stage.value, v.used, v.eligible_at)
+[?2004l[?2004h>                    for v in self._entries.values()]
+[?2004l[?2004h>         spent = [(name, self._by_name[name].window, index, cost)
+[?2004l[?2004h>                  for (name, index), cost in self._spent.items()]
+[?2004l[?2004h>         payload = json.dumps([entries, spent], separators=(',', ':')).encode()
+[?2004l[?2004h>         return self._MAGIC + hashlib.sha256(payload).digest() + payload
+[?2004l[?2004h> 
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def read(cls, data, pools, now):
+[?2004l[?2004h>         if not isinstance(data, bytes) or not data.startswith(cls._MAGIC):
+[?2004l[?2004h>             raise exceptions.InvalidFormat('Not a quota snapshot')
+[?2004l[?2004h>         offset = len(cls._MAGIC)
+[?2004l[?2004h>         payload = data[offset + 32:]
+[?2004l[?2004h>         if hashlib.sha256(payload).digest() != data[offset:offset + 32]:
+[?2004l[?2004h>             raise exceptions.InvalidFormat('Corrupt quota snapshot')
+[?2004l[?2004h>         quota = cls(pools)
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             entries, spent = json.loads(payload)
+[?2004l[?2004h>             for flow, retry, stage, used, eligible in entries:
+[?2004l[?2004h>                 stage = QuotaStage(stage)
+[?2004l[?2004h>                 p = quota.pool_for(retry)
+[?2004l[?2004h>                 if stage == QuotaStage.RUNNING:
+[?2004l[?2004h>                     stage = QuotaStage.WAITING
+[?2004l[?2004h>                     eligible = now
+[?2004l[?2004h>                 if stage == QuotaStage.WAITING and (
+[?2004l[?2004h>                     p is None or used >= p.max_retries
+[?2004l[?2004h>                 ):
+[?2004l[?2004h>                     stage = QuotaStage.EXHAUSTED
+[?2004l[?2004h>                 quota._entries[flow, retry] = QuotaView(
+[?2004l[?2004h>                     flow, retry, p.name if p else None, stage, used, eligible, None
+[?2004l[?2004h>                 )
+[?2004l[?2004h>             for name, window, index, cost in spent:
+[?2004l[?2004h>                 p = quota.pool(name)
+[?2004l[?2004h>                 if p and window == p.window and index == p.window_of(now):
+[?2004l[?2004h>                     quota._spent[name, index] = cost
+[?2004l[?2004h>         except (TypeError, ValueError, KeyError) as e:
+[?2004l[?2004h>             raise exceptions.InvalidFormat('Invalid quota snapshot', cause=e) from e
+[?2004l[?2004h>         return quota
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@cbeaf5b2f214:/app# grep -A13 'def iterate_nodes' taskflow/engines/action_engine/runtime.py; grep -n 'RETRY' taskflow/engines/action_engine/compiler.py | head; grep -A10 'def safe_copy_dict' taskflow/utils/misc.py; grep -nE 'copy\(|deepcopy' taskflow/types/failure.py; sed -n '291,320p' taskflow/engines/action_engine/engine.py; cat taskflow/engines/base.py |grep -A15 'def __init__'; ls taskflow/tests/unit |grep -E 'retry|engine'; which black || true
+[?2004l    def iterate_nodes(self, allowed_kinds):
+        """Yields back all nodes of specified kinds in the execution graph."""
+        graph = self._compilation.execution_graph
+        for node, node_data in graph.nodes(data=True):
+            if node_data['kind'] in allowed_kinds:
+                yield node
+
+    def is_success(self):
+        """Checks if all atoms in the execution graph are in 'happy' state."""
+        atoms = list(self.iterate_nodes(com.ATOMS))
+        atom_states = self._storage.get_atoms_states(
+            atom.name for atom in atoms
+        )
+        for atom in atoms:
+28:from taskflow.flow import LINK_INVARIANT, LINK_RETRY  # noqa
+38:RETRY = 'retry'
+43:ATOMS = (TASK, RETRY)
+76:    RETRY = RETRY
+163:            tree_node.add(tr.Node(flow.retry, kind=RETRY))
+186:            graph.add_node(flow.retry, kind=RETRY)
+192:                    graph.nodes[node].setdefault(RETRY, flow.retry)
+194:            attr_dict = {LINK_INVARIANT: True, LINK_RETRY: True}
+def safe_copy_dict(obj):
+    """Copy an existing dictionary or default to empty dict...
+
+    This will return a empty dict if given object is falsey, otherwise it
+    will create a dict of the given object (which if provided a dictionary
+    object will make a shallow copy of that object).
+    """
+    if not obj:
+        return {}
+    # default to a shallow copy to avoid most ownership issues
+    return dict(obj)
+36:    return (exc_type, copy.copy(exc_value), tb)
+536:    def copy(self):
+        """
+        self.compile()
+        self.prepare()
+        self.validate()
+        # Keep track of the last X state changes, which if a failure happens
+        # are quite useful to log (and the performance of tracking this
+        # should be negligible).
+        last_transitions = collections.deque(
+            maxlen=max(1, self.MAX_MACHINE_STATES_RETAINED)
+        )
+        with _start_stop(self._task_executor, self._retry_executor):
+            self._change_state(states.RUNNING)
+            if self._gather_statistics:
+                self._statistics.clear()
+                w = timeutils.StopWatch()
+                w.start()
+            else:
+                w = None
+            try:
+                closed = False
+                machine, memory = self._runtime.builder.build(
+                    self._statistics,
+                    timeout=timeout,
+                    gather_statistics=self._gather_statistics,
+                )
+                r = runners.FiniteRunner(machine)
+                for transition in r.run_iter(builder.START):
+                    last_transitions.append(transition)
+                    _prior_state, new_state = transition
+                    # NOTE(harlowja): skip over meta-states
+    def __init__(self, flow, flow_detail, backend, options):
+        self._flow = flow
+        self._flow_detail = flow_detail
+        self._backend = backend
+        self._options = misc.safe_copy_dict(options)
+        self._notifier = notifier.Notifier()
+        self._atom_notifier = notifier.Notifier()
+
+    @property
+    def notifier(self):
+        """The flow notifier."""
+        return self._notifier
+
+    @property
+    def atom_notifier(self):
+        """The atom notifier."""
+action_engine
+test_engine_helpers.py
+test_engines.py
+[?2004hroot@cbeaf5b2f214:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p=Path('taskflow/exceptions.py'); s=p.read_text().replace('class RequestTimeout(ExecutionFailure):', '''class RetryQuotaExhausted(ExecutionFailure):
+[?2004l[?2004h>     """A governed retry controller was refused execution."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(self, retry, flow, reason, cause=None):
+[?2004l[?2004h>         self.retry = retry
+[?2004l[?2004h>         self.flow = flow
+[?2004l[?2004h>         self.reason = reason
+[?2004l[?2004h>         super().__init__(
+[?2004l[?2004h>             f"Retry {retry!r} refused for flow {flow!r}: {reason}", cause
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __reduce__(self):
+[?2004l[?2004h>         return type(self), (self.retry, self.flow, self.reason, self.cause)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class RequestTimeout(ExecutionFailure):''');p.write_text(s)
+[?2004l[?2004h> p=Path('taskflow/types/quota.py');p.write_text(p.read_text().replace('init=False, slots=True','init=False'))
+[?2004l[?2004h> d=Path('taskflow/engines/action_engine');p=d/'engine.py'; s=p.read_text().replace('import threading\n','import threading\nimport time\n').replace('from taskflow.types import failure\n','from taskflow.types import failure\nfrom taskflow.types import quota\n').replace('        self._runtime = None','''        self._retry_quota = self._options.get('retry_quota')
+[?2004l[?2004h>         if self._retry_quota is not None and not isinstance(
+[?2004l[?2004h>             self._retry_quota, quota.RetryQuota
+[?2004l[?2004h>         ):
+[?2004l[?2004h>             raise TypeError('retry_quota must be a RetryQuota or None')
+[?2004l[?2004h>         self._runtime = None''').replace('    @property\n    def statistics', '''    @property
+[?2004l[?2004h>     def retry_quota(self):
+[?2004l[?2004h>         return self._retry_quota
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def statistics''').replace('            finally:\n                if w', '''            finally:
+[?2004l[?2004h>                 if self.retry_quota is not None:
+[?2004l[?2004h>                     self._finish_retry_streaks()
+[?2004l[?2004h>                 if w''').replace('    @staticmethod\n    def _check_compilation', '''    def _finish_retry_streaks(self):
+[?2004l[?2004h>         flow = self.storage.flow_uuid
+[?2004l[?2004h>         success = self.storage.get_flow_state() == states.SUCCESS
+[?2004l[?2004h>         for retry in self._runtime.iterate_nodes((compiler.RETRY,)):
+[?2004l[?2004h>             view = self.retry_quota.view(flow, retry.name)
+[?2004l[?2004h>             if view is None or view.is_closed:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             if success:
+[?2004l[?2004h>                 self.retry_quota.clear(flow, retry.name, time.time())
+[?2004l[?2004h>             elif view.stage == quota.QuotaStage.RUNNING:
+[?2004l[?2004h>                 self.retry_quota.release(flow, retry.name, time.time())
+[?2004l[?2004h> 
+[?2004l[?2004h>     @staticmethod
+[?2004l[?2004h>     def _check_compilation''');p.write_text(s)
+[?2004l[?2004h> p=d/'runtime.py';p.write_text(p.read_text().replace('self._storage, self._atom_notifier, self._retry_executor\n','self._storage, self._atom_notifier, self._retry_executor,\n            retry_quota=self._options.get(\'retry_quota\'),\n'))
+[?2004l[?2004h> p=d/'executor.py';s=p.read_text().replace('def _execute_retry(retry, arguments):\n    try:', '''def _execute_retry(retry, arguments, before_execute=None):
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         if before_execute is not None:
+[?2004l[?2004h>             before_execute(retry)''').replace('def execute_retry(self, retry, arguments):','def execute_retry(self, retry, arguments, before_execute=None):').replace('fut = self._executor.submit(_execute_retry, retry, arguments)','fut = self._executor.submit(_execute_retry, retry, arguments, before_execute)');p.write_text(s)
+[?2004l[?2004h> p=d/'actions/retry.py';s=p.read_text().replace('from taskflow.engines.', 'import time\n\nfrom taskflow.engines.',1).replace('from taskflow import retry','from taskflow import exceptions\nfrom taskflow import retry').replace('from taskflow.types import failure','from taskflow.types import failure\nfrom taskflow.types.quota import QuotaStage').replace('notifier, retry_executor):','notifier, retry_executor, retry_quota=None):').replace('        self._retry_executor = retry_executor','        self._retry_executor = retry_executor\n        self._quota = retry_quota').replace('    def schedule_execution(self, retry):', '''    def _governed(self, retry):
+[?2004l[?2004h>         return self._quota is not None and self._quota.governs(retry.name)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _start_retry(self, retry):
+[?2004l[?2004h>         flow = self._storage.flow_uuid
+[?2004l[?2004h>         view = self._quota.view(flow, retry.name)
+[?2004l[?2004h>         if view is None:
+[?2004l[?2004h>             return
+[?2004l[?2004h>         if view.stage == QuotaStage.EXHAUSTED:
+[?2004l[?2004h>             raise exceptions.RetryQuotaExhausted(retry.name, flow, 'exhausted')
+[?2004l[?2004h>         if view.stage == QuotaStage.WAITING:
+[?2004l[?2004h>             delay = view.eligible_at - time.time()
+[?2004l[?2004h>             if delay > 0:
+[?2004l[?2004h>                 time.sleep(delay)
+[?2004l[?2004h>             if not self._quota.start(flow, retry.name, time.time()):
+[?2004l[?2004h>                 raise exceptions.RetryQuotaExhausted(
+[?2004l[?2004h>                     retry.name, flow, 'no_capacity'
+[?2004l[?2004h>                 )
+[?2004l[?2004h> 
+[?2004l[?2004h>     def schedule_execution(self, retry):''').replace('        return self._retry_executor.execute_retry(\n            retry, self._get_retry_args(retry)\n        )','''        args = self._get_retry_args(retry)
+[?2004l[?2004h>         if self._governed(retry):
+[?2004l[?2004h>             return self._retry_executor.execute_retry(retry, args, self._start_retry)
+[?2004l[?2004h>         return self._retry_executor.execute_retry(retry, args)''').replace('        return retry.on_failure(**arguments)','''        decision = retry.on_failure(**arguments)
+[?2004l[?2004h>         if not self._governed(retry):
+[?2004l[?2004h>             return decision
+[?2004l[?2004h>         flow = self._storage.flow_uuid
+[?2004l[?2004h>         view = self._quota.view(flow, retry.name)
+[?2004l[?2004h>         if decision == retry_atom.RETRY:
+[?2004l[?2004h>             if view is None or view.stage in (QuotaStage.CLEARED, QuotaStage.RUNNING):
+[?2004l[?2004h>                 view = self._quota.fail(flow, retry.name, time.time())
+[?2004l[?2004h>             if view.is_closed:
+[?2004l[?2004h>                 return retry_atom.REVERT
+[?2004l[?2004h>         elif view is not None and view.stage == QuotaStage.RUNNING:
+[?2004l[?2004h>             self._quota.release(flow, retry.name, time.time())
+[?2004l[?2004h>         return decision''');p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@cbeaf5b2f214:/app# python -m compileall -q taskflow; git diff --stat; ls taskflow/tests/unit/action_engine; pytest -q taskflow/tests/unit/action_engine taskflow/tests/unit/test_engines.py >/tmp/quota-pytest 2>&1
+[?2004l taskflow/engines/action_engine/actions/retry.py | 47 [32m++++++++++++++++++++++++++++++++++++++++++[m[31m-----[m
+ taskflow/engines/action_engine/engine.py        | 25 [32m+++++++++++++++++++++++++[m
+ taskflow/engines/action_engine/executor.py      |  8 [32m+++++[m[31m---[m
+ taskflow/engines/action_engine/runtime.py       |  3 [32m++[m[31m-[m
+ taskflow/exceptions.py                          | 15 [32m+++++++++++++++[m
+ 5 files changed, 89 insertions(+), 9 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K__init__.py  __pycache__  test_builder.py  test_compile.py  test_creation.py  test_scoping.py
+tail -40 /tmp/quota-pytest; git status --short; grep -n 'def _execute_retry\|before_execute' taskflow/engines/action_engine/executor.py
+cat >/tmp/check_quota.py <<'PY'
+from taskflow import engines, exceptions, retry, task
+from taskflow.patterns import linear_flow
+from taskflow.types.quota import *
+
+p = QuotaPool('p', ['r', 's'], delay=0, capacity=3, costs={'r': 2})
+q = RetryQuota([p]); q.fail('a','r',0); q.fail('b','r',0); q.fail('b','s',0)
+assert q.due(0) == [('a','r'),('b','s')]
+assert q.start('a','r',0); assert q.capacity_left('p',0) == 1
+blob = q.write(); restored = RetryQuota.read(blob, [p], now=1)
+assert restored.view('a','r').stage == QuotaStage.WAITING and restored.retries_left('a','r') == 2
+assert restored.report(1)['p']['capacity_left'] == 1
+for i in range(len(blob)):
+    try: RetryQuota.read(blob[:i]+bytes([blob[i]^1])+blob[i+1:], [], 1)
+    except exceptions.InvalidFormat: pass
+    else: raise AssertionError(i)
+class Flaky(task.Task):
+    calls = 0
+    def execute(self):
+        self.calls += 1
+        if self.calls == 1: raise RuntimeError('first fail')
+for mode in ['serial','parallel']:
+    q = RetryQuota([p]); f = linear_flow.Flow('f', retry=retry.Times(3,name='r')).add(Flaky())
+    e = engines.load(f, retry_quota=q, engine=mode); e.run(); uid=e.storage.flow_uuid
+    assert q.view(uid,'r').stage == QuotaStage.CLEARED
+    f = linear_flow.Flow('f2', retry=retry.Times(3,name='r')).add(Flaky())
+    e = engines.load(f, retry_quota=q, engine=mode); uid=e.storage.flow_uuid
+    try: e.run()
+    except exceptions.RetryQuotaExhausted as ex: assert (ex.retry,ex.flow,ex.reason) == ('r',uid,'no_capacity')
+    else: raise AssertionError('flow did not fail')
+    assert e.storage.get_flow_state() == 'REVERTED'
+print('quota checks passed')
+PY
+PYTHONPATH=. python /tmp/check_quota.py >/tmp/quota-smoke 2>&1; tail -25 /tmp/quota-smoke
+^Z
+[1]+  Stopped                 pytest -q taskflow/tests/unit/action_engine taskflow/tests/unit/test_engines.py > /tmp/quota-pytest 2>&1
+[?2004hroot@cbeaf5b2f214:/app# bg; jobs; tail -c 1800 /tmp/quota-pytest; ls -l /tmp/check_quota.py /tmp/quota-smoke
+[?2004l[1]+ pytest -q taskflow/tests/unit/action_engine taskflow/tests/unit/test_engines.py > /tmp/quota-pytest 2>&1 &
+[1]+  Running                 pytest -q taskflow/tests/unit/action_engine taskflow/tests/unit/test_engines.py > /tmp/quota-pytest 2>&1 &
+........................................................................ [ 21%]
+........................................................................ [ 42%]
+.....ls: cannot access '/tmp/check_quota.py': No such file or directory
+ls: cannot access '/tmp/quota-smoke': No such file or directory
+[?2004hroot@cbeaf5b2f214:/app# cat >/tmp/check_quota.py <<'PY'
+[?2004l[?2004h> from taskflow import engines, exceptions, retry, task
+[?2004l[?2004h> from taskflow.patterns import linear_flow
+[?2004l[?2004h> from taskflow.types.quota import *
+[?2004l[?2004h> p = QuotaPool('p', ['r','s'], delay=0, capacity=3, costs={'r':2})
+[?2004l[?2004h> q = RetryQuota([p]); q.fail('a','r',0); q.fail('b','r',0); q.fail('b','s',0)
+[?2004l[?2004h> assert q.due(0) == [('a','r'),('b','s')]
+[?2004l[?2004h> assert q.start('a','r',0)
+[?2004l[?2004h> blob = q.write(); restored = RetryQuota.read(blob, [p], now=1)
+[?2004l[?2004h> assert restored.view('a','r').stage == QuotaStage.WAITING and restored.retries_left('a','r') == 2
+[?2004l[?2004h> assert restored.report(1)['p']['capacity_left'] == 1
+[?2004l[?2004h> for i in range(len(blob)):
+[?2004l[?2004h>     try: RetryQuota.read(blob[:i]+bytes([blob[i]^1])+blob[i+1:], [], 1)
+[?2004l[?2004h>     except exceptions.InvalidFormat: pass
+[?2004l[?2004h>     else: raise AssertionError(i)
+[?2004l[?2004h> class Flaky(task.Task):
+[?2004l[?2004h>     calls = 0
+[?2004l[?2004h>     def execute(self):
+[?2004l[?2004h>         self.calls += 1
+[?2004l[?2004h>         if self.calls == 1: raise RuntimeError('first fail')
+[?2004l[?2004h> for mode in ['serial','parallel']:
+[?2004l[?2004h>     q = RetryQuota([p]); f = linear_flow.Flow('f', retry=retry.Times(3,name='r')).add(Flaky())
+[?2004l[?2004h>     e = engines.load(f, retry_quota=q, engine=mode); e.run(); uid=e.storage.flow_uuid
+[?2004l[?2004h>     assert q.view(uid,'r').stage == QuotaStage.CLEARED
+[?2004l[?2004h>     f = linear_flow.Flow('f2', retry=retry.Times(3,name='r')).add(Flaky())
+[?2004l[?2004h>     e = engines.load(f, retry_quota=q, engine=mode); uid=e.storage.flow_uuid
+[?2004l[?2004h>     try: e.run()
+[?2004l[?2004h>     except exceptions.RetryQuotaExhausted as ex: assert (ex.retry,ex.flow,ex.reason) == ('r',uid,'no_capacity')
+[?2004l[?2004h>     else: raise AssertionError('flow did not fail')
+[?2004l[?2004h>     assert e.storage.get_flow_state() == 'REVERTED'
+[?2004l[?2004h> print('quota checks passed')
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@cbeaf5b2f214:/app# PYTHONPATH=. python /tmp/check_quota.py >/tmp/quota-smoke 2>&1; tail -25 /tmp/quota-smoke; git status --short; which autopep8 yapf ruff black
+[?2004l/usr/local/lib/python3.12/site-packages/oslo_utils/importutils.py:77: EventletDeprecationWarning: 
+Eventlet is deprecated. It is currently being maintained in bugfix mode, and
+we strongly recommend against using it for new projects.
+
+If you are already using Eventlet, we recommend migrating to a different
+framework.  For more detail see
+https://eventlet.readthedocs.io/en/latest/asyncio/migration.html
+
+  __import__(import_str)
+Traceback (most recent call last):
+  File "/tmp/check_quota.py", line 26, in <module>
+    try: e.run()
+         ^^^^^^^
+  File "/app/taskflow/engines/action_engine/engine.py", line 279, in run
+    for _state in self.run_iter(timeout=timeout):
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/app/taskflow/engines/action_engine/engine.py", line 377, in run_iter
+    failure.Failure.reraise_if_any(er_failures)
+  File "/app/taskflow/types/failure.py", line 350, in reraise_if_any
+    raise exc.WrappedFailure(failures)
+taskflow.exceptions.WrappedFailure: WrappedFailure: [Failure: RuntimeError: first fail, Failure: taskflow.exceptions.RetryQuotaExhausted: Retry 'r' refused for flow '0e54f2eb-2e4f-4882-9f17-4695cd3287bd': no_capacity]
+ [31mM[m taskflow/engines/action_engine/actions/retry.py
+ [31mM[m taskflow/engines/action_engine/engine.py
+ [31mM[m taskflow/engines/action_engine/executor.py
+ [31mM[m taskflow/engines/action_engine/runtime.py
+ [31mM[m taskflow/exceptions.py
+[31m??[m taskflow/types/quota.py
+[?2004hroot@cbeaf5b2f214:/app# grep -A25 -E 'def (check\(|reraise\(|reraise_if_any)' taskflow/types/failure.py; grep -A35 'def get_execute_failures' taskflow/storage.py; git --no-pager diff taskflow/engines/action_engine/engine.py; tail -c 1200 /tmp/quota-pytest
+[?2004l    def reraise_if_any(failures):
+        """Re-raise exceptions if argument is not empty.
+
+        If argument is empty list/tuple/iterator, this method returns
+        None. If argument is converted into a list with a
+        single ``Failure`` object in it, that failure is reraised. Else, a
+        :class:`~taskflow.exceptions.WrappedFailure` exception
+        is raised with the failure list as causes.
+        """
+        if not isinstance(failures, (list, tuple)):
+            # Convert generators/other into a list...
+            failures = list(failures)
+        if len(failures) == 1:
+            failures[0].reraise()
+        elif len(failures) > 1:
+            raise exc.WrappedFailure(failures)
+
+    def reraise(self):
+        """Re-raise captured exception."""
+        if self._exc_info:
+            tp, value, tb = self._exc_info
+            if value is None:
+                value = tp()
+            if value.__traceback__ is not tb:
+                raise value.with_traceback(tb)
+            raise value
+        else:
+            raise exc.WrappedFailure([self])
+
+    def check(self, *exc_classes):
+        """Check if any of ``exc_classes`` caused the failure.
+
+        Arguments of this method can be exception types or type
+        names (stings). If captured exception is instance of
+        exception of given type, the corresponding argument is
+        returned. Else, None is returned.
+        """
+        for cls in exc_classes:
+            if isinstance(cls, type):
+                err = reflection.get_class_name(cls)
+            else:
+                err = cls
+            if err in self._exc_type_names:
+                return cls
+        return None
+
+    @classmethod
+    def _extract_causes_iter(cls, exc_val):
+        seen = [exc_val]
+        causes = [exc_val]
+        while causes:
+            exc_val = causes.pop()
+            if exc_val is None:
+                continue
+            # See: https://www.python.org/dev/peps/pep-3134/ for why/what
+    def get_execute_failures(self):
+        """Get all ``execute`` failures that happened with this flow."""
+        return self._get_failures(states.EXECUTE)
+
+    # TODO(harlowja): remove these in the future?
+    get = get_execute_result
+    get_failures = get_execute_failures
+
+    def get_revert_result(self, atom_name):
+        """Gets the ``revert`` results for an atom from storage."""
+        try:
+            results = self._get(
+                atom_name,
+                'revert_results',
+                'revert_failure',
+                _REVERT_STATES_WITH_RESULTS,
+                states.REVERT,
+            )
+        except exceptions.DisallowedAccess as e:
+            if e.state == states.IGNORE:
+                exceptions.raise_with_cause(
+                    exceptions.NotFound,
+                    "Result for atom '%s' revert is"
+                    " not known (as it was"
+                    " ignored)" % atom_name,
+                )
+            else:
+                exceptions.raise_with_cause(
+                    exceptions.NotFound,
+                    "Result for atom '%s' revert is not known" % atom_name,
+                )
+        else:
+            return results
+
+    def get_revert_failures(self):
+        """Get all ``revert`` failures that happened with this flow."""
+[1mdiff --git a/taskflow/engines/action_engine/engine.py b/taskflow/engines/action_engine/engine.py[m
+[1mindex a2e35f1..4cee771 100644[m
+[1m--- a/taskflow/engines/action_engine/engine.py[m
+[1m+++ b/taskflow/engines/action_engine/engine.py[m
+[36m@@ -16,6 +16,7 @@[m [mimport collections[m
+ import contextlib[m
+ import itertools[m
+ import threading[m
+[32m+[m[32mimport time[m
+ [m
+ from automaton import runners[m
+ from concurrent import futures[m
+[36m@@ -36,6 +37,7 @@[m [mfrom taskflow import logging[m
+ from taskflow import states[m
+ from taskflow import storage[m
+ from taskflow.types import failure[m
+[32m+[m[32mfrom taskflow.types import quota[m
+ from taskflow.utils import misc[m
+ [m
+ LOG = logging.getLogger(__name__)[m
+[36m@@ -179,6 +181,11 @@[m [mclass ActionEngine(base.Engine):[m
+ [m
+     def __init__(self, flow, flow_detail, backend, options):[m
+         super().__init__(flow, flow_detail, backend, options)[m
+[32m+[m[32m        self._retry_quota = self._options.get('retry_quota')[m
+[32m+[m[32m        if self._retry_quota is not None and not isinstance([m
+[32m+[m[32m            self._retry_quota, quota.RetryQuota[m
+[32m+[m[32m        ):[m
+[32m+[m[32m            raise TypeError('retry_quota must be a RetryQuota or None')[m
+         self._runtime = None[m
+         self._compiled = False[m
+         self._compilation = None[m
+[36m@@ -209,6 +216,10 @@[m [mclass ActionEngine(base.Engine):[m
+     def suspend(self):[m
+         self._change_state(states.SUSPENDING)[m
+ [m
+[32m+[m[32m    @property[m
+[32m+[m[32m    def retry_quota(self):[m
+[32m+[m[32m        return self._retry_quota[m
+[32m+[m
+     @property[m
+     def statistics(self):[m
+         return self._statistics[m
+[36m@@ -365,10 +376,24 @@[m [mclass ActionEngine(base.Engine):[m
+                             )[m
+                             failure.Failure.reraise_if_any(er_failures)[m
+             finally:[m
+[32m+[m[32m                if self.retry_quota is not None:[m
+[32m+[m[32m                    self._finish_retry_streaks()[m
+                 if w is not None:[m
+                     w.stop()[m
+                     self._statistics['active_for'] = w.elapsed()[m
+ [m
+[32m+[m[32m    def _finish_retry_streaks(self):[m
+[32m+[m[32m        flow = self.storage.flow_uuid[m
+[32m+[m[32m        success = self.storage.get_flow_state() == states.SUCCESS[m
+[32m+[m[32m        for retry in self._runtime.iterate_nodes((compiler.RETRY,)):[m
+[32m+[m[32m            view = self.retry_quota.view(flow, retry.name)[m
+[32m+[m[32m            if view is None or view.is_closed:[m
+[32m+[m[32m                continue[m
+[32m+[m[32m            if success:[m
+[32m+[m[32m                self.retry_quota.clear(flow, retry.name, time.time())[m
+[32m+[m[32m            elif view.stage == quota.QuotaStage.RUNNING:[m
+[32m+[m[32m                self.retry_quota.release(flow, retry.name, time.time())[m
+[32m+[m
+     @staticmethod[m
+     def _check_compilation(compilation):[m
+         """Performs post compilation validation/checks."""[m
+........................................................................ [ 21%]
+........................................................................ [ 42%]
+..........................[?2004hroot@cbeaf5b2f214:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p=Path('taskflow/engines/action_engine/engine.py');s=p.read_text().replace('                            er_failures = itertools.chain(','''                            # A quota refusal can coexist with the failure
+[?2004l[?2004h>                             # that prompted the retry. Surface the refusal.
+[?2004l[?2004h>                             if self.retry_quota is not None:
+[?2004l[?2004h>                                 for name, fail in e_failures.items():
+[?2004l[?2004h>                                     if self.retry_quota.governs(name) and fail.check(
+[?2004l[?2004h>                                         exc.RetryQuotaExhausted
+[?2004l[?2004h>                                     ):
+[?2004l[?2004h>                                         fail.reraise()
+[?2004l[?2004h>                             er_failures = itertools.chain(''');p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@cbeaf5b2f214:/app# PYTHONPATH=. python /tmp/check_quota.py >/tmp/quota-smoke 2>&1; tail -16 /tmp/quota-smoke; tail -c 500 /tmp/quota-pytest
+[?2004l/usr/local/lib/python3.12/site-packages/oslo_utils/importutils.py:77: EventletDeprecationWarning: 
+Eventlet is deprecated. It is currently being maintained in bugfix mode, and
+we strongly recommend against using it for new projects.
+
+If you are already using Eventlet, we recommend migrating to a different
+framework.  For more detail see
+https://eventlet.readthedocs.io/en/latest/asyncio/migration.html
+
+  __import__(import_str)
+quota checks passed
+........................................................................ [ 21%]
+........................................................................ [ 42%]
+..................................[?2004hroot@cbeaf5b2f214:/app# tail -20 /tmp/quota-smoke; tail -c 600 /tmp/quota-pytest; ls /opt; grep -A12 'def check(self' taskflow/types/failure.py; grep -A30 '\[tool.ruff' pyproject.toml
+[?2004l/usr/local/lib/python3.12/site-packages/oslo_utils/importutils.py:77: EventletDeprecationWarning: 
+Eventlet is deprecated. It is currently being maintained in bugfix mode, and
+we strongly recommend against using it for new projects.
+
+If you are already using Eventlet, we recommend migrating to a different
+framework.  For more detail see
+https://eventlet.readthedocs.io/en/latest/asyncio/migration.html
+
+  __import__(import_str)
+quota checks passed
+........................................................................ [ 21%]
+........................................................................ [ 42%]
+....................................    def check(self, *exc_classes):
+        """Check if any of ``exc_classes`` caused the failure.
+
+        Arguments of this method can be exception types or type
+        names (stings). If captured exception is instance of
+        exception of given type, the corresponding argument is
+        returned. Else, None is returned.
+        """
+        for cls in exc_classes:
+            if isinstance(cls, type):
+                err = reflection.get_class_name(cls)
+            else:
+                err = cls
+[tool.ruff]
+line-length = 79
+
+[tool.ruff.format]
+quote-style = "preserve"
+docstring-code-format = true
+
+[tool.ruff.lint]
+select = ["E", "F", "G", "LOG", "S", "W"]
+external = ["H"]
+ignore = ["E402", "E721", "E731", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"taskflow/examples/*" = ["S"]
+"taskflow/tests/*" = ["S"]
+[?2004hroot@cbeaf5b2f214:/app# awk 'length>79 {print FNR,length,$0}' taskflow/types/quota.py; find /usr /root/.cache -type f \( -name ruff -o -name black \) 2>/dev/null | head; find taskflow/tests -name '*retr*'; tail -c 700 /tmp/quota-pytest; sed -n '338,354p' taskflow/types/failure.py; sed -n '36,110p' taskflow/engines/action_engine/engine.py
+[?2004l54 80         if (not retries or any(not isinstance(r, str) or not r for r in retries)
+76 83         object.__setattr__(self, '_costs', tuple(costs.get(r, 1) for r in retries))
+258 80         return max(0, p.capacity - self._spent.get((pool, p.window_of(now)), 0))
+343 83                     flow, retry, p.name if p else None, stage, used, eligible, None
+350 84             raise exceptions.InvalidFormat('Invalid quota snapshot', cause=e) from e
+taskflow/tests/unit/test_retries.py
+taskflow/tests/unit/__pycache__/test_retries.cpython-312.pyc
+........................................................................ [ 21%]
+........................................................................ [ 42%]
+................................................        If argument is empty list/tuple/iterator, this method returns
+        None. If argument is converted into a list with a
+        single ``Failure`` object in it, that failure is reraised. Else, a
+        :class:`~taskflow.exceptions.WrappedFailure` exception
+        is raised with the failure list as causes.
+        """
+        if not isinstance(failures, (list, tuple)):
+            # Convert generators/other into a list...
+            failures = list(failures)
+        if len(failures) == 1:
+            failures[0].reraise()
+        elif len(failures) > 1:
+            raise exc.WrappedFailure(failures)
+
+    def reraise(self):
+        """Re-raise captured exception."""
+        if self._exc_info:
+from taskflow import logging
+from taskflow import states
+from taskflow import storage
+from taskflow.types import failure
+from taskflow.types import quota
+from taskflow.utils import misc
+
+LOG = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _start_stop(task_executor, retry_executor):
+    # A teenie helper context manager to safely start/stop engine executors...
+    task_executor.start()
+    try:
+        retry_executor.start()
+        try:
+            yield (task_executor, retry_executor)
+        finally:
+            retry_executor.stop()
+    finally:
+        task_executor.stop()
+
+
+def _pre_check(
+    check_compiled=True, check_storage_ensured=True, check_validated=True
+):
+    """Engine state precondition checking decorator."""
+
+    def decorator(meth):
+        do_what = meth.__name__
+
+        @functools.wraps(meth)
+        def wrapper(self, *args, **kwargs):
+            if check_compiled and not self._compiled:
+                raise exc.InvalidState(
+                    "Can not %s an engine which"
+                    " has not been compiled" % do_what
+                )
+            if check_storage_ensured and not self._storage_ensured:
+                raise exc.InvalidState(
+                    "Can not %s an engine"
+                    " which has not had its storage"
+                    " populated" % do_what
+                )
+            if check_validated and not self._validated:
+                raise exc.InvalidState(
+                    "Can not %s an engine which"
+                    " has not been validated" % do_what
+                )
+            return meth(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+class ActionEngine(base.Engine):
+    """Generic action-based engine.
+
+    This engine compiles the flow (and any subflows) into a compilation unit
+    which contains the full runtime definition to be executed and then uses
+    this compilation unit in combination with the executor, runtime, machine
+    builder and storage classes to attempt to run your flow (and any
+    subflows & contained atoms) to completion.
+
+    NOTE(harlowja): during this process it is permissible and valid to have a
+    task or multiple tasks in the execution graph fail (at the same time even),
+    which will cause the process of reversion or retrying to commence. See the
+    valid states in the states module to learn more about what other states
+    the tasks and flow being ran can go through.
+
+    **Engine options:**
+
+    +----------------------+-----------------------+------+------------+
+[?2004hroot@cbeaf5b2f214:/app# sed -n '104,157p' taskflow/engines/action_engine/engine.py; cat taskflow/types/quota.py | tail -80; pytest -q taskflow/tests/unit/test_retries.py >/tmp/quota-retries 2>&1 &
+[?2004l    which will cause the process of reversion or retrying to commence. See the
+    valid states in the states module to learn more about what other states
+    the tasks and flow being ran can go through.
+
+    **Engine options:**
+
+    +----------------------+-----------------------+------+------------+
+    | Name/key             | Description           | Type | Default    |
+    +======================+=======================+======+============+
+    | ``defer_reverts``    | This option lets you  | bool | ``False``  |
+    |                      | safely nest flows     |      |            |
+    |                      | with retries inside   |      |            |
+    |                      | flows without retries |      |            |
+    |                      | and it still behaves  |      |            |
+    |                      | as a user would       |      |            |
+    |                      | expect (for example   |      |            |
+    |                      | if the retry gets     |      |            |
+    |                      | exhausted it reverts  |      |            |
+    |                      | the outer flow unless |      |            |
+    |                      | the outer flow has a  |      |            |
+    |                      | has a separate retry  |      |            |
+    |                      | behavior).            |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``never_resolve``    | When true, instead    | bool | ``False``  |
+    |                      | of reverting          |      |            |
+    |                      | and trying to resolve |      |            |
+    |                      | a atom failure the    |      |            |
+    |                      | engine will skip      |      |            |
+    |                      | reverting and abort   |      |            |
+    |                      | instead of reverting  |      |            |
+    |                      | and/or retrying.      |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``inject_transient`` | When true, values     | bool | ``True``   |
+    |                      | that are local to     |      |            |
+    |                      | each atoms scope      |      |            |
+    |                      | are injected into     |      |            |
+    |                      | storage into a        |      |            |
+    |                      | transient location    |      |            |
+    |                      | (typically a local    |      |            |
+    |                      | dictionary), when     |      |            |
+    |                      | false those values    |      |            |
+    |                      | are instead persisted |      |            |
+    |                      | into atom details     |      |            |
+    |                      | (and saved in a non-  |      |            |
+    |                      | transient manner).    |      |            |
+    +----------------------+-----------------------+------+------------+
+    """
+
+    NO_RERAISING_STATES = frozenset([states.SUSPENDED, states.SUCCESS])
+    """
+    States that if the engine stops in will **not** cause any potential
+    failures to be reraised. States **not** in this list will cause any
+    failure/s that were captured (if any) to get reraised.
+    """
+    @_locked
+    def next_eligible(self):
+        return min((v.eligible_at for v in self._entries.values()
+                    if v.stage == QuotaStage.WAITING), default=None)
+
+    @_locked
+    def summary(self):
+        counts = {s.value: 0 for s in QuotaStage}
+        for v in self._entries.values():
+            counts[v.stage.value] += 1
+        return counts
+
+    @_locked
+    def report(self, now):
+        result = {}
+        for p in self.pools:
+            row = {s.value: 0 for s in QuotaStage}
+            row.update(used=0, capacity_left=self.capacity_left(p.name, now))
+            result[p.name] = row
+        for v in self._entries.values():
+            if v.pool is not None:
+                result[v.pool][v.stage.value] += 1
+                if v.is_open:
+                    result[v.pool]['used'] += v.used
+        return result
+
+    @_locked
+    def tallies(self):
+        return self._tallies.copy()
+
+    @_locked
+    def __len__(self):
+        return len(self._entries)
+
+    @_locked
+    def __contains__(self, pair):
+        return isinstance(pair, tuple) and pair in self._entries
+
+    _MAGIC = b'TaskFlow-RetryQuota-1:'
+
+    @_locked
+    def write(self):
+        entries = [(v.flow, v.retry, v.stage.value, v.used, v.eligible_at)
+                   for v in self._entries.values()]
+        spent = [(name, self._by_name[name].window, index, cost)
+                 for (name, index), cost in self._spent.items()]
+        payload = json.dumps([entries, spent], separators=(',', ':')).encode()
+        return self._MAGIC + hashlib.sha256(payload).digest() + payload
+
+    @classmethod
+    def read(cls, data, pools, now):
+        if not isinstance(data, bytes) or not data.startswith(cls._MAGIC):
+            raise exceptions.InvalidFormat('Not a quota snapshot')
+        offset = len(cls._MAGIC)
+        payload = data[offset + 32:]
+        if hashlib.sha256(payload).digest() != data[offset:offset + 32]:
+            raise exceptions.InvalidFormat('Corrupt quota snapshot')
+        quota = cls(pools)
+        try:
+            entries, spent = json.loads(payload)
+            for flow, retry, stage, used, eligible in entries:
+                stage = QuotaStage(stage)
+                p = quota.pool_for(retry)
+                if stage == QuotaStage.RUNNING:
+                    stage = QuotaStage.WAITING
+                    eligible = now
+                if stage == QuotaStage.WAITING and (
+                    p is None or used >= p.max_retries
+                ):
+                    stage = QuotaStage.EXHAUSTED
+                quota._entries[flow, retry] = QuotaView(
+                    flow, retry, p.name if p else None, stage, used, eligible, None
+                )
+            for name, window, index, cost in spent:
+                p = quota.pool(name)
+                if p and window == p.window and index == p.window_of(now):
+                    quota._spent[name, index] = cost
+        except (TypeError, ValueError, KeyError) as e:
+            raise exceptions.InvalidFormat('Invalid quota snapshot', cause=e) from e
+        return quota
+[2] 831
+[?2004hroot@cbeaf5b2f214:/app# grep -nE '^class|^    def' taskflow/types/quota.py; sed -n '100,155p' taskflow/engines/action_engine/engine.py; sed -n '100,260p' taskflow/types/quota.py; tail -c 400 /tmp/quota-{pytest,retries}
+[?2004l17:class QuotaStage(str, enum.Enum):
+34:class QuotaPool:
+44:    def __init__(self, name, retries, max_retries=3, capacity=10, window=60,
+79:    def costs(self):
+82:    def cost_of(self, retry):
+88:    def delay_before(self, retry):
+93:    def window_of(self, now):
+98:class QuotaView:
+108:    def is_open(self):
+112:    def is_closed(self):
+118:    def wrapped(self, *args, **kwargs):
+124:class RetryQuota:
+127:    def __init__(self, pools=()):
+146:    def pools(self):
+149:    def pool(self, name):
+152:    def pool_for(self, retry):
+155:    def governs(self, retry):
+159:    def fail(self, flow, retry, now):
+178:    def start(self, flow, retry, now):
+194:    def clear(self, flow, retry, now):
+208:    def release(self, flow, retry, now):
+219:    def forget(self, flow, retry):
+222:    def _remove(self, pairs):
+228:    def forget_flow(self, flow):
+232:    def prune(self):
+237:    def entries(self):
+241:    def view(self, flow, retry):
+245:    def views(self, flow):
+249:    def retries_left(self, flow, retry):
+256:    def capacity_left(self, pool, now):
+261:    def due(self, now):
+273:    def next_eligible(self):
+278:    def summary(self):
+285:    def report(self, now):
+299:    def tallies(self):
+303:    def __len__(self):
+307:    def __contains__(self, pair):
+313:    def write(self):
+322:    def read(cls, data, pools, now):
+    subflows & contained atoms) to completion.
+
+    NOTE(harlowja): during this process it is permissible and valid to have a
+    task or multiple tasks in the execution graph fail (at the same time even),
+    which will cause the process of reversion or retrying to commence. See the
+    valid states in the states module to learn more about what other states
+    the tasks and flow being ran can go through.
+
+    **Engine options:**
+
+    +----------------------+-----------------------+------+------------+
+    | Name/key             | Description           | Type | Default    |
+    +======================+=======================+======+============+
+    | ``defer_reverts``    | This option lets you  | bool | ``False``  |
+    |                      | safely nest flows     |      |            |
+    |                      | with retries inside   |      |            |
+    |                      | flows without retries |      |            |
+    |                      | and it still behaves  |      |            |
+    |                      | as a user would       |      |            |
+    |                      | expect (for example   |      |            |
+    |                      | if the retry gets     |      |            |
+    |                      | exhausted it reverts  |      |            |
+    |                      | the outer flow unless |      |            |
+    |                      | the outer flow has a  |      |            |
+    |                      | has a separate retry  |      |            |
+    |                      | behavior).            |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``never_resolve``    | When true, instead    | bool | ``False``  |
+    |                      | of reverting          |      |            |
+    |                      | and trying to resolve |      |            |
+    |                      | a atom failure the    |      |            |
+    |                      | engine will skip      |      |            |
+    |                      | reverting and abort   |      |            |
+    |                      | instead of reverting  |      |            |
+    |                      | and/or retrying.      |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``inject_transient`` | When true, values     | bool | ``True``   |
+    |                      | that are local to     |      |            |
+    |                      | each atoms scope      |      |            |
+    |                      | are injected into     |      |            |
+    |                      | storage into a        |      |            |
+    |                      | transient location    |      |            |
+    |                      | (typically a local    |      |            |
+    |                      | dictionary), when     |      |            |
+    |                      | false those values    |      |            |
+    |                      | are instead persisted |      |            |
+    |                      | into atom details     |      |            |
+    |                      | (and saved in a non-  |      |            |
+    |                      | transient manner).    |      |            |
+    +----------------------+-----------------------+------+------------+
+    """
+
+    NO_RERAISING_STATES = frozenset([states.SUSPENDED, states.SUCCESS])
+    """
+    States that if the engine stops in will **not** cause any potential
+    failures to be reraised. States **not** in this list will cause any
+    retry: str
+    pool: str | None
+    stage: QuotaStage
+    used: int
+    eligible_at: int | float
+    started_at: int | float | None
+
+    @property
+    def is_open(self):
+        return self.stage in (QuotaStage.WAITING, QuotaStage.RUNNING)
+
+    @property
+    def is_closed(self):
+        return not self.is_open
+
+
+def _locked(method):
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
+class RetryQuota:
+    """Track retry streaks by flow and share capacity by pool."""
+
+    def __init__(self, pools=()):
+        self._lock = threading.RLock()
+        self._pools = tuple(pools)
+        self._by_name = {}
+        self._by_retry = {}
+        for p in self._pools:
+            if not isinstance(p, QuotaPool) or p.name in self._by_name:
+                raise ValueError('Invalid or duplicate pool')
+            self._by_name[p.name] = p
+            for r in p.retries:
+                if r in self._by_retry:
+                    raise ValueError('Overlapping retry pools')
+                self._by_retry[r] = p
+        self._entries = {}
+        self._spent = {}
+        self._tallies = dict.fromkeys(('started', 'failed', 'cleared',
+                                      'released', 'exhausted'), 0)
+
+    @property
+    def pools(self):
+        return self._pools
+
+    def pool(self, name):
+        return self._by_name.get(name)
+
+    def pool_for(self, retry):
+        return self._by_retry.get(retry)
+
+    def governs(self, retry):
+        return retry in self._by_retry
+
+    @_locked
+    def fail(self, flow, retry, now):
+        p = self._by_retry[retry]
+        v = self._entries.get((flow, retry))
+        if v and v.stage not in (QuotaStage.RUNNING, QuotaStage.CLEARED):
+            raise ValueError('Cannot record failure while ' + v.stage.value)
+        used = v.used if v and v.is_open else 0
+        if used >= p.max_retries:
+            stage = QuotaStage.EXHAUSTED
+            eligible = now
+            self._tallies['exhausted'] += 1
+        else:
+            stage = QuotaStage.WAITING
+            eligible = now + p.delay_before(used + 1)
+        v = QuotaView(flow, retry, p.name, stage, used, eligible, None)
+        self._entries[flow, retry] = v
+        self._tallies['failed'] += 1
+        return v
+
+    @_locked
+    def start(self, flow, retry, now):
+        v = self._entries[flow, retry]
+        if v.stage != QuotaStage.WAITING or v.eligible_at > now:
+            return False
+        p = self._by_retry[retry]
+        cost = p.cost_of(retry)
+        if cost > self.capacity_left(p.name, now):
+            return False
+        key = (p.name, p.window_of(now))
+        self._spent[key] = self._spent.get(key, 0) + cost
+        self._entries[flow, retry] = replace(v, stage=QuotaStage.RUNNING,
+                                             used=v.used + 1, started_at=now)
+        self._tallies['started'] += 1
+        return True
+
+    @_locked
+    def clear(self, flow, retry, now):
+        v = self._entries.get((flow, retry))
+        if v is None:
+            return None
+        if v.stage == QuotaStage.EXHAUSTED:
+            raise ValueError('Cannot clear an exhausted streak')
+        if v.is_open:
+            self._tallies['cleared'] += 1
+        v = replace(v, stage=QuotaStage.CLEARED, used=0, eligible_at=now,
+                    started_at=None)
+        self._entries[flow, retry] = v
+        return v
+
+    @_locked
+    def release(self, flow, retry, now):
+        v = self._entries[flow, retry]
+        if v.stage != QuotaStage.RUNNING:
+            raise ValueError('Can only release a running retry')
+        v = replace(v, stage=QuotaStage.WAITING, used=v.used - 1,
+                    eligible_at=now, started_at=None)
+        self._entries[flow, retry] = v
+        self._tallies['released'] += 1
+        return v
+
+    @_locked
+    def forget(self, flow, retry):
+        del self._entries[flow, retry]
+
+    def _remove(self, pairs):
+        for key in pairs:
+            del self._entries[key]
+        return len(pairs)
+
+    @_locked
+    def forget_flow(self, flow):
+        return self._remove([k for k in self._entries if k[0] == flow])
+
+    @_locked
+    def prune(self):
+        return self._remove([k for k, v in self._entries.items()
+                             if v.stage == QuotaStage.CLEARED])
+
+    @_locked
+    def entries(self):
+        return list(self._entries)
+
+    @_locked
+    def view(self, flow, retry):
+        return self._entries.get((flow, retry))
+
+    @_locked
+    def views(self, flow):
+        return [v for v in self._entries.values() if v.flow == flow]
+
+    @_locked
+    def retries_left(self, flow, retry):
+        v = self._entries[flow, retry]
+        if v.pool is None or v.stage == QuotaStage.EXHAUSTED:
+            return 0
+        return self._by_retry[retry].max_retries - v.used
+
+    @_locked
+    def capacity_left(self, pool, now):
+        p = self._by_name[pool]
+        return max(0, p.capacity - self._spent.get((pool, p.window_of(now)), 0))
+
+    @_locked
+==> /tmp/quota-pytest <==
+........................................................................ [ 21%]
+........................................................................ [ 42%]
+........................................................................ [ 63%]
+.................................................................
+==> /tmp/quota-retries <==
+..................[?2004hroot@cbeaf5b2f214:/app# grep -n '^    def' taskflow/types/quota.py
+[?2004l44:    def __init__(self, name, retries, max_retries=3, capacity=10, window=60,
+79:    def costs(self):
+82:    def cost_of(self, retry):
+88:    def delay_before(self, retry):
+93:    def window_of(self, now):
+108:    def is_open(self):
+112:    def is_closed(self):
+118:    def wrapped(self, *args, **kwargs):
+127:    def __init__(self, pools=()):
+146:    def pools(self):
+149:    def pool(self, name):
+152:    def pool_for(self, retry):
+155:    def governs(self, retry):
+159:    def fail(self, flow, retry, now):
+178:    def start(self, flow, retry, now):
+194:    def clear(self, flow, retry, now):
+208:    def release(self, flow, retry, now):
+219:    def forget(self, flow, retry):
+222:    def _remove(self, pairs):
+228:    def forget_flow(self, flow):
+232:    def prune(self):
+237:    def entries(self):
+241:    def view(self, flow, retry):
+245:    def views(self, flow):
+249:    def retries_left(self, flow, retry):
+256:    def capacity_left(self, pool, now):
+261:    def due(self, now):
+273:    def next_eligible(self):
+278:    def summary(self):
+285:    def report(self, now):
+299:    def tallies(self):
+303:    def __len__(self):
+307:    def __contains__(self, pair):
+313:    def write(self):
+322:    def read(cls, data, pools, now):
+[?2004hroot@cbeaf5b2f214:/app# sed -n '155,220p' taskflow/types/quota.py; sed -n '103,154p' taskflow/engines/action_engine/engine.py
+[?2004l    def governs(self, retry):
+        return retry in self._by_retry
+
+    @_locked
+    def fail(self, flow, retry, now):
+        p = self._by_retry[retry]
+        v = self._entries.get((flow, retry))
+        if v and v.stage not in (QuotaStage.RUNNING, QuotaStage.CLEARED):
+            raise ValueError('Cannot record failure while ' + v.stage.value)
+        used = v.used if v and v.is_open else 0
+        if used >= p.max_retries:
+            stage = QuotaStage.EXHAUSTED
+            eligible = now
+            self._tallies['exhausted'] += 1
+        else:
+            stage = QuotaStage.WAITING
+            eligible = now + p.delay_before(used + 1)
+        v = QuotaView(flow, retry, p.name, stage, used, eligible, None)
+        self._entries[flow, retry] = v
+        self._tallies['failed'] += 1
+        return v
+
+    @_locked
+    def start(self, flow, retry, now):
+        v = self._entries[flow, retry]
+        if v.stage != QuotaStage.WAITING or v.eligible_at > now:
+            return False
+        p = self._by_retry[retry]
+        cost = p.cost_of(retry)
+        if cost > self.capacity_left(p.name, now):
+            return False
+        key = (p.name, p.window_of(now))
+        self._spent[key] = self._spent.get(key, 0) + cost
+        self._entries[flow, retry] = replace(v, stage=QuotaStage.RUNNING,
+                                             used=v.used + 1, started_at=now)
+        self._tallies['started'] += 1
+        return True
+
+    @_locked
+    def clear(self, flow, retry, now):
+        v = self._entries.get((flow, retry))
+        if v is None:
+            return None
+        if v.stage == QuotaStage.EXHAUSTED:
+            raise ValueError('Cannot clear an exhausted streak')
+        if v.is_open:
+            self._tallies['cleared'] += 1
+        v = replace(v, stage=QuotaStage.CLEARED, used=0, eligible_at=now,
+                    started_at=None)
+        self._entries[flow, retry] = v
+        return v
+
+    @_locked
+    def release(self, flow, retry, now):
+        v = self._entries[flow, retry]
+        if v.stage != QuotaStage.RUNNING:
+            raise ValueError('Can only release a running retry')
+        v = replace(v, stage=QuotaStage.WAITING, used=v.used - 1,
+                    eligible_at=now, started_at=None)
+        self._entries[flow, retry] = v
+        self._tallies['released'] += 1
+        return v
+
+    @_locked
+    def forget(self, flow, retry):
+        del self._entries[flow, retry]
+    task or multiple tasks in the execution graph fail (at the same time even),
+    which will cause the process of reversion or retrying to commence. See the
+    valid states in the states module to learn more about what other states
+    the tasks and flow being ran can go through.
+
+    **Engine options:**
+
+    +----------------------+-----------------------+------+------------+
+    | Name/key             | Description           | Type | Default    |
+    +======================+=======================+======+============+
+    | ``defer_reverts``    | This option lets you  | bool | ``False``  |
+    |                      | safely nest flows     |      |            |
+    |                      | with retries inside   |      |            |
+    |                      | flows without retries |      |            |
+    |                      | and it still behaves  |      |            |
+    |                      | as a user would       |      |            |
+    |                      | expect (for example   |      |            |
+    |                      | if the retry gets     |      |            |
+    |                      | exhausted it reverts  |      |            |
+    |                      | the outer flow unless |      |            |
+    |                      | the outer flow has a  |      |            |
+    |                      | has a separate retry  |      |            |
+    |                      | behavior).            |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``never_resolve``    | When true, instead    | bool | ``False``  |
+    |                      | of reverting          |      |            |
+    |                      | and trying to resolve |      |            |
+    |                      | a atom failure the    |      |            |
+    |                      | engine will skip      |      |            |
+    |                      | reverting and abort   |      |            |
+    |                      | instead of reverting  |      |            |
+    |                      | and/or retrying.      |      |            |
+    +----------------------+-----------------------+------+------------+
+    | ``inject_transient`` | When true, values     | bool | ``True``   |
+    |                      | that are local to     |      |            |
+    |                      | each atoms scope      |      |            |
+    |                      | are injected into     |      |            |
+    |                      | storage into a        |      |            |
+    |                      | transient location    |      |            |
+    |                      | (typically a local    |      |            |
+    |                      | dictionary), when     |      |            |
+    |                      | false those values    |      |            |
+    |                      | are instead persisted |      |            |
+    |                      | into atom details     |      |            |
+    |                      | (and saved in a non-  |      |            |
+    |                      | transient manner).    |      |            |
+    +----------------------+-----------------------+------+------------+
+    """
+
+    NO_RERAISING_STATES = frozenset([states.SUSPENDED, states.SUCCESS])
+    """
+    States that if the engine stops in will **not** cause any potential
+[?2004hroot@cbeaf5b2f214:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p=Path('taskflow/types/quota.py');s=p.read_text().replace('    name: str\n', '    """Immutable limits and per-controller costs for a named pool."""\n\n    name: str\n',1).replace('    def window_of(self, now):\n','    def window_of(self, now):\n        if isinstance(now, int) and isinstance(self.window, int):\n            return now // self.window\n').replace('class QuotaView:\n','class QuotaView:\n    """Snapshot of one controller\'s streak in one flow."""\n\n').replace('        return max(0, p.capacity - self._spent.get((pool, p.window_of(now)), 0))','        return p.capacity - self._spent.get((pool, p.window_of(now)), 0)').replace('        if (not retries or any(not isinstance(r, str) or not r for r in retries)\n                or len(set(retries)) != len(retries)):', '''        if ( M[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[K(
+[?2004l[?2004h>             not retries
+[?2004l[?2004h>             or any(not isinstance(r, str) or not r for r in retries)
+[?2004l[?2004h>             or len(set(retries)) != len(retries)
+[?2004l[?2004h>         ):''').replace("        object.__setattr__(self, '_costs', tuple(costs.get(r, 1) for r in retries))", "        weights = tuple(costs.get(r, 1) for r in retries)\n        object.__setattr__(self, '_costs', weights)").replace('    def write(self):\n','    def write(self):\n        """Encode the state needed for recovery (not configuration)."""\n').replace('            entries, spent = json.loads(payload)\n','''            entries, spent = json.loads(payload)
+[?2004l[?2004h>             if not isinstance(entries, list) or not isinstance(spent, list):
+[?2004l[?2004h>                 raise ValueError('Invalid snapshot tables')
+[?2004l[?2004h> ''').replace('                p = quota.pool_for(retry)','''                if (
+[?2004l[?2004h>                     not isinstance(flow, str)
+[?2004l[?2004h>                     or not isinstance(retry, str) or not retry
+[?2004l[?2004h>                     or (flow, retry) in quota._entries
+[?2004l[?2004h>                     or not _integer(used, 0) or not _number(eligible)
+[?2004l[?2004h>                     or (stage == QuotaStage.CLEARED and used != 0)
+[?2004l[?2004h>                     or (stage == QuotaStage.RUNNING and used == 0)
+[?2004l[?2004h>                 ):
+[?2004l[?2004h>                     raise ValueError('Invalid snapshot entry')
+[?2004l[?2004h>                 p = quota.pool_for(retry)''').replace('                    flow, retry, p.name if p else None, stage, used, eligible, None','                    flow, retry, p.name if p else None, stage, used,\n                    eligible, None').replace('            for name, window, index, cost in spent:', '''            seen = set()
+[?2004l[?2004h>             for name, window, index, cost in spent:
+[?2004l[?2004h>                 if (
+[?2004l[?2004h>                     not isinstance(name, str) or not name
+[?2004l[?2004h>                     or not _number(window) or not window > 0
+[?2004l[?2004h>                     or type(index) is not int or not _integer(cost, 1)
+[?2004l[?2004h>                     or (name, index) in seen
+[?2004l[?2004h>                 ):
+[?2004l[?2004h>                     raise ValueError('Invalid snapshot capacity record')
+[?2004l[?2004h>                 seen.add((name, index))''').replace("            raise exceptions.InvalidFormat('Invalid quota snapshot', cause=e) from e", "            raise exceptions.InvalidFormat(\n                'Invalid quota snapshot', cause=e\n            ) from e");p.write_text(s)
+[?2004l[?2004h> p=Path('taskflow/engines/action_engine/engine.py');s=p.read_text().replace('    **Engine options:**','''    A ``retry_quota`` option may supply a shared
+[?2004l[?2004h>     :class:`~taskflow.types.quota.RetryQuota` for named retry controllers.
+[?2004l[?2004h>     By default no quota is applied.
+[?2004l[?2004h> 
+[?2004l[?2004h>     **Engine options:**''').replace('                            e_failures = self.storage.get_execute_failures()\n', '                            self._raise_flow_failures()\n');a=s.index('                            r_failures = self.storage.');b=s.index('            finally:\n',a);s=s[:a]+s[b:];i=s.index('    def _finish_retry_streaks(');s=s[:i]+'''    def _raise_flow_failures(self):
+[?2004l[?2004h>         execute = self.storage.get_execute_failures()
+[?2004l[?2004h>         revert = self.storage.get_revert_failures()
+[?2004l[?2004h>         # A refusal may coexist with the failure that prompted the retry.
+[?2004l[?2004h>         if self.retry_quota is not None:
+[?2004l[?2004h>             for name, fail in execute.items():
+[?2004l[?2004h>                 if self.retry_quota.governs(name) and fail.check(
+[?2004l[?2004h>                     exc.RetryQuotaExhausted
+[?2004l[?2004h>                 ):
+[?2004l[?2004h>                     fail.reraise()
+[?2004l[?2004h>         failure.Failure.reraise_if_any(
+[?2004l[?2004h>             itertools.chain(execute.values(), revert.values())
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h> '''+s[i:];p.write_text(s)
+[?2004l[?2004h> p=Path('taskflow/engines/action_engine/actions/retry.py');p.write_text(p.read_text().replace('            return self._retry_executor.execute_retry(retry, args, self._start_retry)','            return self._retry_executor.execute_retry(\n                retry, args, self._start_retry\n            )').replace('if view is None or view.stage in (QuotaStage.CLEARED, QuotaStage.RUNNING):','if view is None or view.stage in (\n                QuotaStage.CLEARED, QuotaStage.RUNNING\n            ):'))
+[?2004l[?2004h> p=Path('taskflow/engines/action_engine/executor.py');p.write_text(p.read_text().replace('        fut = self._executor.submit(_execute_retry, retry, arguments, before_execute)','        fut = self._executor.submit(\n            _execute_retry, retry, arguments, before_execute\n        )'))
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@cbeaf5b2f214:/app# PYTHONPATH=. python /tmp/check_quota.py >/tmp/quota-smoke 2>&1; tail -1 /tmp/quota-smoke; tail -c 500 /tmp/quota-{pytest,retries}; git diff --check
+[?2004lquota checks passed
+==> /tmp/quota-pytest <==
+........................................................................ [ 21%]
+........................................................................ [ 42%]
+........................................................................ [ 63%]
+........................................................................ [ 84%]
+......................................
+==> /tmp/quota-retries <==
+........................................................................ [ 57%]
+........
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+
+[7m--More--[K(END)[27m[K[?2004hroot@cbeaf5b2f214:/app# ta-smoke; tail -4 /tmp/quota-{pytest,retries}; git status --short; sed -n '119,161p' taskflow/types/quota.py
+[?2004lbash: ta-smoke: command not found
+tail: option used in invalid context -- 4
+ [31mM[m taskflow/engines/action_engine/actions/retry.py
+ [31mM[m taskflow/engines/action_engine/engine.py
+ [31mM[m taskflow/engines/action_engine/executor.py
+ [31mM[m taskflow/engines/action_engine/runtime.py
+ [31mM[m taskflow/exceptions.py
+[31m??[m taskflow/types/quota.py
+        return self.stage in (QuotaStage.WAITING, QuotaStage.RUNNING)
+
+    @property
+    def is_closed(self):
+        return not self.is_open
+
+
+def _locked(method):
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapped
+
+
+class RetryQuota:
+    """Track retry streaks by flow and share capacity by pool."""
+
+    def __init__(self, pools=()):
+        self._lock = threading.RLock()
+        self._pools = tuple(pools)
+        self._by_name = {}
+        self._by_retry = {}
+        for p in self._pools:
+            if not isinstance(p, QuotaPool) or p.name in self._by_name:
+                raise ValueError('Invalid or duplicate pool')
+            self._by_name[p.name] = p
+            for r in p.retries:
+                if r in self._by_retry:
+                    raise ValueError('Overlapping retry pools')
+                self._by_retry[r] = p
+        self._entries = {}
+        self._spent = {}
+        self._tallies = dict.fromkeys(('started', 'failed', 'cleared',
+                                      'released', 'exhausted'), 0)
+
+    @property
+    def pools(self):
+        return self._pools
+
+    def pool(self, name):
+        return self._by_name.get(name)
+
+[?2004hroot@cbeaf5b2f214:/app# python - <<'PY'
+[?2004l[?2004h> from concurrent.futures import ThreadPoolExecutor
+[?2004l[?2004h> from taskflow.types.quota import QuotaPool, QuotaStage, RetryQuota
+[?2004l[?2004h> p=QuotaPool('p', ['r'], max_retries=2, capacity=10, costs={'r':3}, delay=0)
+[?2004l[?2004h> q=RetryQuota([p]); names=[str(i) for i in range(100)]
+[?2004l[?2004h> for name in names: q.fail(name, 'r', 0)
+[?2004l[?2004h> with ThreadPoolExecutor(16) as ex: started=list(ex.map(lambda n:q.start(n,'r',1), names))
+[?2004l[?2004h> assert sum(started)==3 and q.capacity_left('p',1)==1 and q.tallies()['started']==3
+[?2004l[?2004h> blob=q.write(); restored=RetryQuota.read(blob,[QuotaPool('p',['r'],max_retries=1)],1)
+[?2004l[?2004h> assert restored.summary()['exhausted']==3
+[?2004l[?2004h> assert restored.entries()==q.entries() and not any(restored.tallies().values())
+[?2004l[?2004h> orphaned=RetryQuota.read(blob, [], 1); assert all(orphaned.view(*k).is_closed for k in q.entries())
+[?2004l[?2004h> print('concurrency and restore checks passed')
+[?2004l[?2004h> PY
+[?2004lconcurrency and restore checks passed
+[1]-  Done                    pytest -q taskflow/tests/unit/action_engine taskflow/tests/unit/test_engines.py > /tmp/quota-pytest 2>&1
+[2]+  Done                    pytest -q taskflow/tests/unit/test_retries.py > /tmp/quota-retries 2>&1
+[?2004hroot@cbeaf5b2f214:/app# tail -2 /tmp/quota-smoke; tail -3 /tmp/quota-{pytest,retries}; git diff --check; git status --short
+[?2004l  __import__(import_str)
+quota checks passed
+tail: option used in invalid context -- 3
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K [31mM[m taskflow/engines/action_engine/actions/retry.py
+ [31mM[m taskflow/engines/action_engine/engine.py
+ [31mM[m taskflow/engines/action_engine/executor.py
+ [31mM[m taskflow/engines/action_engine/runtime.py
+ [31mM[m taskflow/exceptions.py
+[31m??[m taskflow/types/quota.py
+[?2004hroot@cbeaf5b2f214:/app# tail -n 2 /tmp/quota-pytest; tail -n 2 /tmp/quota-retries; git --no-pager status --short
+[?2004l-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+341 passed, 127 warnings in 148.61s (0:02:28)
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+124 passed, 1 skipped, 71 warnings in 53.21s
+ [31mM[m taskflow/engines/action_engine/actions/retry.py
+ [31mM[m taskflow/engines/action_engine/engine.py
+ [31mM[m taskflow/engines/action_engine/executor.py
+ [31mM[m taskflow/engines/action_engine/runtime.py
+ [31mM[m taskflow/exceptions.py
+[31m??[m taskflow/types/quota.py
+[?2004hroot@cbeaf5b2f214:/app# 

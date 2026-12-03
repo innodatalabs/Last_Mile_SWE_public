@@ -1,0 +1,1760 @@
+diff --git a/src/db.rs b/src/db.rs
+index a6a3876..34c43cd 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -1349,8 +1349,8 @@ impl Database {
+                 untracked,
+                 PageResolver::new(mem.clone()),
+             )?;
+-            tables.visit_all_pages(|path| {
+-                mem.mark_debug_allocated_page(path.page_number());
++            tables.visit_all_distinct_pages(|page| {
++                mem.mark_debug_allocated_page(page);
+                 Ok(())
+             })?;
+         }
+@@ -1465,7 +1465,9 @@ impl Database {
+                 untracked,
+                 PageResolver::new(mem.clone()),
+             )?;
+-            tables.visit_all_pages(|path| mem.mark_page_allocated(path.page_number()))?;
++            // Pages shared by table clones are reachable from several tables: mark each once, and
++            // check that their references match the persisted shared-page counts
++            tables.visit_all_distinct_pages(|page| mem.mark_page_allocated(page))?;
+             Self::with_recounted_length(root, tables.count_tables()?)
+         };
+ 
+diff --git a/src/multimap_table.rs b/src/multimap_table.rs
+index 3cdaf52..5dbb1eb 100644
+--- a/src/multimap_table.rs
++++ b/src/multimap_table.rs
+@@ -7,6 +7,7 @@ use crate::sync::Mutex;
+ use crate::table::{CompatBorrow, OwnedAccessGuard, ReadableTableMetadata, TableStats};
+ #[cfg(not(feature = "experimental-api-5"))]
+ use crate::tree_store::encode_bounds;
++use crate::tree_store::TreeShape;
+ use crate::tree_store::{
+     AllPageNumbersBtreeIter, BRANCH, Btree, BtreeCursorRange, BtreeHeader, BtreeMut,
+     DynamicCollection, DynamicCollectionType, LEAF, LeafAccessor, MAX_PAIR_LENGTH,
+@@ -116,6 +117,9 @@ enum ValueIterState<'a, V: Key + 'static> {
+ pub struct MultimapValue<'a, V: Key + 'static> {
+     inner: Option<ValueIterState<'a, V>>,
+     remaining: u64,
++    // Root of a removed value subtree that may be shared with a cloned table: on drop, this
++    // table's reference to it is released instead of freeing `free_on_drop`
++    release_on_drop: Option<PageNumber>,
+     freed_pages: Option<Arc<Mutex<Vec<PageNumber>>>>,
+     allocated_pages: Arc<PageTracker>,
+     free_on_drop: Vec<PageNumber>,
+@@ -133,6 +137,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
+         Self {
+             inner: Some(ValueIterState::Subtree(Box::new(inner))),
+             remaining: num_values,
++            release_on_drop: None,
+             freed_pages: None,
+             allocated_pages: Arc::new(PageTracker::closed()),
+             free_on_drop: vec![],
+@@ -148,12 +153,14 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
+         freed_pages: Arc<Mutex<Vec<PageNumber>>>,
+         allocated_pages: Arc<PageTracker>,
+         pages: Vec<PageNumber>,
++        release_on_drop: Option<PageNumber>,
+         guard: Arc<TransactionGuard>,
+         page_allocator: PageAllocator,
+     ) -> Self {
+         Self {
+             inner: Some(ValueIterState::Subtree(Box::new(inner))),
+             remaining: num_values,
++            release_on_drop,
+             freed_pages: Some(freed_pages),
+             free_on_drop: pages,
+             allocated_pages,
+@@ -168,6 +175,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
+         Self {
+             inner: Some(ValueIterState::InlineLeaf(inner)),
+             remaining,
++            release_on_drop: None,
+             freed_pages: None,
+             allocated_pages: Arc::new(PageTracker::closed()),
+             free_on_drop: vec![],
+@@ -207,6 +215,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
+     fn from_collection_free_on_drop(
+         collection: AccessGuard<'a, &'static DynamicCollection<V>>,
+         pages: Vec<PageNumber>,
++        release_on_drop: Option<PageNumber>,
+         freed_pages: Arc<Mutex<Vec<PageNumber>>>,
+         allocated_pages: Arc<PageTracker>,
+         guard: Arc<TransactionGuard>,
+@@ -233,6 +242,7 @@ impl<'a, V: Key + 'static> MultimapValue<'a, V> {
+                     freed_pages,
+                     allocated_pages,
+                     pages,
++                    release_on_drop,
+                     guard,
+                     page_allocator,
+                 )
+@@ -260,7 +270,7 @@ impl<'a, V: Key + 'static> Iterator for MultimapValue<'a, V> {
+         // freed when this `MultimapValue` is dropped (the `remove_all` path). Yielded
+         // guards may outlive the iterator (e.g. via `collect`), so in that case we must
+         // return owned copies rather than references into soon-to-be-freed pages.
+-        let copy_values = !self.free_on_drop.is_empty();
++        let copy_values = !self.free_on_drop.is_empty() || self.release_on_drop.is_some();
+         let guard = match self.inner.as_mut().unwrap() {
+             ValueIterState::Subtree(iter) => match iter.next()? {
+                 Ok(e) => {
+@@ -284,7 +294,7 @@ impl<'a, V: Key + 'static> Iterator for MultimapValue<'a, V> {
+ 
+ impl<V: Key + 'static> DoubleEndedIterator for MultimapValue<'_, V> {
+     fn next_back(&mut self) -> Option<Self::Item> {
+-        let copy_values = !self.free_on_drop.is_empty();
++        let copy_values = !self.free_on_drop.is_empty() || self.release_on_drop.is_some();
+         let guard = match self.inner.as_mut().unwrap() {
+             ValueIterState::Subtree(iter) => match iter.next_back()? {
+                 Ok(e) => {
+@@ -310,6 +320,17 @@ impl<V: Key + 'static> Drop for MultimapValue<'_, V> {
+     fn drop(&mut self) {
+         // Drop our references to the pages that are about to be freed
+         drop(mem::take(&mut self.inner));
++        if let Some(root) = self.release_on_drop {
++            let page_allocator = self.page_allocator.as_ref().unwrap();
++            // Drop cannot report errors: a failed read here leaves pages allocated (a leak that
++            // the next repair reclaims), never a page freed while still referenced
++            let _ = page_allocator.release_dropped(
++                root,
++                TreeShape::Plain,
++                self.freed_pages.as_ref().unwrap(),
++                &self.allocated_pages,
++            );
++        }
+         if !self.free_on_drop.is_empty() {
+             let mut freed_pages = self.freed_pages.as_ref().unwrap().lock().unwrap();
+             for page in &self.free_on_drop {
+@@ -903,7 +924,17 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
+     ) -> Result<MultimapValue<'_, V>> {
+         let iter = if let Some(collection) = self.tree.remove(key.borrow())? {
+             let mut pages = vec![];
+-            if matches!(
++            let mut release_on_drop = None;
++            let sharing = self.page_allocator.sharing().lock().unwrap().active();
++            if sharing
++                && matches!(
++                    collection.value().collection_type(),
++                    DynamicCollectionType::SubtreeV2
++                )
++            {
++                // The subtree may be shared with a cloned table
++                release_on_drop = Some(collection.value().as_subtree().root);
++            } else if matches!(
+                 collection.value().collection_type(),
+                 DynamicCollectionType::SubtreeV2
+             ) {
+@@ -924,6 +955,7 @@ impl<'txn, K: Key + 'static, V: Key + 'static> MultimapTable<'txn, K, V> {
+             MultimapValue::from_collection_free_on_drop(
+                 collection,
+                 pages,
++                release_on_drop,
+                 self.freed_pages.clone(),
+                 self.allocated_pages.clone(),
+                 self.transaction.transaction_guard(),
+diff --git a/src/transactions.rs b/src/transactions.rs
+index 3b9056a..dc78bf5 100644
+--- a/src/transactions.rs
++++ b/src/transactions.rs
+@@ -713,6 +713,30 @@ impl TableNamespace {
+         ))
+     }
+ 
++    #[track_caller]
++    fn clone_table(
++        &mut self,
++        transaction: &WriteTransaction,
++        source: &str,
++        destination: &str,
++        table_type: TableType,
++    ) -> Result<(), TableError> {
++        #[cfg(feature = "logging")]
++        debug!("Cloning table: {source} to {destination}");
++        for name in [source, destination] {
++            if let Some(location) = self.open_tables.get(name) {
++                return Err(TableError::TableAlreadyOpen(name.to_string(), location));
++            }
++        }
++        self.set_dirty(transaction);
++        let result = self.table_tree.clone_table(source, destination, table_type);
++        // A half-made clone (counts updated, catalog not) must not be committed
++        if matches!(result, Err(TableError::Storage(_))) {
++            transaction.poison();
++        }
++        result
++    }
++
+     #[track_caller]
+     fn inner_rename(
+         &mut self,
+@@ -965,6 +989,7 @@ impl WriteTransaction {
+         let initial_layout = mem.get_layout();
+         let page_allocator = PageAllocator::new(mem.clone(), allocation_policy);
+         let tables = TableNamespace::new(root_page, guard.clone(), page_allocator.clone());
++        tables.table_tree.begin_shared_pages()?;
+         let system_tables = SystemNamespace::new(system_page, guard.clone(), page_allocator);
+ 
+         Ok(Self {
+@@ -1058,6 +1083,9 @@ impl WriteTransaction {
+                 Ok(())
+             })
+             .unwrap();
++        // Pages shared by table clones are reached once per table
++        table_pages.sort();
++        table_pages.dedup();
+         println!("Tables");
+         for p in table_pages {
+             assert!(all_allocated.remove(&p));
+@@ -1384,7 +1412,9 @@ impl WriteTransaction {
+         );
+         // Restoring a savepoint that reverted a file format or checksum type change could corrupt
+         // the database
+-        assert_eq!(self.mem.get_version(), savepoint.get_version());
++        // ... except for the upgrade to format version 4, which only adds the ability to share
++        // pages between tables: a savepoint taken before it is restored in the new format
++        assert!(savepoint.get_version() <= self.mem.get_version());
+         self.dirty.store(true, Ordering::Release);
+ 
+         // From the root swap onward the transaction holds half-restored state which must not be
+@@ -1408,10 +1438,11 @@ impl WriteTransaction {
+ 
+         // 1) restore the table tree
+         {
+-            self.tables
+-                .lock()
+-                .unwrap()
+-                .set_root(savepoint.get_user_root());
++            let mut tables = self.tables.lock().unwrap();
++            tables.set_root(savepoint.get_user_root());
++            // The restored tree carries its own shared-page counts. Every page this transaction
++            // allocated is freed below, so none of them stays frozen.
++            tables.table_tree.reload_shared_pages()?;
+         }
+ 
+         // 1a) purge all transactions that happened after the savepoint from the data freed tree
+@@ -1647,6 +1678,55 @@ impl WriteTransaction {
+         }
+     }
+ 
++    /// Creates `destination` as a copy-on-write clone of the table `source`
++    ///
++    /// The clone has the source's key type, value type and current contents (including writes
++    /// made earlier in this transaction). It shares the source's pages instead of copying them,
++    /// so cloning takes constant time and space; a later modification of either table copies only
++    /// the pages it changes, and is never visible through the other table.
++    ///
++    /// Committing a transaction in which a clone succeeded upgrades the database file to format
++    /// version 4, which older versions of redb cannot open.
++    ///
++    /// Like [`Self::rename_table`], an open [`Table`] of `source` may be passed in; it is closed.
++    pub fn clone_table(
++        &self,
++        source: impl TableHandle,
++        destination: impl TableHandle,
++    ) -> Result<(), TableError> {
++        let source_name = source.name().to_string();
++        let destination_name = destination.name().to_string();
++        // Close any table handles passed in before taking the namespace lock
++        drop(source);
++        drop(destination);
++        self.tables.lock().unwrap().clone_table(
++            self,
++            &source_name,
++            &destination_name,
++            TableType::Normal,
++        )
++    }
++
++    /// Creates `destination` as a copy-on-write clone of the multimap table `source`
++    ///
++    /// See [`Self::clone_table`].
++    pub fn clone_multimap_table(
++        &self,
++        source: impl MultimapTableHandle,
++        destination: impl MultimapTableHandle,
++    ) -> Result<(), TableError> {
++        let source_name = source.name().to_string();
++        let destination_name = destination.name().to_string();
++        drop(source);
++        drop(destination);
++        self.tables.lock().unwrap().clone_table(
++            self,
++            &source_name,
++            &destination_name,
++            TableType::Multimap,
++        )
++    }
++
+     /// Rename the given table
+     ///
+     /// A storage error partway through poisons the transaction, so a half-renamed state can
+@@ -1721,7 +1801,7 @@ impl WriteTransaction {
+             .lock()
+             .unwrap()
+             .table_tree
+-            .list_tables(TableType::Normal)
++            .list_user_tables(TableType::Normal)
+             .map(|x| x.into_iter().map(UntypedTableHandle::new))
+     }
+ 
+@@ -1733,7 +1813,7 @@ impl WriteTransaction {
+             .lock()
+             .unwrap()
+             .table_tree
+-            .list_tables(TableType::Multimap)
++            .list_user_tables(TableType::Multimap)
+             .map(|x| x.into_iter().map(UntypedMultimapTableHandle::new))
+     }
+ 
+@@ -1831,15 +1911,23 @@ impl WriteTransaction {
+             self.transaction_id, self.durability, self.two_phase_commit, self.quick_repair
+         );
+         let allocated_pages: Vec<PageNumber> = allocated_pages.into_iter().collect();
+-        match self.durability {
+-            InternalDurability::None => {
+-                self.non_durable_commit(user_root, allocated_pages, stored_data_freed_pages)?;
+-                self.apply_savepoint_state_on_commit();
+-            }
++        let cloned = self
++            .page_allocator()
++            .sharing()
++            .lock()
++            .unwrap()
++            .cloned_in_transaction();
++        self.mem.request_format_upgrade(cloned);
++        let committed = match self.durability {
++            InternalDurability::None => self
++                .non_durable_commit(user_root, allocated_pages, stored_data_freed_pages)
++                .map(|()| self.apply_savepoint_state_on_commit()),
+             InternalDurability::Immediate => {
+-                self.durable_commit(user_root, allocated_pages, header_lock)?;
++                self.durable_commit(user_root, allocated_pages, header_lock)
+             }
+-        }
++        };
++        self.mem.request_format_upgrade(false);
++        committed?;
+ 
+         assert!(
+             self.system_tables
+@@ -1946,7 +2034,7 @@ impl WriteTransaction {
+                     "Page is not allocated: {page:?}"
+                 );
+                 debug_assert!(
+-                    page_allocator.uncommitted(*page),
++                    page_allocator.allocated_by_transaction(*page),
+                     "Page is committed: {page:?}"
+                 );
+             }
+@@ -2880,14 +2968,14 @@ impl ReadTransaction {
+     /// List all the tables
+     pub fn list_tables(&self) -> Result<impl Iterator<Item = UntypedTableHandle>> {
+         self.tree
+-            .list_tables(TableType::Normal)
++            .list_user_tables(TableType::Normal)
+             .map(|x| x.into_iter().map(UntypedTableHandle::new))
+     }
+ 
+     /// List all the multimap tables
+     pub fn list_multimap_tables(&self) -> Result<impl Iterator<Item = UntypedMultimapTableHandle>> {
+         self.tree
+-            .list_tables(TableType::Multimap)
++            .list_user_tables(TableType::Multimap)
+             .map(|x| x.into_iter().map(UntypedMultimapTableHandle::new))
+     }
+ 
+diff --git a/src/tree_store/btree.rs b/src/tree_store/btree.rs
+index 318adeb..2e34278 100644
+--- a/src/tree_store/btree.rs
++++ b/src/tree_store/btree.rs
+@@ -1,5 +1,6 @@
+ use crate::db::TransactionGuard;
+ use crate::sync::Mutex;
++use crate::tree_store::shared_pages::{TreeShape, tree_shape};
+ use crate::tree_store::btree_base::{
+     AccessGuardMut, BRANCH, BranchAccessor, BranchMutator, BtreeHeader, Checksum, DEFERRED, LEAF,
+     LeafAccessor, LeafPageMut, MAX_BTREE_DEPTH, branch_checksum, leaf_checksum,
+@@ -348,9 +349,24 @@ impl UntypedBtreeMut {
+ // a whole tree descent: tables of one WriteTransaction share it and may be written from different
+ // threads. Callers must merge before propagating errors, since pages queued before a failure still
+ // need to be recorded for commit.
+-fn merge_freed_pages(freed_pages: &Mutex<Vec<PageNumber>>, freed: &mut Vec<PageNumber>) {
+-    if !freed.is_empty() {
+-        freed_pages.lock().unwrap().append(freed);
++// Hands the committed pages one operation replaced to the transaction's freed list, through the
++// shared-page bookkeeping unless the tree can never contain shared pages (`shape` is None)
++fn merge_freed_pages(
++    page_allocator: &PageAllocator,
++    freed_pages: &Arc<Mutex<Vec<PageNumber>>>,
++    freed: &mut Vec<PageNumber>,
++    shape: Option<TreeShape>,
++    allocated: &PageTracker,
++) -> Result {
++    if freed.is_empty() {
++        return Ok(());
++    }
++    match shape {
++        Some(shape) => page_allocator.defer_replaced(freed_pages, freed, shape, allocated),
++        None => {
++            freed_pages.lock().unwrap().append(freed);
++            Ok(())
++        }
+     }
+ }
+ 
+@@ -358,6 +374,9 @@ pub(crate) struct BtreeMut<K: Key + 'static, V: Value + 'static> {
+     page_allocator: PageAllocator,
+     transaction_guard: Arc<TransactionGuard>,
+     root: Option<BtreeHeader>,
++    // None for trees that never contain pages shared by table clones (the table catalog and the
++    // shared-page counts themselves)
++    sharing_shape: Option<TreeShape>,
+     freed_pages: Arc<Mutex<Vec<PageNumber>>>,
+     // Scratch list for the pages freed by a single operation, merged into `freed_pages` before
+     // that operation returns. Kept here, instead of allocated per operation, so that its capacity
+@@ -369,6 +388,10 @@ pub(crate) struct BtreeMut<K: Key + 'static, V: Value + 'static> {
+ }
+ 
+ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
++    pub(crate) fn exclude_from_sharing(&mut self) {
++        self.sharing_shape = None;
++    }
++
+     pub(crate) fn new(
+         root: Option<BtreeHeader>,
+         guard: Arc<TransactionGuard>,
+@@ -380,6 +403,7 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+             page_allocator,
+             transaction_guard: guard,
+             root,
++            sharing_shape: Some(tree_shape::<K, V>()),
+             freed_pages,
+             local_freed: vec![],
+             allocated_pages,
+@@ -465,8 +489,15 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+             &self.allocated_pages,
+         );
+         let result = operation.insert(key, value);
+-        merge_freed_pages(&self.freed_pages, &mut self.local_freed);
++        let merged = merge_freed_pages(
++            &self.page_allocator,
++            &self.freed_pages,
++            &mut self.local_freed,
++            self.sharing_shape,
++            &self.allocated_pages,
++        );
+         let (old_value, _) = result?;
++        merged?;
+         Ok(old_value)
+     }
+ 
+@@ -522,8 +553,16 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+             &self.allocated_pages,
+         );
+         let result = operation.delete(key);
+-        merge_freed_pages(&self.freed_pages, &mut self.local_freed);
+-        result
++        let merged = merge_freed_pages(
++            &self.page_allocator,
++            &self.freed_pages,
++            &mut self.local_freed,
++            self.sharing_shape,
++            &self.allocated_pages,
++        );
++        let value = result?;
++        merged?;
++        Ok(value)
+     }
+ 
+     // Removes and returns the leftmost entry in the tree, if any, in a single tree descent.
+@@ -537,8 +576,16 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+         let result = cursor
+             .seek_to(Position::Start)
+             .and_then(|()| cursor.remove_next());
+-        merge_freed_pages(&self.freed_pages, &mut self.local_freed);
+-        result
++        let merged = merge_freed_pages(
++            &self.page_allocator,
++            &self.freed_pages,
++            &mut self.local_freed,
++            self.sharing_shape,
++            &self.allocated_pages,
++        );
++        let value = result?;
++        merged?;
++        Ok(value)
+     }
+ 
+     // Removes and returns the rightmost entry in the tree, if any, in a single tree descent.
+@@ -552,8 +599,16 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+         let result = cursor
+             .seek_to(Position::End)
+             .and_then(|()| cursor.remove_prev());
+-        merge_freed_pages(&self.freed_pages, &mut self.local_freed);
+-        result
++        let merged = merge_freed_pages(
++            &self.page_allocator,
++            &self.freed_pages,
++            &mut self.local_freed,
++            self.sharing_shape,
++            &self.allocated_pages,
++        );
++        let value = result?;
++        merged?;
++        Ok(value)
+     }
+ 
+     #[allow(dead_code)]
+@@ -595,7 +650,6 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+             let page_mut = if self.page_allocator.uncommitted(root.root) {
+                 self.page_allocator.get_page_mut(root.root)?
+             } else {
+-                let mut freed_pages = self.freed_pages.lock().unwrap();
+                 let required: usize = root
+                     .root
+                     .page_size_bytes(self.page_allocator.get_page_size().try_into().unwrap())
+@@ -607,7 +661,13 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+                 let old_page = self.page_allocator.get_page(root.root, PageHint::None)?;
+                 new_page.memory_mut().copy_from_slice(old_page.memory());
+                 drop(old_page);
+-                freed_pages.push(root.root);
++                merge_freed_pages(
++                    &self.page_allocator,
++                    &self.freed_pages,
++                    &mut vec![root.root],
++                    self.sharing_shape,
++                    &self.allocated_pages,
++                )?;
+ 
+                 root.root = new_page.get_page_number();
+                 root.checksum = DEFERRED;
+@@ -655,7 +715,6 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+                 let child_page_mut = if self.page_allocator.uncommitted(child_page) {
+                     self.page_allocator.get_page_mut(child_page)?
+                 } else {
+-                    let mut freed_pages = self.freed_pages.lock().unwrap();
+                     let required: usize = child_page
+                         .page_size_bytes(self.page_allocator.get_page_size().try_into().unwrap())
+                         .try_into()
+@@ -669,7 +728,13 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+                         .memory_mut()
+                         .copy_from_slice(old_child_page.memory());
+                     drop(old_child_page);
+-                    freed_pages.push(child_page);
++                    merge_freed_pages(
++                        &self.page_allocator,
++                        &self.freed_pages,
++                        &mut vec![child_page],
++                        self.sharing_shape,
++                        &self.allocated_pages,
++                    )?;
+ 
+                     let mut mutator = BranchMutator::new(page.memory_mut());
+                     mutator.write_child_page(child_index, new_page.get_page_number(), DEFERRED);
+@@ -794,9 +859,16 @@ impl<K: Key + 'static, V: Value + 'static> BtreeMut<K, V> {
+             poisoned,
+         );
+ 
+-        merge_freed_pages(&self.freed_pages, &mut freed);
++        let merged = merge_freed_pages(
++            &self.page_allocator,
++            &self.freed_pages,
++            &mut freed,
++            self.sharing_shape,
++            &self.allocated_pages,
++        );
+ 
+-        result
++        result?;
++        merged
+     }
+ 
+     fn retain_in_helper<F>(
+@@ -890,8 +962,15 @@ impl<K: Key + 'static, V: MutInPlaceValue + 'static> BtreeMut<K, V> {
+             &self.allocated_pages,
+         );
+         let result = operation.insert(key, &V::from_bytes(&value));
+-        merge_freed_pages(&self.freed_pages, &mut self.local_freed);
++        let merged = merge_freed_pages(
++            &self.page_allocator,
++            &self.freed_pages,
++            &mut self.local_freed,
++            self.sharing_shape,
++            &self.allocated_pages,
++        );
+         let (_, guard) = result?;
++        merged?;
+         Ok(guard)
+     }
+ }
+diff --git a/src/tree_store/btree_cursor.rs b/src/tree_store/btree_cursor.rs
+index 1e5d81f..e61bb6f 100644
+--- a/src/tree_store/btree_cursor.rs
++++ b/src/tree_store/btree_cursor.rs
+@@ -1,5 +1,6 @@
+ use crate::AccessGuard;
+ use crate::sync::Mutex;
++use crate::tree_store::shared_pages::tree_shape;
+ use crate::tree_store::btree_base::{
+     BRANCH, BranchAccessor, LEAF, LeafAccessor, MAX_BTREE_DEPTH, OwnedEntryBuffer,
+     leaf_below_merge_threshold, leaf_fits_one_page, retained_after_removals,
+@@ -1654,19 +1655,27 @@ impl<'a, K: Key + 'static, V: Value + 'static> CursorTree<'a, K, V> {
+         )
+     }
+ 
+-    fn drain_freed(&mut self) {
++    fn drain_freed(&mut self) -> Result {
+         if self.freed.is_empty() {
+-            return;
++            return Ok(());
+         }
+-        let mut master_free_list = self.master_free_list.lock().unwrap();
++        let mut replaced = vec![];
+         for page in self.freed.drain(..) {
+             if !self
+                 .page_allocator
+                 .free_if_uncommitted(page, &self.allocated)
+             {
+-                master_free_list.push(page);
++                replaced.push(page);
+             }
+         }
++        // Replaced pages may be shared with a cloned table: let the shared-page bookkeeping
++        // decide when they are really freed
++        self.page_allocator.defer_replaced(
++            &self.master_free_list,
++            &mut replaced,
++            tree_shape::<K, V>(),
++            &self.allocated,
++        )
+     }
+ }
+ 
+@@ -1972,8 +1981,10 @@ impl<'a, K: Key + 'static, V: Value + 'static> BtreeCursorMut<'a, K, V> {
+         let mut cursor = self.tree.cursor(core::mem::take(&mut self.state));
+         let result = operation(&mut cursor);
+         self.state = cursor.into_state();
+-        self.tree.drain_freed();
+-        result
++        let drained = self.tree.drain_freed();
++        let value = result?;
++        drained?;
++        Ok(value)
+     }
+ }
+ 
+@@ -2267,8 +2278,9 @@ impl<'a, K: Key + 'static, V: Value + 'static> RangeMut<'a, K, V> {
+             Ok(())
+         };
+         *self.end_mut(direction) = parked;
+-        self.tree.drain_freed();
+-        result
++        let drained = self.tree.drain_freed();
++        result?;
++        drained
+     }
+ 
+     // Applies a parked end's pending removals to the tree.
+@@ -2309,7 +2321,8 @@ impl<'a, K: Key + 'static, V: Value + 'static> RangeMut<'a, K, V> {
+             // snapshot and any deferred-removal guards handed to the caller
+             // may share the buffer of the live leaf containing this key.
+             let result = helper.delete_key(key, false);
+-            self.tree.drain_freed();
++            let drained = self.tree.drain_freed();
++            let result = result.and_then(|removed| drained.map(|()| removed));
+             match result {
+                 Ok(removed) => debug_assert!(removed.is_some()),
+                 Err(err) => {
+@@ -2337,8 +2350,10 @@ impl<'a, K: Key + 'static, V: Value + 'static> RangeMut<'a, K, V> {
+             self.poisoned = true;
+         }
+         *self.end_mut(direction) = EndState::Live(state);
+-        self.tree.drain_freed();
+-        result
++        let drained = self.tree.drain_freed();
++        let value = result?;
++        drained?;
++        Ok(value)
+     }
+ 
+     // Whether the live end's current entry is still inside the range bounded
+diff --git a/src/tree_store/mod.rs b/src/tree_store/mod.rs
+index 013e1a9..522f849 100644
+--- a/src/tree_store/mod.rs
++++ b/src/tree_store/mod.rs
+@@ -7,6 +7,7 @@ mod btree_mutator;
+ mod extract_if;
+ mod multimap_btree;
+ mod page_store;
++mod shared_pages;
+ mod table_tree;
+ mod table_tree_base;
+ 
+@@ -32,5 +33,6 @@ pub(crate) use page_store::{
+     TransactionalMemory, WriterLock,
+ };
+ pub use page_store::{InMemoryBackend, Savepoint};
++pub(crate) use shared_pages::{TreeShape, referenced_pages_of};
+ pub(crate) use table_tree::{PageListMut, TableTree, TableTreeMut};
+ pub(crate) use table_tree_base::{InternalTableDefinition, TableType};
+diff --git a/src/tree_store/multimap_btree.rs b/src/tree_store/multimap_btree.rs
+index f7732ac..42f0064 100644
+--- a/src/tree_store/multimap_btree.rs
++++ b/src/tree_store/multimap_btree.rs
+@@ -330,7 +330,7 @@ pub(super) fn finalize_tree_and_subtree_checksums(
+     Ok(root)
+ }
+ 
+-fn parse_subtree_roots<T: Page>(
++pub(crate) fn parse_subtree_roots<T: Page>(
+     page: &T,
+     fixed_key_size: Option<usize>,
+     fixed_value_size: Option<usize>,
+diff --git a/src/tree_store/page_store/header.rs b/src/tree_store/page_store/header.rs
+index 5a45cb6..cf13135 100644
+--- a/src/tree_store/page_store/header.rs
++++ b/src/tree_store/page_store/header.rs
+@@ -3,7 +3,8 @@ use crate::tree_store::btree_base::{BtreeHeader, Checksum};
+ use crate::tree_store::page_store::base::{MAX_PAGE_INDEX, MAX_REGIONS};
+ use crate::tree_store::page_store::layout::{DatabaseLayout, RegionLayout};
+ use crate::tree_store::page_store::page_manager::{
+-    FILE_FORMAT_VERSION1, FILE_FORMAT_VERSION2, FILE_FORMAT_VERSION3, xxh3_checksum,
++    FILE_FORMAT_VERSION1, FILE_FORMAT_VERSION2, FILE_FORMAT_VERSION3, FILE_FORMAT_VERSION4,
++    xxh3_checksum,
+ };
+ use crate::{DatabaseError, Result, StorageError};
+ use alloc::format;
+@@ -440,8 +441,10 @@ impl DatabaseHeader {
+         transaction_id: TransactionId,
+         user_root: Option<BtreeHeader>,
+         system_root: Option<BtreeHeader>,
++        version: u8,
+     ) {
+         let slot = &mut self.transaction_slots[self.primary_slot ^ 1];
++        slot.version = version;
+         slot.transaction_id = transaction_id;
+         slot.user_root = user_root;
+         slot.system_root = system_root;
+@@ -514,10 +517,10 @@ impl TransactionHeader {
+             FILE_FORMAT_VERSION1 | FILE_FORMAT_VERSION2 => {
+                 return Err(DatabaseError::UpgradeRequired(version));
+             }
+-            FILE_FORMAT_VERSION3 => {}
++            FILE_FORMAT_VERSION3 | FILE_FORMAT_VERSION4 => {}
+             _ => {
+                 return Err(StorageError::Corrupted(format!(
+-                    "Expected file format version <= {FILE_FORMAT_VERSION3}, found {version}",
++                    "Expected file format version <= {FILE_FORMAT_VERSION4}, found {version}",
+                 ))
+                 .into());
+             }
+@@ -569,7 +572,7 @@ impl TransactionHeader {
+         if let Some(bytes) = self.corrupt_bytes {
+             return bytes;
+         }
+-        assert_eq!(self.version, FILE_FORMAT_VERSION3);
++        assert!(self.version == FILE_FORMAT_VERSION3 || self.version == FILE_FORMAT_VERSION4);
+         let mut result = [0; TRANSACTION_SIZE];
+         result[VERSION_OFFSET] = self.version;
+         if let Some(header) = self.user_root {
+diff --git a/src/tree_store/page_store/page_manager.rs b/src/tree_store/page_store/page_manager.rs
+index 4a5e30d..531d537 100644
+--- a/src/tree_store/page_store/page_manager.rs
++++ b/src/tree_store/page_store/page_manager.rs
+@@ -19,6 +19,7 @@ use crate::tree_store::page_store::header::{
+ use crate::tree_store::page_store::layout::DatabaseLayout;
+ use crate::tree_store::page_store::region::{Allocators, RegionTracker};
+ use crate::tree_store::page_store::{PageImpl, PageMut, ScopedBorrow, hash128_with_seed};
++use crate::tree_store::shared_pages::{SharedPages, new_shared_pages};
+ use crate::tree_store::{Page, PageNumber, PageTracker};
+ use crate::{DatabaseError, Result, StorageBackend, StorageError};
+ use alloc::boxed::Box;
+@@ -65,6 +66,10 @@ pub(crate) const FILE_FORMAT_VERSION2: u8 = 2;
+ //   This is a system table. It is only written when a savepoint exists
+ // * New persistent savepoint format
+ pub(crate) const FILE_FORMAT_VERSION3: u8 = 3;
++// Same layout as version 3, but B-tree pages may be shared between tables (copy-on-write table
++// clones) and the user tree holds the shared pages' reference counts. Versions that do not know
++// about sharing would free pages still referenced by another table, so they must refuse it.
++pub(crate) const FILE_FORMAT_VERSION4: u8 = 4;
+ 
+ #[derive(Copy, Clone)]
+ pub(crate) enum ShrinkPolicy {
+@@ -177,6 +182,11 @@ pub(crate) struct PageAllocator {
+     mem: Arc<TransactionalMemory>,
+     policy: AllocationPolicy,
+     allocated_since_commit: Arc<UncommittedPages>,
++    // Pages allocated by this transaction that a table clone made shared: they stay allocated
++    // (and are rolled back or committed like any other), but must never again be modified in
++    // place or freed immediately.
++    frozen: Arc<Mutex<PageNumberHashSet>>,
++    sharing: Arc<Mutex<SharedPages>>,
+ }
+ 
+ impl PageAllocator {
+@@ -185,6 +195,45 @@ impl PageAllocator {
+             mem,
+             policy,
+             allocated_since_commit: Arc::new(UncommittedPages::new()),
++            frozen: Arc::new(Mutex::new(PageNumberHashSet::default())),
++            sharing: new_shared_pages(),
++        }
++    }
++
++    pub(crate) fn sharing(&self) -> &Arc<Mutex<SharedPages>> {
++        &self.sharing
++    }
++
++    /// Marks a page allocated by this transaction as shared from now on (see `frozen`)
++    pub(crate) fn freeze(&self, page: PageNumber) {
++        if self.allocated_since_commit.contains(page) {
++            self.frozen.lock().unwrap().insert(page);
++        }
++    }
++
++    /// Whether `page` was allocated by this transaction, including frozen pages
++    pub(crate) fn allocated_by_transaction(&self, page: PageNumber) -> bool {
++        self.allocated_since_commit.contains(page)
++    }
++
++    /// Forgets all frozen pages, e.g. after a savepoint restore freed them
++    pub(crate) fn clear_frozen(&self) {
++        self.frozen.lock().unwrap().clear();
++    }
++
++    /// Frees a page that is no longer referenced at all, immediately if this transaction
++    /// allocated it (frozen or not). Returns false if the caller must defer the free to commit.
++    pub(crate) fn free_unreferenced_if_uncommitted(
++        &self,
++        page: PageNumber,
++        allocated: &PageTracker,
++    ) -> bool {
++        self.frozen.lock().unwrap().remove(&page);
++        if self.allocated_since_commit.remove(page) {
++            self.mem.free(page, allocated);
++            true
++        } else {
++            false
+         }
+     }
+ 
+@@ -197,6 +246,8 @@ impl PageAllocator {
+     /// them. Used by commit and non-durable commit paths to hand the set over
+     /// to `TransactionalMemory`.
+     pub(crate) fn take_allocated_since_commit(&self) -> PageNumberHashSet {
++        // Frozen pages are among them; once committed they are immutable anyway
++        self.frozen.lock().unwrap().clear();
+         self.allocated_since_commit.take_all()
+     }
+ 
+@@ -215,6 +266,7 @@ impl PageAllocator {
+     /// allocated-since-commit set and frees each page.
+     pub(crate) fn rollback_all(&self) {
+         self.mem.debug_assert_no_dirty_pages();
++        self.frozen.lock().unwrap().clear();
+         let drained = self.take_allocated_since_commit();
+         for page in &drained {
+             self.mem.free(*page, &PageTracker::ignore());
+@@ -244,11 +296,15 @@ impl PageAllocator {
+     }
+ 
+     pub(crate) fn free(&self, page: PageNumber, allocated: &PageTracker) {
++        debug_assert!(!self.frozen.lock().unwrap().contains(&page));
+         self.allocated_since_commit.remove(page);
+         self.mem.free(page, allocated);
+     }
+ 
+     pub(crate) fn free_if_uncommitted(&self, page: PageNumber, allocated: &PageTracker) -> bool {
++        if self.frozen.lock().unwrap().contains(&page) {
++            return false;
++        }
+         if self.allocated_since_commit.remove(page) {
+             self.mem.free(page, allocated);
+             true
+@@ -270,8 +326,9 @@ impl PageAllocator {
+         }
+     }
+ 
++    // Whether `page` may be modified in place: allocated by this transaction and not shared
+     pub(crate) fn uncommitted(&self, page: PageNumber) -> bool {
+-        self.allocated_since_commit.contains(page)
++        self.allocated_since_commit.contains(page) && !self.frozen.lock().unwrap().contains(&page)
+     }
+ 
+     pub(crate) fn get_page(&self, page_number: PageNumber, hint: PageHint) -> Result<PageImpl> {
+@@ -649,6 +706,9 @@ pub(crate) struct TransactionalMemory {
+     // While set, no allocator state is persisted and shutdowns are not recorded as clean,
+     // forcing the next open to rebuild the state from the committed trees
+     needs_repair: AtomicBool,
++    // Set by a write transaction that committed a table clone, for the duration of its commit:
++    // the commit is written as file format version 4 (see FILE_FORMAT_VERSION4)
++    format_upgrade_requested: AtomicBool,
+     concurrency_mode: ConcurrencyMode,
+     read_only: bool,
+     // Held for the duration of every header file lock. Ensures in-process threads do not overlap
+@@ -1163,6 +1223,7 @@ impl TransactionalMemory {
+             #[cfg(debug_assertions)]
+             allocated_pages: Arc::new(Mutex::new(PageNumberHashSet::default())),
+             needs_repair: AtomicBool::new(false),
++            format_upgrade_requested: AtomicBool::new(false),
+             concurrency_mode,
+             read_only,
+             in_process_header_lock,
+@@ -1716,6 +1777,7 @@ impl TransactionalMemory {
+         };
+         // Copy the header so that we can release the state lock, while we flush the file
+         let mut header = state.header.clone();
++        let latest_version = state.latest_slot().version;
+         drop(state);
+ 
+         // Crash recovery orders the slots by transaction id, so every commit must be newer than
+@@ -1726,7 +1788,8 @@ impl TransactionalMemory {
+         );
+ 
+         let old_transaction_id = header.secondary_slot().transaction_id;
+-        header.write_secondary_slot(transaction_id, data_root, system_root);
++        let version = self.commit_version(latest_version);
++        header.write_secondary_slot(transaction_id, data_root, system_root, version);
+ 
+         // A hold of its own covers one write and not the flush between them, where the caller
+         // lends none
+@@ -1795,9 +1858,10 @@ impl TransactionalMemory {
+         self.storage.write_barrier();
+ 
+         let mut state = self.state.lock().unwrap();
++        let version = self.commit_version(state.latest_slot().version);
+         state
+             .header
+-            .write_secondary_slot(transaction_id, data_root, system_root);
++            .write_secondary_slot(transaction_id, data_root, system_root, version);
+         state.read_from_secondary = true;
+ 
+         Ok(())
+@@ -1876,6 +1940,23 @@ impl TransactionalMemory {
+         })
+     }
+ 
++    /// Requests (or withdraws the request) that the next commits are written as format version 4
++    pub(crate) fn request_format_upgrade(&self, requested: bool) {
++        self.format_upgrade_requested
++            .store(requested, Ordering::Release);
++    }
++
++    // The version of a commit: format version 4 is sticky, and is entered by a commit that
++    // requested it; everything else keeps the version of the current commit
++    fn commit_version(&self, current: u8) -> u8 {
++        if current == FILE_FORMAT_VERSION4 || self.format_upgrade_requested.load(Ordering::Acquire)
++        {
++            FILE_FORMAT_VERSION4
++        } else {
++            current
++        }
++    }
++
+     pub(crate) fn get_version(&self) -> u8 {
+         let state = self.state.lock().unwrap();
+         state.latest_slot().version
+diff --git a/src/tree_store/page_store/savepoint.rs b/src/tree_store/page_store/savepoint.rs
+index 750c220..9c4c51b 100644
+--- a/src/tree_store/page_store/savepoint.rs
++++ b/src/tree_store/page_store/savepoint.rs
+@@ -2,7 +2,7 @@ use crate::db::TransactionGuard;
+ use crate::transaction_tracker::{
+     LocalSavepointId, SavepointId, TransactionId, TransactionTracker,
+ };
+-use crate::tree_store::page_store::page_manager::FILE_FORMAT_VERSION3;
++use crate::tree_store::page_store::page_manager::{FILE_FORMAT_VERSION3, FILE_FORMAT_VERSION4};
+ use crate::tree_store::{BtreeHeader, TransactionalMemory};
+ use crate::{Result, StorageError, TypeName, Value};
+ use alloc::format;
+@@ -110,7 +110,9 @@ struct PersistentSavepoint {
+ 
+ impl SerializedSavepoint<'_> {
+     pub(crate) fn from_savepoint(savepoint: &Savepoint) -> Self {
+-        assert_eq!(savepoint.version, FILE_FORMAT_VERSION3);
++        assert!(
++            savepoint.version == FILE_FORMAT_VERSION3 || savepoint.version == FILE_FORMAT_VERSION4
++        );
+         let mut result = vec![savepoint.version];
+         result.extend(savepoint.id.0.to_le_bytes());
+         result.extend(savepoint.get_transaction_id().raw_id().to_le_bytes());
+@@ -171,7 +173,7 @@ impl SerializedSavepoint<'_> {
+         }
+         let mut offset = 0;
+         let version = data[offset];
+-        if version != FILE_FORMAT_VERSION3 {
++        if version != FILE_FORMAT_VERSION3 && version != FILE_FORMAT_VERSION4 {
+             return Err(StorageError::Corrupted(format!(
+                 "Unsupported savepoint version: {version}"
+             )));
+diff --git a/src/tree_store/shared_pages.rs b/src/tree_store/shared_pages.rs
+new file mode 100644
+index 0000000..b0e7ce8
+--- /dev/null
++++ b/src/tree_store/shared_pages.rs
+@@ -0,0 +1,290 @@
++//! Reference counts for B-tree pages that are shared between tables by copy-on-write clones.
++//!
++//! A page that is referenced from exactly one place (a table root or a child pointer of a live
++//! page) is exclusively owned and has no entry here. A page referenced from `n >= 2` places has an
++//! entry holding `n`. The counts are lazy: cloning a table only increments the count of its root,
++//! and the children of a shared page only gain a reference when a table stops using the shared
++//! page through a copy of it, because that copy references the same children.
++//!
++//! Shared pages are never modified in place. A table that writes below a shared page copies the
++//! path, exactly as for any committed page, and hands the replaced pages to `defer_replaced()`.
++//! Their children are incremented immediately, the release of the replaced page itself is
++//! deferred to `process_pending()` (run before commit), so the order in which the mutation code
++//! frees pages does not matter.
++
++use crate::types::{Key, TypeName, Value};
++use crate::Result;
++use crate::sync::Mutex;
++use crate::tree_store::btree_base::{BRANCH, BranchAccessor, LEAF};
++use crate::tree_store::multimap_btree::parse_subtree_roots;
++use crate::tree_store::{Page, PageAllocator, PageHint, PageNumber, PageNumberHashMap, PageTracker};
++use alloc::sync::Arc;
++use alloc::vec::Vec;
++
++/// Which pages a page of a tree references besides its branch children.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub(crate) enum TreeShape {
++    /// A normal table, the subtree of a multimap value collection, or any other tree whose leaves
++    /// reference no pages.
++    Plain,
++    /// The main tree of a multimap table: a leaf entry may hold the root of a value subtree.
++    /// The parameter is the fixed width of the multimap's keys, needed to parse its leaves.
++    MultimapMain(Option<usize>),
++}
++
++impl TreeShape {
++    fn subtree_shape(self) -> TreeShape {
++        TreeShape::Plain
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct SharedPages {
++    // Explicit counts, only for pages referenced from at least two places
++    counts: PageNumberHashMap<u64>,
++    // Pages a table replaced by a copy, whose release is still to be applied
++    pending: Vec<(PageNumber, TreeShape)>,
++    // Whether `counts` differs from the persisted copy
++    dirty: bool,
++    // Whether a clone succeeded in the current write transaction
++    cloned: bool,
++    // The data freed list of the current write transaction. Only trees that free into it (the
++    // user tables) can contain shared pages; system trees never take part.
++    data_freed: Option<Arc<Mutex<Vec<PageNumber>>>>,
++}
++
++impl SharedPages {
++    pub(crate) fn begin_transaction(
++        &mut self,
++        counts: PageNumberHashMap<u64>,
++        data_freed: Arc<Mutex<Vec<PageNumber>>>,
++    ) {
++        self.counts = counts;
++        self.pending.clear();
++        self.dirty = false;
++        self.cloned = false;
++        self.data_freed = Some(data_freed);
++    }
++
++    /// Replaces the counts, e.g. with the ones a restored savepoint persisted
++    pub(crate) fn reset_counts(&mut self, counts: PageNumberHashMap<u64>) {
++        self.counts = counts;
++        self.pending.clear();
++        self.dirty = false;
++    }
++
++    /// True while any page may be shared, i.e. while the extra bookkeeping is required
++    pub(crate) fn active(&self) -> bool {
++        !self.counts.is_empty() || !self.pending.is_empty()
++    }
++
++    pub(crate) fn takes_part(&self, freed_list: &Arc<Mutex<Vec<PageNumber>>>) -> bool {
++        self.active()
++            && self
++                .data_freed
++                .as_ref()
++                .is_some_and(|data| Arc::ptr_eq(data, freed_list))
++    }
++
++    pub(crate) fn count(&self, page: PageNumber) -> u64 {
++        self.counts.get(&page).copied().unwrap_or(1)
++    }
++
++    pub(crate) fn counts(&self) -> &PageNumberHashMap<u64> {
++        &self.counts
++    }
++
++    pub(crate) fn is_dirty(&self) -> bool {
++        self.dirty
++    }
++
++    pub(crate) fn mark_persisted(&mut self) {
++        self.dirty = false;
++    }
++
++    pub(crate) fn cloned_in_transaction(&self) -> bool {
++        self.cloned
++    }
++
++    pub(crate) fn record_clone(&mut self, root: Option<PageNumber>) {
++        self.cloned = true;
++        if let Some(root) = root {
++            self.increment(root);
++        }
++    }
++
++    fn increment(&mut self, page: PageNumber) {
++        let count = self.count(page);
++        self.counts.insert(page, count + 1);
++        self.dirty = true;
++    }
++
++    /// Removes one reference to `page`. Returns true if that was the last one, so the caller
++    /// owns the page exclusively and must free it.
++    fn decrement(&mut self, page: PageNumber) -> bool {
++        match self.counts.get(&page).copied() {
++            None => true,
++            Some(2) => {
++                self.counts.remove(&page);
++                self.dirty = true;
++                false
++            }
++            Some(count) => {
++                self.counts.insert(page, count - 1);
++                self.dirty = true;
++                false
++            }
++        }
++    }
++}
++
++/// The pages referenced by `page`: its branch children, and for multimap leaves the roots of the
++/// value subtrees (returned with the subtree's shape).
++pub(crate) fn referenced_pages(
++    page_allocator: &PageAllocator,
++    page_number: PageNumber,
++    shape: TreeShape,
++) -> Result<Vec<(PageNumber, TreeShape)>> {
++    let page = page_allocator.get_page(page_number, PageHint::None)?;
++    referenced_pages_of(&page, shape)
++}
++
++pub(crate) fn referenced_pages_of<T: Page>(
++    page: &T,
++    shape: TreeShape,
++) -> Result<Vec<(PageNumber, TreeShape)>> {
++    let mut result = Vec::new();
++    match page.memory()[0] {
++        BRANCH => {
++            let accessor = BranchAccessor::new(page, None);
++            for i in 0..accessor.count_children() {
++                result.push((accessor.child_page(i).unwrap(), shape));
++            }
++        }
++        LEAF => {
++            if let TreeShape::MultimapMain(fixed_key_size) = shape {
++                for header in parse_subtree_roots(page, fixed_key_size, None) {
++                    result.push((header.root, shape.subtree_shape()));
++                }
++            }
++        }
++        _ => {
++            return Err(crate::StorageError::Corrupted(
++                "Unexpected page type while following shared pages".into(),
++            ));
++        }
++    }
++    Ok(result)
++}
++
++impl PageAllocator {
++    /// Hands over the pages that one operation of a tree replaced by copies (or dropped) and that
++    /// could not be freed immediately. `freed_list` is the tree's freed list.
++    pub(crate) fn defer_replaced(
++        &self,
++        freed_list: &Arc<Mutex<Vec<PageNumber>>>,
++        replaced: &mut Vec<PageNumber>,
++        shape: TreeShape,
++        allocated: &PageTracker,
++    ) -> Result {
++        if replaced.is_empty() {
++            return Ok(());
++        }
++        let sharing = self.sharing();
++        if !sharing.lock().unwrap().takes_part(freed_list) {
++            // Nothing is shared (any more): a page this transaction allocated, but froze for a
++            // clone that is gone since, is owned exclusively and can be freed right away
++            let mut freed = freed_list.lock().unwrap();
++            for page in replaced.drain(..) {
++                if !self.free_unreferenced_if_uncommitted(page, allocated) {
++                    freed.push(page);
++                }
++            }
++            return Ok(());
++        }
++        // The copies reference the same children, so each child gains a reference now. The
++        // replaced page itself loses one later, in process_pending().
++        for page in replaced.drain(..) {
++            let children = referenced_pages(self, page, shape)?;
++            let mut state = sharing.lock().unwrap();
++            for (child, _) in children {
++                state.increment(child);
++            }
++            state.pending.push((page, shape));
++        }
++        Ok(())
++    }
++
++    /// Applies the deferred releases. Must run before the freed list is handed to the commit.
++    pub(crate) fn process_pending_shared(
++        &self,
++        freed_list: &Arc<Mutex<Vec<PageNumber>>>,
++        allocated: &PageTracker,
++    ) -> Result {
++        loop {
++            let pending = core::mem::take(&mut self.sharing().lock().unwrap().pending);
++            if pending.is_empty() {
++                return Ok(());
++            }
++            for (page, shape) in pending {
++                if !self.sharing().lock().unwrap().decrement(page) {
++                    continue;
++                }
++                // The last reference is gone: the page is freed and so are its references to its
++                // children, which all gained one when it was replaced
++                let children = referenced_pages(self, page, shape)?;
++                self.free_released(page, freed_list, allocated);
++                for (child, child_shape) in children {
++                    self.release_dropped(child, child_shape, freed_list, allocated)?;
++                }
++            }
++        }
++    }
++
++    /// Removes a reference to the tree rooted at `page`, freeing every page that is no longer
++    /// referenced. Used when a whole tree (a table or a value subtree) is dropped.
++    pub(crate) fn release_dropped(
++        &self,
++        page: PageNumber,
++        shape: TreeShape,
++        freed_list: &Arc<Mutex<Vec<PageNumber>>>,
++        allocated: &PageTracker,
++    ) -> Result {
++        // Iterative, so that a corrupted, very deep tree cannot overflow the stack
++        let mut stack = alloc::vec![(page, shape)];
++        while let Some((page, shape)) = stack.pop() {
++            if !self.sharing().lock().unwrap().decrement(page) {
++                continue;
++            }
++            let children = referenced_pages(self, page, shape)?;
++            self.free_released(page, freed_list, allocated);
++            stack.extend(children);
++        }
++        Ok(())
++    }
++
++    fn free_released(
++        &self,
++        page: PageNumber,
++        freed_list: &Arc<Mutex<Vec<PageNumber>>>,
++        allocated: &PageTracker,
++    ) {
++        if !self.free_unreferenced_if_uncommitted(page, allocated) {
++            freed_list.lock().unwrap().push(page);
++        }
++    }
++}
++
++/// The shape of a typed tree: multimap main trees store their value collections as
++/// `&DynamicCollection`, whose leaves may reference value subtrees.
++pub(crate) fn tree_shape<K: Key, V: Value>() -> TreeShape {
++    if V::type_name() == TypeName::internal("redb::DynamicCollection") {
++        TreeShape::MultimapMain(K::fixed_width())
++    } else {
++        TreeShape::Plain
++    }
++}
++
++pub(crate) fn new_shared_pages() -> Arc<Mutex<SharedPages>> {
++    Arc::new(Mutex::new(SharedPages::default()))
++}
+diff --git a/src/tree_store/table_tree.rs b/src/tree_store/table_tree.rs
+index 4eff518..a8af241 100644
+--- a/src/tree_store/table_tree.rs
++++ b/src/tree_store/table_tree.rs
+@@ -7,12 +7,14 @@ use crate::tree_store::multimap_btree::{
+     finalize_tree_and_subtree_checksums, verify_tree_and_subtree_checksums,
+ };
+ use crate::tree_store::{
+-    Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, PageAllocator, PageHint,
++    Btree, BtreeCursorRange, BtreeMut, InternalTableDefinition, PageAllocator, PageHint, TreeShape,
++    referenced_pages_of,
+     PageNumber, PageNumberHashMap, PageNumberHashSet, PageResolver, PageTracker, RawBtree,
+     TableType, multimap_btree_stats,
+ };
+ use crate::types::{Key, Value};
+-use crate::{DatabaseStats, Result};
++use crate::{DatabaseStats, Result, StorageError};
++use alloc::format;
+ use alloc::collections::BTreeMap;
+ use alloc::string::String;
+ use alloc::string::ToString;
+@@ -24,6 +26,19 @@ use core::mem;
+ use core::mem::size_of;
+ use core::ops::RangeFull;
+ 
++/// Reference counts of the pages shared between tables by copy-on-write clones (page number ->
++/// number of references, only for pages referenced at least twice). Kept in the user tree, so that
++/// savepoints capture the counts together with the table roots they describe. Hidden from users.
++pub(crate) const SHARED_PAGES_TABLE: &str = "\u{0}redb::shared_page_counts";
++
++fn shared_page_key(page: PageNumber) -> u64 {
++    u64::from_le_bytes(page.to_le_bytes())
++}
++
++fn shared_page_from_key(key: u64) -> PageNumber {
++    PageNumber::from_le_bytes(key.to_le_bytes())
++}
++
+ #[derive(Debug)]
+ #[repr(transparent)]
+ pub(crate) struct PageListMut {
+@@ -166,6 +181,92 @@ impl TableTree {
+         Ok(result)
+     }
+ 
++    // Like list_tables(), without internal tables
++    pub(crate) fn list_user_tables(&self, table_type: TableType) -> Result<Vec<String>> {
++        let mut tables = self.list_tables(table_type)?;
++        tables.retain(|name| name != SHARED_PAGES_TABLE);
++        Ok(tables)
++    }
++
++    /// The persisted reference counts of pages shared by table clones
++    pub(crate) fn shared_page_counts(&self) -> Result<PageNumberHashMap<u64>> {
++        let mut counts = PageNumberHashMap::default();
++        let Some(definition) = self
++            .get_table_untyped(SHARED_PAGES_TABLE, TableType::Normal)
++            .map_err(|e| e.into_storage_error_or_corrupted("Corrupted shared page counts"))?
++        else {
++            return Ok(counts);
++        };
++        let tree: Btree<u64, u64> = Btree::new(
++            definition.root(),
++            PageHint::None,
++            self.tree.transaction_guard().clone(),
++            self.mem.clone(),
++        )?;
++        for entry in tree.range::<RangeFull, u64>(&(..))? {
++            let entry = entry?;
++            let count = entry.value();
++            if count < 2 {
++                return Err(StorageError::Corrupted(format!(
++                    "Invalid shared page count {count}"
++                )));
++            }
++            counts.insert(shared_page_from_key(entry.key()), count);
++        }
++        Ok(counts)
++    }
++
++    /// Visits every page of the user tree exactly once, following pages shared between tables only
++    /// once, and verifies that the number of references to every page reachable from more than one
++    /// place is exactly its persisted shared-page count. Any other page reachable twice is
++    /// reported as corruption.
++    pub(crate) fn visit_all_distinct_pages<F>(&self, mut visitor: F) -> Result
++    where
++        F: FnMut(PageNumber) -> Result,
++    {
++        let counts = self.shared_page_counts()?;
++        // All the pages in the table tree itself
++        self.tree
++            .visit_all_pages(|path| visitor(path.page_number()))?;
++
++        let mut references: PageNumberHashMap<u64> = PageNumberHashMap::default();
++        let mut stack: Vec<(PageNumber, TreeShape)> = vec![];
++        for entry in self.tree.range::<RangeFull, &str>(&(..))? {
++            let definition = entry?.value();
++            if let Some(header) = definition.root() {
++                stack.push((header.root, definition.tree_shape()));
++            }
++        }
++        while let Some((page_number, shape)) = stack.pop() {
++            let references_to_page = references.entry(page_number).or_insert(0);
++            *references_to_page += 1;
++            if *references_to_page > 1 {
++                continue;
++            }
++            visitor(page_number)?;
++            let page = self.mem.get_page(page_number, PageHint::None)?;
++            stack.extend(referenced_pages_of(&page, shape)?);
++        }
++
++        for (page, count) in &references {
++            if *count > 1 && counts.get(page) != Some(count) {
++                return Err(StorageError::Corrupted(format!(
++                    "Page {page:?} overlaps a page that is already allocated: it is referenced {count} times, but its shared page count is {}",
++                    counts.get(page).copied().unwrap_or(1)
++                )));
++            }
++        }
++        for (page, count) in &counts {
++            if references.get(page) != Some(count) {
++                return Err(StorageError::Corrupted(format!(
++                    "Shared page {page:?} has count {count}, but is referenced {} times",
++                    references.get(page).copied().unwrap_or(0)
++                )));
++            }
++        }
++        Ok(())
++    }
++
+     pub(crate) fn get_table_untyped(
+         &self,
+         name: &str,
+@@ -248,14 +349,18 @@ impl TableTreeMut {
+         freed_pages: Arc<Mutex<Vec<PageNumber>>>,
+         allocated_pages: Arc<PageTracker>,
+     ) -> Self {
++        let mut tree = BtreeMut::new(
++            master_root,
++            guard.clone(),
++            page_allocator.clone(),
++            freed_pages.clone(),
++            allocated_pages.clone(),
++        );
++        // The catalog's own pages are never shared, and it is still written during commit, after
++        // the shared-page bookkeeping has been settled
++        tree.exclude_from_sharing();
+         Self {
+-            tree: BtreeMut::new(
+-                master_root,
+-                guard.clone(),
+-                page_allocator.clone(),
+-                freed_pages.clone(),
+-                allocated_pages.clone(),
+-            ),
++            tree,
+             guard,
+             page_allocator,
+             pending_table_updates: BTreeMap::new(),
+@@ -348,9 +453,207 @@ impl TableTreeMut {
+     }
+ 
+     fn flush_inner(&mut self) -> Result<Option<BtreeHeader>> {
++        self.page_allocator
++            .process_pending_shared(&self.freed_pages, &self.allocated_pages)?;
++        self.persist_shared_page_counts()?;
+         self.flush_table_root_updates()?.finalize_dirty_checksums()
+     }
+ 
++    fn table_tree_view(&self) -> Result<TableTree> {
++        TableTree::new(
++            self.tree.get_root(),
++            PageHint::None,
++            self.guard.clone(),
++            self.page_allocator.resolver(),
++        )
++    }
++
++    /// Starts the shared-page bookkeeping of a new write transaction from the persisted counts
++    pub(crate) fn begin_shared_pages(&self) -> Result {
++        let counts = self.table_tree_view()?.shared_page_counts()?;
++        self.page_allocator
++            .sharing()
++            .lock()
++            .unwrap()
++            .begin_transaction(counts, self.freed_pages.clone());
++        Ok(())
++    }
++
++    /// Reloads the counts after the root was replaced (savepoint restore). Every page this
++    /// transaction allocated has been freed, so no page stays frozen.
++    pub(crate) fn reload_shared_pages(&self) -> Result {
++        let counts = self.table_tree_view()?.shared_page_counts()?;
++        self.page_allocator.clear_frozen();
++        self.page_allocator
++            .sharing()
++            .lock()
++            .unwrap()
++            .reset_counts(counts);
++        Ok(())
++    }
++
++    fn persist_shared_page_counts(&mut self) -> Result {
++        let counts = {
++            let sharing = self.page_allocator.sharing().lock().unwrap();
++            if !sharing.is_dirty() {
++                return Ok(());
++            }
++            sharing.counts().clone()
++        };
++        let exists = self.tree.get(&SHARED_PAGES_TABLE)?.is_some();
++        if counts.is_empty() {
++            // Nothing is shared any more: drop the counts table, so that a database whose clones
++            // are all gone returns to exactly the pages it had before
++            if exists {
++                self.drop_shared_page_counts()?;
++            }
++            self.page_allocator.sharing().lock().unwrap().mark_persisted();
++            return Ok(());
++        }
++        let (root, _) = self
++            .get_or_create_table::<u64, u64>(SHARED_PAGES_TABLE, TableType::Normal)
++            .map_err(|e| e.into_storage_error_or_corrupted("Corrupted shared page counts"))?;
++        let mut tree: BtreeMut<u64, u64> = BtreeMut::new(
++            root,
++            self.guard.clone(),
++            self.page_allocator.clone(),
++            self.freed_pages.clone(),
++            self.allocated_pages.clone(),
++        );
++        tree.exclude_from_sharing();
++        let mut stale = vec![];
++        let mut present = PageNumberHashSet::default();
++        for entry in tree.range::<RangeFull, u64>(&(..))? {
++            let entry = entry?;
++            let page = shared_page_from_key(entry.key());
++            if counts.get(&page) == Some(&entry.value()) {
++                present.insert(page);
++            } else {
++                stale.push(entry.key());
++            }
++        }
++        for key in stale {
++            tree.remove(&key)?;
++        }
++        let mut updates: Vec<(u64, u64)> = counts
++            .iter()
++            .filter(|(page, _)| !present.contains(*page))
++            .map(|(page, count)| (shared_page_key(*page), *count))
++            .collect();
++        // Deterministic page allocation, and therefore deterministic file contents
++        updates.sort_unstable();
++        for (key, count) in updates {
++            tree.insert(&key, &count)?;
++        }
++        let length = tree.get_root().map(|header| header.length).unwrap_or_default();
++        self.stage_update_table_root(SHARED_PAGES_TABLE, tree.get_root(), length);
++        self.page_allocator
++            .sharing()
++            .lock()
++            .unwrap()
++            .mark_persisted();
++        Ok(())
++    }
++
++    fn drop_shared_page_counts(&mut self) -> Result {
++        let definition = self
++            .get_table_untyped(SHARED_PAGES_TABLE, TableType::Normal)
++            .map_err(|e| e.into_storage_error_or_corrupted("Corrupted shared page counts"))?;
++        if let Some(header) = definition.and_then(|definition| definition.root()) {
++            // The counts table never shares pages: free all of them
++            let mut pages = vec![];
++            let tree: Btree<u64, u64> = Btree::new(
++                Some(header),
++                PageHint::None,
++                self.guard.clone(),
++                self.page_allocator.resolver(),
++            )?;
++            tree.visit_all_pages(|path| {
++                pages.push(path.page_number());
++                Ok(())
++            })?;
++            drop(tree);
++            let mut freed_pages = self.freed_pages.lock().unwrap();
++            for page in pages {
++                if !self
++                    .page_allocator
++                    .free_if_uncommitted(page, &self.allocated_pages)
++                {
++                    freed_pages.push(page);
++                }
++            }
++        }
++        self.tree.remove(&SHARED_PAGES_TABLE)?;
++        self.pending_table_updates.remove(SHARED_PAGES_TABLE);
++        Ok(())
++    }
++
++    /// Creates `destination` as a copy-on-write clone of `source`: the destination's definition
++    /// references the source's root page, whose shared-page count is incremented.
++    pub(crate) fn clone_table(
++        &mut self,
++        source: &str,
++        destination: &str,
++        table_type: TableType,
++    ) -> Result<(), TableError> {
++        let Some(mut definition) = self.get_table_untyped(source, table_type)? else {
++            return Err(TableError::TableDoesNotExist(source.to_string()));
++        };
++        if destination == source || self.tree.get(&destination)?.is_some() {
++            return Err(TableError::TableExists(destination.to_string()));
++        }
++
++        // Shared pages are never written again, so finalize the checksums the source still has
++        // deferred before its pages become shared
++        let root = definition.root();
++        let finalized = match table_type {
++            TableType::Normal => {
++                let mut tree = UntypedBtreeMut::new(
++                    root,
++                    self.page_allocator.clone(),
++                    self.freed_pages.clone(),
++                    definition.fixed_key_size(),
++                    definition.fixed_value_size(),
++                );
++                tree.finalize_dirty_checksums()?
++            }
++            TableType::Multimap => finalize_tree_and_subtree_checksums(
++                root,
++                definition.fixed_key_size(),
++                definition.fixed_value_size(),
++                self.page_allocator.clone(),
++            )?,
++        };
++        let length = definition.get_length();
++        definition.set_header(finalized, length);
++        if finalized != root || self.pending_table_updates.contains_key(source) {
++            self.pending_table_updates
++                .insert(source.to_string(), (finalized, length, false));
++        }
++
++        if let Some(header) = finalized {
++            // Pages this transaction wrote may still be modified in place by their owner. From
++            // now on they belong to two tables, so freeze them. A committed page only references
++            // committed pages, so the walk stops there.
++            let mut stack = vec![(header.root, definition.tree_shape())];
++            while let Some((page_number, shape)) = stack.pop() {
++                if !self.page_allocator.allocated_by_transaction(page_number) {
++                    continue;
++                }
++                self.page_allocator.freeze(page_number);
++                let page = self.page_allocator.get_page(page_number, PageHint::None)?;
++                stack.extend(referenced_pages_of(&page, shape)?);
++            }
++        }
++        self.page_allocator
++            .sharing()
++            .lock()
++            .unwrap()
++            .record_clone(finalized.map(|header| header.root));
++        self.tree.insert(&destination, &definition)?;
++        Ok(())
++    }
++
+     pub(crate) fn flush_table_root_updates(&mut self) -> Result<&mut Self> {
+         for (name, (new_root, new_length, dirty)) in
+             core::mem::take(&mut self.pending_table_updates)
+@@ -511,6 +814,10 @@ impl TableTreeMut {
+         tree.list_tables(table_type)
+     }
+ 
++    pub(crate) fn list_user_tables(&self, table_type: TableType) -> Result<Vec<String>> {
++        self.table_tree_view()?.list_user_tables(table_type)
++    }
++
+     pub(crate) fn get_table_untyped(
+         &self,
+         name: &str,
+@@ -600,6 +907,21 @@ impl TableTreeMut {
+         table_type: TableType,
+     ) -> Result<bool, TableError> {
+         if let Some(definition) = self.get_table_untyped(name, table_type)? {
++            if self.page_allocator.sharing().lock().unwrap().active() {
++                // Pages may be shared with clones: drop this table's reference to its root, and
++                // free only what is no longer referenced
++                let found = self.tree.remove(&name)?.is_some();
++                self.pending_table_updates.remove(name);
++                if let Some(header) = definition.root() {
++                    self.page_allocator.release_dropped(
++                        header.root,
++                        definition.tree_shape(),
++                        &self.freed_pages,
++                        &self.allocated_pages,
++                    )?;
++                }
++                return Ok(found);
++            }
+             // Collect all pages first, then free them. The walk reads each page to discover
+             // its children, so we must not invalidate any page before the walk completes.
+             let mut pages = vec![];
+@@ -670,6 +992,22 @@ impl TableTreeMut {
+         n: usize,
+         output: &mut BTreeMap<PageNumber, PagePath>,
+     ) -> Result {
++        // A page below a shared page is reachable through several tables' paths, but only one of
++        // them is recorded here, so relocating it would leave the other tables pointing at the old
++        // page. Shared regions therefore stay where they are.
++        let shared: PageNumberHashSet = self
++            .page_allocator
++            .sharing()
++            .lock()
++            .unwrap()
++            .counts()
++            .keys()
++            .copied()
++            .collect();
++        let in_shared_region = |path: &PagePath| {
++            shared.contains(&path.page_number())
++                || path.parents().iter().any(|parent| shared.contains(parent))
++        };
+         for entry in self.tree.range::<RangeFull, &str>(&(..))? {
+             let entry = entry?;
+             let mut definition = entry.value();
+@@ -680,6 +1018,9 @@ impl TableTreeMut {
+             }
+ 
+             definition.visit_all_pages(self.page_allocator.resolver(), PageHint::None, |path| {
++                if in_shared_region(path) {
++                    return Ok(());
++                }
+                 output.insert(path.page_number(), path.clone());
+                 while output.len() > n {
+                     output.pop_first();
+diff --git a/src/tree_store/table_tree_base.rs b/src/tree_store/table_tree_base.rs
+index 74543c4..f157b1e 100644
+--- a/src/tree_store/table_tree_base.rs
++++ b/src/tree_store/table_tree_base.rs
+@@ -1,4 +1,5 @@
+ use crate::sync::Mutex;
++use crate::tree_store::TreeShape;
+ use crate::tree_store::btree::{PagePath, UntypedBtree, UntypedBtreeMut};
+ use crate::tree_store::multimap_btree::{UntypedMultiBtree, relocate_subtrees};
+ use crate::tree_store::{
+@@ -279,6 +280,26 @@ impl InternalTableDefinition {
+         }
+     }
+ 
++    pub(crate) fn root(&self) -> Option<BtreeHeader> {
++        self.private_get_root()
++    }
++
++    pub(crate) fn fixed_key_size(&self) -> Option<usize> {
++        self.private_get_fixed_key_size()
++    }
++
++    pub(crate) fn fixed_value_size(&self) -> Option<usize> {
++        self.private_get_fixed_value_size()
++    }
++
++    /// Which pages the table's pages reference, for following pages shared by table clones
++    pub(crate) fn tree_shape(&self) -> TreeShape {
++        match self.get_type() {
++            TableType::Normal => TreeShape::Plain,
++            TableType::Multimap => TreeShape::MultimapMain(self.private_get_fixed_key_size()),
++        }
++    }
++
+     fn private_get_root(&self) -> Option<BtreeHeader> {
+         match self {
+             InternalTableDefinition::Normal { table_root, .. }

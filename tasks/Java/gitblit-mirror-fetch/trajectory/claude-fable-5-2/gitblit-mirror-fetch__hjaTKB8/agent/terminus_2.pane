@@ -1,0 +1,1929 @@
+[?2004hroot@ad43a04f2d50:/app# cd /app && git status | head && cat src/main/java/com/gitblit/service/MirrorService.java | sed -n 16,220p
+[?2004lHEAD detached at FETCH_HEAD
+nothing to commit, working tree clean
+package com.gitblit.service;
+
+import java.text.MessageFormat;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.RefUpdate.Result;
+import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.lib.StoredConfig;
+import org.eclipse.jgit.transport.CredentialsProvider;
+import org.eclipse.jgit.transport.FetchResult;
+import org.eclipse.jgit.transport.ReceiveCommand;
+import org.eclipse.jgit.transport.ReceiveCommand.Type;
+import org.eclipse.jgit.transport.RemoteConfig;
+import org.eclipse.jgit.transport.TrackingRefUpdate;
+import org.eclipse.jgit.transport.URIish;
+import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import com.gitblit.IStoredSettings;
+import com.gitblit.Keys;
+import com.gitblit.git.ReceiveCommandEvent;
+import com.gitblit.manager.IRepositoryManager;
+import com.gitblit.models.RepositoryModel;
+import com.gitblit.models.UserModel;
+import com.gitblit.tickets.BranchTicketService;
+import com.gitblit.utils.JGitUtils;
+
+/**
+ * The Mirror service handles periodic fetching of mirrored repositories.
+ *
+ * @author James Moger
+ *
+ */
+public class MirrorService implements Runnable {
+
+	private final Logger logger = LoggerFactory.getLogger(MirrorService.class);
+
+	private final Set<String> repairAttempted = Collections.synchronizedSet(new HashSet<String>());
+
+	private final IStoredSettings settings;
+
+	private final IRepositoryManager repositoryManager;
+
+	private AtomicBoolean running = new AtomicBoolean(false);
+
+	private AtomicBoolean forceClose = new AtomicBoolean(false);
+
+	private final UserModel gitblitUser;
+
+	public MirrorService(
+			IStoredSettings settings,
+			IRepositoryManager repositoryManager) {
+
+		this.settings = settings;
+		this.repositoryManager = repositoryManager;
+		this.gitblitUser = new UserModel("gitblit");
+		this.gitblitUser.displayName = "Gitblit";
+	}
+
+	public boolean isReady() {
+		return settings.getBoolean(Keys.git.enableMirroring, false);
+	}
+
+	public boolean isRunning() {
+		return running.get();
+	}
+
+	public void close() {
+		forceClose.set(true);
+	}
+
+	@Override
+	public void run() {
+		if (!isReady()) {
+			return;
+		}
+
+		running.set(true);
+
+		for (String repositoryName : repositoryManager.getRepositoryList()) {
+			if (forceClose.get()) {
+				break;
+			}
+			if (repositoryManager.isCollectingGarbage(repositoryName)) {
+				logger.debug("mirror is skipping {} garbagecollection", repositoryName);
+				continue;
+			}
+			RepositoryModel model = null;
+			Repository repository = null;
+			try {
+				model = repositoryManager.getRepositoryModel(repositoryName);
+				if (!model.isMirror && !model.isBare) {
+					// repository must be a valid bare git mirror
+					logger.debug("mirror is skipping {} !mirror !bare", repositoryName);
+					continue;
+				}
+
+				repository = repositoryManager.getRepository(repositoryName);
+				if (repository == null) {
+					logger.warn("MirrorExecutor is missing repository {}?!?", repositoryName);
+					continue;
+				}
+
+				// automatically repair (some) invalid fetch ref specs
+				if (!repairAttempted.contains(repositoryName)) {
+					repairAttempted.add(repositoryName);
+					JGitUtils.repairFetchSpecs(repository);
+				}
+
+				// find the first mirror remote - there should only be one
+				StoredConfig rc = repository.getConfig();
+				RemoteConfig mirror = null;
+				List<RemoteConfig> configs = RemoteConfig.getAllRemoteConfigs(rc);
+				for (RemoteConfig config : configs) {
+					if (config.isMirror()) {
+						mirror = config;
+						break;
+					}
+				}
+
+				if (mirror == null) {
+					// repository does not have a mirror remote
+					logger.debug("mirror is skipping {} no mirror remote found", repositoryName);
+					continue;
+				}
+
+				logger.debug("checking {} remote {} for ref updates", repositoryName, mirror.getName());
+				final boolean testing = false;
+				Git git = new Git(repository);
+				CredentialsProvider creds = null;
+				URIish fetchUri = mirror.getURIs().get(0);
+				if (fetchUri.getUser() != null && fetchUri.getPass() != null) {
+				    creds = new UsernamePasswordCredentialsProvider(fetchUri.getUser(), fetchUri.getPass());
+				}
+				FetchResult result = git.fetch().setCredentialsProvider(creds).setRemote(mirror.getName()).setDryRun(testing).call();
+				Collection<TrackingRefUpdate> refUpdates = result.getTrackingRefUpdates();
+				if (refUpdates.size() > 0) {
+					ReceiveCommand ticketBranchCmd = null;
+					for (TrackingRefUpdate ru : refUpdates) {
+						StringBuilder sb = new StringBuilder();
+						sb.append("updated mirror ");
+						sb.append(repositoryName);
+						sb.append(" ");
+						sb.append(ru.getRemoteName());
+						sb.append(" -> ");
+						sb.append(ru.getLocalName());
+						if (ru.getResult() == Result.FORCED) {
+							sb.append(" (forced)");
+						}
+						sb.append(" ");
+						sb.append(ru.getOldObjectId() == null ? "" : ru.getOldObjectId().abbreviate(7).name());
+						sb.append("..");
+						sb.append(ru.getNewObjectId() == null ? "" : ru.getNewObjectId().abbreviate(7).name());
+						logger.info(sb.toString());
+
+						if (BranchTicketService.BRANCH.equals(ru.getLocalName())) {
+							ReceiveCommand.Type type = null;
+							switch (ru.getResult()) {
+							case NEW:
+								type = Type.CREATE;
+								break;
+							case FAST_FORWARD:
+								type = Type.UPDATE;
+								break;
+							case FORCED:
+								type = Type.UPDATE_NONFASTFORWARD;
+								break;
+							default:
+								type = null;
+								break;
+							}
+
+							if (type != null) {
+								ticketBranchCmd = new ReceiveCommand(ru.getOldObjectId(),
+									ru.getNewObjectId(), ru.getLocalName(), type);
+							}
+						}
+					}
+
+					if (ticketBranchCmd != null) {
+						repository.fireEvent(new ReceiveCommandEvent(model, ticketBranchCmd));
+					}
+				}
+			} catch (Exception e) {
+				logger.error("Error updating mirror {}", repositoryName, e);
+			} finally {
+				// cleanup
+				if (repository != null) {
+					repository.close();
+				}
+			}
+		}
+
+		running.set(false);
+	}
+}
+[?2004hroot@ad43a04f2d50:/app# grep -n -i 'mirror' src/main/java/com/gitblit/manager/RepositoryManager.java; grep -n -B12 -A6 'git.mirrorPeriod' src/main/distrib/data/defaults.properties; grep -rn 'baseFolder' src/main/java/com/gitblit/manager/RuntimeManager.java | head -20
+[?2004l[32m[K81[m[K[36m[K:[m[Kimport com.gitblit.service.[01;31m[KMirror[m[KService;
+[32m[K98[m[K[36m[K:[m[K * also starts services to [01;31m[Kmirror[m[K, index, and cleanup repositories.
+[32m[K132[m[K[36m[K:[m[K	private [01;31m[KMirror[m[KService [01;31m[Kmirror[m[KExecutor;
+[32m[K166[m[K[36m[K:[m[K		configure[01;31m[KMirror[m[KExecutor();
+[32m[K180[m[K[36m[K:[m[K		[01;31m[Kmirror[m[KExecutor.close();
+[32m[K932[m[K[36m[K:[m[K				model.is[01;31m[KMirror[m[K = config.getBoolean("remote", "origin", "[01;31m[Kmirror[m[K", false);
+[32m[K1912[m[K[36m[K:[m[K	protected void configure[01;31m[KMirror[m[KExecutor() {
+[32m[K1913[m[K[36m[K:[m[K		[01;31m[Kmirror[m[KExecutor = new [01;31m[KMirror[m[KService(settings, this);
+[32m[K1914[m[K[36m[K:[m[K		if ([01;31m[Kmirror[m[KExecutor.isReady()) {
+[32m[K1915[m[K[36m[K:[m[K			int mins = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.[01;31m[Kmirror[m[KPeriod, "30 mins"), 5);
+[32m[K1917[m[K[36m[K:[m[K			scheduledExecutor.scheduleAtFixedRate([01;31m[Kmirror[m[KExecutor, delay, mins,  TimeUnit.MINUTES);
+[32m[K1918[m[K[36m[K:[m[K			logger.info("[01;31m[KMirror[m[K service will fetch updates every {} minutes.", mins);
+[32m[K1919[m[K[36m[K:[m[K			logger.info("Next scheduled [01;31m[Kmirror[m[K fetch is in {} minutes", delay);
+[32m[K1921[m[K[36m[K:[m[K			logger.info("[01;31m[KMirror[m[K service is disabled.");
+[32m[K405[m[K[36m[K-[m[K# 3. Gitblit will automatically repair any invalid fetch refspecs with a "//"
+[32m[K406[m[K[36m[K-[m[K#    sequence.
+[32m[K407[m[K[36m[K-[m[K#
+[32m[K408[m[K[36m[K-[m[K# SINCE 1.4.0
+[32m[K409[m[K[36m[K-[m[K# RESTART REQUIRED
+[32m[K410[m[K[36m[K-[m[Kgit.enableMirroring = false
+[32m[K411[m[K[36m[K-[m[K
+[32m[K412[m[K[36m[K-[m[K# Specify the period between update checks for mirrored repositories.
+[32m[K413[m[K[36m[K-[m[K# The shortest period you may specify between mirror update checks is 5 mins.
+[32m[K414[m[K[36m[K-[m[K#
+[32m[K415[m[K[36m[K-[m[K# SINCE 1.4.0
+[32m[K416[m[K[36m[K-[m[K# RESTART REQUIRED
+[32m[K417[m[K[36m[K:[m[K[01;31m[Kgit.mirrorPeriod[m[K = 30 mins
+[32m[K418[m[K[36m[K-[m[K
+[32m[K419[m[K[36m[K-[m[K# Number of bytes of a pack file to load into memory in a single read operation.
+[32m[K420[m[K[36m[K-[m[K# This is the "page size" of the JGit buffer cache, used for all pack access
+[32m[K421[m[K[36m[K-[m[K# operations. All disk IO occurs as single window reads. Setting this too large
+[32m[K422[m[K[36m[K-[m[K# may cause the process to load more data than is required; setting this too small
+[32m[K423[m[K[36m[K-[m[K# may increase the frequency of read() system calls.
+54:	private File baseFolder;
+66:	public RuntimeManager(IStoredSettings settings, XssFilter xssFilter, File baseFolder) {
+71:		this.baseFolder = baseFolder == null ? new File("") : baseFolder;
+76:		logger.info("Basefolder  : " + baseFolder.getAbsolutePath());
+98:		return baseFolder;
+103:		this.baseFolder = folder;
+206:		return com.gitblit.utils.FileUtils.resolveParameter(Constants.baseFolder$,
+207:				baseFolder, fileOrFolder);
+[?2004hroot@ad43a04f2d50:/app# clear; sed -n 130,185p src/main/java/com/gitblit/service/MirrorService.java
+[?2004l[H[J[3J				}
+
+				// find the first mirror remote - there should only be one
+				StoredConfig rc = repository.getConfig();
+				RemoteConfig mirror = null;
+				List<RemoteConfig> configs = RemoteConfig.getAllRemoteConfigs(rc);
+				for (RemoteConfig config : configs) {
+					if (config.isMirror()) {
+						mirror = config;
+						break;
+					}
+				}
+
+				if (mirror == null) {
+					// repository does not have a mirror remote
+					logger.debug("mirror is skipping {} no mirror remote found", repositoryName);
+					continue;
+				}
+
+				logger.debug("checking {} remote {} for ref updates", repositoryName, mirror.getName());
+				final boolean testing = false;
+				Git git = new Git(repository);
+				CredentialsProvider creds = null;
+				URIish fetchUri = mirror.getURIs().get(0);
+				if (fetchUri.getUser() != null && fetchUri.getPass() != null) {
+				    creds = new UsernamePasswordCredentialsProvider(fetchUri.getUser(), fetchUri.getPass());
+				}
+				FetchResult result = git.fetch().setCredentialsProvider(creds).setRemote(mirror.getName()).setDryRun(testing).call();
+				Collection<TrackingRefUpdate> refUpdates = result.getTrackingRefUpdates();
+				if (refUpdates.size() > 0) {
+					ReceiveCommand ticketBranchCmd = null;
+					for (TrackingRefUpdate ru : refUpdates) {
+						StringBuilder sb = new StringBuilder();
+						sb.append("updated mirror ");
+						sb.append(repositoryName);
+						sb.append(" ");
+						sb.append(ru.getRemoteName());
+						sb.append(" -> ");
+						sb.append(ru.getLocalName());
+						if (ru.getResult() == Result.FORCED) {
+							sb.append(" (forced)");
+						}
+						sb.append(" ");
+						sb.append(ru.getOldObjectId() == null ? "" : ru.getOldObjectId().abbreviate(7).name());
+						sb.append("..");
+						sb.append(ru.getNewObjectId() == null ? "" : ru.getNewObjectId().abbreviate(7).name());
+						logger.info(sb.toString());
+
+						if (BranchTicketService.BRANCH.equals(ru.getLocalName())) {
+							ReceiveCommand.Type type = null;
+							switch (ru.getResult()) {
+							case NEW:
+								type = Type.CREATE;
+								break;
+							case FAST_FORWARD:
+								type = Type.UPDATE;
+[?2004hroot@ad43a04f2d50:/app# sed -n 1908,1924p src/main/java/com/gitblit/manager/RepositoryManager.java; grep -n 'convertFrequencyToMinutes' -A12 src/main/java/com/gitblit/utils/TimeUtils.java | head -30; grep -n 'public .*(' src/main/java/com/gitblit/IStoredSettings.java; grep -n 'getFileOrFolder' src/main/java/com/gitblit/manager/*.java | head; ls src/test/java/com/gitblit/tests | head -5; ls src/main/java/com/gitblit/service
+[?2004l			logger.info("Garbage Collector (GC) is disabled.");
+		}
+	}
+
+	protected void configureMirrorExecutor() {
+		mirrorExecutor = new MirrorService(settings, this);
+		if (mirrorExecutor.isReady()) {
+			int mins = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, "30 mins"), 5);
+			int delay = 1;
+			scheduledExecutor.scheduleAtFixedRate(mirrorExecutor, delay, mins,  TimeUnit.MINUTES);
+			logger.info("Mirror service will fetch updates every {} minutes.", mins);
+			logger.info("Next scheduled mirror fetch is in {} minutes", delay);
+		} else {
+			logger.info("Mirror service is disabled.");
+		}
+	}
+
+403:	public static int convertFrequencyToMinutes(String frequency, int minimumMins) {
+404-		// parse the frequency
+405-		frequency = frequency.toLowerCase();
+406-		int mins = minimumMins;
+407-		if (!StringUtils.isEmpty(frequency)) {
+408-			try {
+409-				String str = frequency.trim();
+410-				if (frequency.indexOf(' ') > -1) {
+411-					str = str.substring(0, str.indexOf(' ')).trim();
+412-				}
+413-				mins = (int) Float.parseFloat(str);
+414-			} catch (NumberFormatException e) {
+415-			}
+[32m[K45[m[K[36m[K:[m[K	[01;31m[Kpublic IStoredSettings([m[KClass<? extends IStoredSettings> clazz) {
+[32m[K64[m[K[36m[K:[m[K	[01;31m[Kpublic List<String> getAllKeys([m[KString startingWith) {
+[32m[K90[m[K[36m[K:[m[K	[01;31m[Kpublic boolean getBoolean([m[KString name, boolean defaultValue) {
+[32m[K110[m[K[36m[K:[m[K	[01;31m[Kpublic int getInteger([m[KString name, int defaultValue) {
+[32m[K135[m[K[36m[K:[m[K	[01;31m[Kpublic long getLong([m[KString name, long defaultValue) {
+[32m[K158[m[K[36m[K:[m[K	[01;31m[Kpublic int getFilesize([m[KString name, int defaultValue) {
+[32m[K173[m[K[36m[K:[m[K	[01;31m[Kpublic long getFilesize([m[KString key, long defaultValue) {
+[32m[K190[m[K[36m[K:[m[K	[01;31m[Kpublic char getChar([m[KString name, char defaultValue) {
+[32m[K210[m[K[36m[K:[m[K	[01;31m[Kpublic String getString([m[KString name, String defaultValue) {
+[32m[K228[m[K[36m[K:[m[K	[01;31m[Kpublic String getRequiredString([m[KString name) {
+[32m[K245[m[K[36m[K:[m[K	[01;31m[Kpublic List<String> getStrings([m[KString name) {
+[32m[K257[m[K[36m[K:[m[K	[01;31m[Kpublic List<String> getStrings([m[KString name, String separator) {
+[32m[K273[m[K[36m[K:[m[K	[01;31m[Kpublic List<Integer> getIntegers([m[KString name) {
+[32m[K285[m[K[36m[K:[m[K	[01;31m[Kpublic List<Integer> getIntegers([m[KString name, String separator) {
+[32m[K308[m[K[36m[K:[m[K	[01;31m[Kpublic Map<String, String> getMap([m[KString name) {
+[32m[K325[m[K[36m[K:[m[K	[01;31m[Kpublic void overrideSetting([m[KString key, String value) {
+[32m[K335[m[K[36m[K:[m[K	[01;31m[Kpublic void overrideSetting([m[KString key, int value) {
+[32m[K345[m[K[36m[K:[m[K	[01;31m[Kpublic void overrideSetting([m[KString key, boolean value) {
+[32m[K355[m[K[36m[K:[m[K	[01;31m[Kpublic boolean hasSettings([m[KString key) {
+[32m[K364[m[K[36m[K:[m[K	[01;31m[Kpublic void removeSetting([m[KString key) {
+[32m[K375[m[K[36m[K:[m[K	[01;31m[Kpublic abstract boolean saveSettings([m[K);
+[32m[K385[m[K[36m[K:[m[K	[01;31m[Kpublic abstract boolean saveSettings([m[KMap<String, String> updatedSettings);
+[32m[K392[m[K[36m[K:[m[K	[01;31m[Kpublic void merge([m[KIStoredSettings settings) {
+src/main/java/com/gitblit/manager/FederationManager.java:106:		return runtimeManager.getFileOrFolder(Keys.federation.proposalsFolder, "${baseFolder}/proposals");
+src/main/java/com/gitblit/manager/FilestoreManager.java:358:		return runtimeManager.getFileOrFolder(Keys.filestore.storageFolder, "${baseFolder}/lfs");
+src/main/java/com/gitblit/manager/GitblitManager.java:584:	public File getFileOrFolder(String key, String defaultFileOrFolder) {
+src/main/java/com/gitblit/manager/GitblitManager.java:585:		return runtimeManager.getFileOrFolder(key, defaultFileOrFolder);
+src/main/java/com/gitblit/manager/GitblitManager.java:589:	public File getFileOrFolder(String fileOrFolder) {
+src/main/java/com/gitblit/manager/GitblitManager.java:590:		return runtimeManager.getFileOrFolder(fileOrFolder);
+src/main/java/com/gitblit/manager/IRuntimeManager.java:92:	File getFileOrFolder(String key, String defaultFileOrFolder);
+src/main/java/com/gitblit/manager/IRuntimeManager.java:104:	File getFileOrFolder(String fileOrFolder);
+src/main/java/com/gitblit/manager/PluginManager.java:109:		File dir = runtimeManager.getFileOrFolder(Keys.plugins.folder, "${baseFolder}/plugins");
+src/main/java/com/gitblit/manager/PluginManager.java:238:			File pFolder = runtimeManager.getFileOrFolder(Keys.plugins.folder, "${baseFolder}/plugins");
+ArrayUtilsTest.java
+AuthenticationManagerTest.java
+Base64Test.java
+BranchTicketServiceTest.java
+ByteFormatTest.java
+FederationPullService.java    LdapSyncService.java       LuceneService.java  MirrorService.java
+GarbageCollectorService.java  LuceneRepoIndexStore.java  MailService.java
+[?2004hroot@ad43a04f2d50:/app# clear; python3 - <<'EOF'
+[?2004l[?2004h> p='src/main/distrib/data/defaults.properties'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> anchor='git.mirrorPeriod = 30 mins\n'
+[?2004l[?2004h> assert anchor in s
+[?2004l[?2004h> add='''
+[?2004l[?2004h> # The maximum number of mirror fetches that may be in progress at once.
+[?2004l[?2004h> # A value below 1 means 1.
+[?2004l[?2004h> #
+[?2004l[?2004h> # SINCE 1.9.0
+[?2004l[?2004h> # RESTART REQUIRED
+[?2004l[?2004h> git.mirrorMaxConcurrentFetches = 4
+[?2004l[?2004h> 
+[?2004l[?2004h> # The number of fetches in a row that an origin host may be sent without
+[?2004l[?2004h> # answering. A host whose last allowed fetch fails is suspended and none of its
+[?2004l[?2004h> # mirrors is fetched until an administrator resumes it. A value below 1 means 1.
+[?2004l[?2004h> #
+[?2004l[?2004h> # SINCE 1.9.0
+[?2004l[?2004h> # RESTART REQUIRED
+[?2004l[?2004h> git.mirrorFailureLimit = 5
+[?2004l[?2004h> 
+[?2004l[?2004h> # The wait before a failed mirror fetch is retried. The wait doubles with each
+[?2004l[?2004h> # further failure at the same origin host but never exceeds git.mirrorPeriod.
+[?2004l[?2004h> # The shortest retry delay you may specify is 1 min.
+[?2004l[?2004h> #
+[?2004l[?2004h> # SINCE 1.9.0
+[?2004l[?2004h> # RESTART REQUIRED
+[?2004l[?2004h> git.mirrorRetryDelay = 5 mins
+[?2004l[?2004h> 
+[?2004l[?2004h> # Origin hosts from which mirrors are never fetched.
+[?2004l[?2004h> #
+[?2004l[?2004h> # SPACE-DELIMITED
+[?2004l[?2004h> # SINCE 1.9.0
+[?2004l[?2004h> # RESTART REQUIRED
+[?2004l[?2004h> git.mirrorBlockedHosts =
+[?2004l[?2004h> 
+[?2004l[?2004h> # The file in which the mirror service keeps its fetch plan (retry waits,
+[?2004l[?2004h> # per-host state, suspended hosts) so that it survives a restart.
+[?2004l[?2004h> #
+[?2004l[?2004h> # SINCE 1.9.0
+[?2004l[?2004h> # RESTART REQUIRED
+[?2004l[?2004h> # BASEFOLDER
+[?2004l[?2004h> git.mirrorPlanFile = ${baseFolder}/mirrors.plan
+[?2004l[?2004h> '''
+[?2004l[?2004h> s=s.replace(anchor,anchor+add,1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@ad43a04f2d50:/app# mkdir -p src/main/java/com/gitblit/service/fetchplan && cd src/main/java/com/gitblit/service/fetchplan
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cat > FetchOutcome.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service.fetchplan;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * How a mirror fetch ended.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public enum FetchOutcome {
+[?2004l[?2004h>     UPDATED("updated", true), UNCHANGED("unchanged", true), FAILED("failed", false);
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final String label;
+[?2004l[?2004h>     private final boolean answer;
+[?2004l[?2004h> 
+[?2004l[?2004h>     FetchOutcome(String label, boolean answer) {
+[?2004l[?2004h>         this.label = label;
+[?2004l[?2004h>         this.answer = answer;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public String label() {
+[?2004l[?2004h>         return label;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isAnswer() {
+[?2004l[?2004h>         return answer;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cat > MirrorStage.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service.fetchplan;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * The stage of a mirror in the fetch plan.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public enum MirrorStage {
+[?2004l[?2004h>     WAITING("waiting"), FETCHING("fetching");
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final String label;
+[?2004l[?2004h> 
+[?2004l[?2004h>     MirrorStage(String label) {
+[?2004l[?2004h>         this.label = label;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public String label() {
+[?2004l[?2004h>         return label;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cat > HostStage.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service.fetchplan;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * The stage of an origin host in the fetch plan.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public enum HostStage {
+[?2004l[?2004h>     ACTIVE("active", false), SUSPENDED("suspended", true), BLOCKED("blocked", true);
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final String label;
+[?2004l[?2004h>     private final boolean closed;
+[?2004l[?2004h> 
+[?2004l[?2004h>     HostStage(String label, boolean closed) {
+[?2004l[?2004h>         this.label = label;
+[?2004l[?2004h>         this.closed = closed;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public String label() {
+[?2004l[?2004h>         return label;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isClosed() {
+[?2004l[?2004h>         return closed;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cat > MirrorStatus.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service.fetchplan;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * Immutable snapshot of a mirror in the fetch plan.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public final class MirrorStatus {
+[?2004l[?2004h>     private final String repository;
+[?2004l[?2004h>     private final String host;
+[?2004l[?2004h>     private final MirrorStage stage;
+[?2004l[?2004h>     private final long eligibleAt;
+[?2004l[?2004h>     private final long lastAnswered;
+[?2004l[?2004h> 
+[?2004l[?2004h>     MirrorStatus(String repository, String host, MirrorStage stage, long eligibleAt, long lastAnswered) {
+[?2004l[?2004h>         this.repository = repository;
+[?2004l[?2004h>         this.host = host;
+[?2004l[?2004h>         this.stage = stage;
+[?2004l[?2004h>         this.eligibleAt = eligibleAt;
+[?2004l[?2004h>         this.lastAnswered = lastAnswered;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public String repository() {
+[?2004l[?2004h>         return repository;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public String host() {
+[?2004l[?2004h>         return host;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public MirrorStage stage() {
+[?2004l[?2004h>         return stage;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long eligibleAt() {
+[?2004l[?2004h>         return eligibleAt;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long lastAnswered() {
+[?2004l[?2004h>         return lastAnswered;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public String toString() {
+[?2004l[?2004h>         return repository + "@" + host + " " + stage.label() + " eligibleAt=" + eligibleAt
+[?2004l[?2004h>                 + " lastAnswered=" + lastAnswered;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cat > HostStatus.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service.fetchplan;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * Immutable snapshot of an origin host in the fetch plan.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public final class HostStatus {
+[?2004l[?2004h>     private final String host;
+[?2004l[?2004h>     private final HostStage stage;
+[?2004l[?2004h>     private final int used;
+[?2004l[?2004h>     private final long lastAnswered;
+[?2004l[?2004h>     private final int mirrors;
+[?2004l[?2004h> 
+[?2004l[?2004h>     HostStatus(String host, HostStage stage, int used, long lastAnswered, int mirrors) {
+[?2004l[?2004h>         this.host = host;
+[?2004l[?2004h>         this.stage = stage;
+[?2004l[?2004h>         this.used = used;
+[?2004l[?2004h>         this.lastAnswered = lastAnswered;
+[?2004l[?2004h>         this.mirrors = mirrors;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public String host() {
+[?2004l[?2004h>         return host;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public HostStage stage() {
+[?2004l[?2004h>         return stage;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int used() {
+[?2004l[?2004h>         return used;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long lastAnswered() {
+[?2004l[?2004h>         return lastAnswered;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int mirrors() {
+[?2004l[?2004h>         return mirrors;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isOpen() {
+[?2004l[?2004h>         return !stage.isClosed();
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isClosed() {
+[?2004l[?2004h>         return stage.isClosed();
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public String toString() {
+[?2004l[?2004h>         return host + " " + stage.label() + " used=" + used + " lastAnswered=" + lastAnswered
+[?2004l[?2004h>                 + " mirrors=" + mirrors;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cat > FetchPolicy.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service.fetchplan;
+[?2004l[?2004h> 
+[?2004l[?2004h> import java.util.Collections;
+[?2004l[?2004h> import java.util.HashSet;
+[?2004l[?2004h> import java.util.List;
+[?2004l[?2004h> import java.util.Set;
+[?2004l[?2004h> 
+[?2004l[?2004h> import com.gitblit.IStoredSettings;
+[?2004l[?2004h> import com.gitblit.Keys;
+[?2004l[?2004h> import com.gitblit.utils.TimeUtils;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * The immutable limits a {@link FetchPlanner} works under.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public final class FetchPolicy {
+[?2004l[?2004h> 
+[?2004l[?2004h>     public static final int DEFAULT_MAX_CONCURRENT = 4;
+[?2004l[?2004h>     public static final int DEFAULT_FAILURE_LIMIT = 5;
+[?2004l[?2004h>     public static final String DEFAULT_RETRY_DELAY = "5 mins";
+[?2004l[?2004h>     public static final String DEFAULT_PERIOD = "30 mins";
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final int maxConcurrent;
+[?2004l[?2004h>     private final int failureLimit;
+[?2004l[?2004h>     private final long retryDelay;
+[?2004l[?2004h>     private final long period;
+[?2004l[?2004h>     private final Set<String> blocked;
+[?2004l[?2004h> 
+[?2004l[?2004h>     public FetchPolicy(int maxConcurrent, int failureLimit, long retryDelay, long period) {
+[?2004l[?2004h>         this(maxConcurrent, failureLimit, retryDelay, period, Collections.<String> emptySet());
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private FetchPolicy(int maxConcurrent, int failureLimit, long retryDelay, long period, Set<String> blocked) {
+[?2004l[?2004h>         if (maxConcurrent < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("maxConcurrent must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (failureLimit < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("failureLimit must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (retryDelay < 0) {
+[?2004l[?2004h>             throw new IllegalArgumentException("retryDelay must not be negative");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (period < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("period must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         this.maxConcurrent = maxConcurrent;
+[?2004l[?2004h>         this.failureLimit = failureLimit;
+[?2004l[?2004h>         this.retryDelay = retryDelay;
+[?2004l[?2004h>         this.period = period;
+[?2004l[?2004h>         this.blocked = blocked;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public static FetchPolicy fromSettings(IStoredSettings settings) {
+[?2004l[?2004h>         int maxConcurrent = Math.max(1,
+[?2004l[?2004h>                 settings.getInteger(Keys.git.mirrorMaxConcurrentFetches, DEFAULT_MAX_CONCURRENT));
+[?2004l[?2004h>         int failureLimit = Math.max(1, settings.getInteger(Keys.git.mirrorFailureLimit, DEFAULT_FAILURE_LIMIT));
+[?2004l[?2004h>         int retryMins = TimeUtils.convertFrequencyToMinutes(
+[?2004l[?2004h>                 settings.getString(Keys.git.mirrorRetryDelay, DEFAULT_RETRY_DELAY), 1);
+[?2004l[?2004h>         int periodMins = TimeUtils.convertFrequencyToMinutes(
+[?2004l[?2004h>                 settings.getString(Keys.git.mirrorPeriod, DEFAULT_PERIOD), 5);
+[?2004l[?2004h>         Set<String> blocked = new HashSet<String>();
+[?2004l[?2004h>         List<String> hosts = settings.getStrings(Keys.git.mirrorBlockedHosts);
+[?2004l[?2004h>         if (hosts != null) {
+[?2004l[?2004h>             for (String host : hosts) {
+[?2004l[?2004h>                 if (host != null && !host.trim().isEmpty()) {
+[?2004l[?2004h>                     blocked.add(host.trim());
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return new FetchPolicy(maxConcurrent, failureLimit, retryMins * 60000L, periodMins * 60000L, blocked);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public FetchPolicy withBlockedHost(String host) {
+[?2004l[?2004h>         if (host == null || host.isEmpty()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("host must not be null or empty");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Set<String> copy = new HashSet<String>(blocked);
+[?2004l[?2004h>         copy.add(host);
+[?2004l[?2004h>         return new FetchPolicy(maxConcurrent, failureLimit, retryDelay, period, copy);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int maxConcurrent() {
+[?2004l[?2004h>         return maxConcurrent;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int failureLimit() {
+[?2004l[?2004h>         return failureLimit;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long retryDelay() {
+[?2004l[?2004h>         return retryDelay;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long period() {
+[?2004l[?2004h>         return period;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isBlocked(String host) {
+[?2004l[?2004h>         return host != null && blocked.contains(host);
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cat > FetchPlanner.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service.fetchplan;
+[?2004l(m[?2004h> 
+[?2004l.[?2004h> import java.io.ByteArrayInputStream;
+[?2004l[?2004h> import java.io.ByteArrayOutputStream;
+[?2004l[?2004h> import java.io.DataInputStream;
+[?2004l[?2004h> import java.io.DataOutputStream;
+[?2004lr[?2004h> import java.io.IOException;
+[?2004l[?2004h> import java.nio.charset.Charset;
+[?2004l[?2004h> import java.util.ArrayList;
+[?2004l[?2004h> import java.util.Collections;
+[?2004l[?2004h> import java.util.Comparator;
+[?2004l[?2004h> import java.util.HashSet;
+[?2004l[?2004h> import java.util.Iterator;
+[?2004l[?2004h> import java.util.List;
+[?2004l[?2004h> import java.util.Map;
+[?2004l[?2004h> import java.util.Set;
+[?2004l[?2004h> import java.util.TreeMap;
+[?2004l[?2004h> import java.util.zip.CRC32;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * Decides which mirrors are fetched and when. Deterministic: it never reads a
+[?2004l[?2004h>  * clock, every time-dependent call is handed the current time.
+[?2004l[?2004h>  *
+[?2004l[?2004h>  * Not thread-safe.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public final class FetchPlanner {
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static final int MAGIC = 0x47424650; // "GBFP"
+[?2004l[?2004h>     private static final int VERSION = 1;
+[?2004l[?2004h>     private static final Charset UTF8 = Charset.forName("UTF-8");
+[?2004lETCHING;
+            busy.add(m.host);
+            inProgress++;
+            started.add(m.repository);
+        }
+        return started;
+    }
+
+    public void settle(String repository, FetchOutcome outcome, long now) {
+        Mirror m = repository == null ? null : mirrors.get(repository);
+[?2004h> 
+[?2004l [?2004h>     private static final class Mirror {
+[?2004l[?2004h>         final String repository;
+[?2004l[?2004h>         final String host;
+[?2004l[?2004h>         MirrorStage stage = MirrorStage.WAITING;
+[?2004l[?2004h>         long eligibleAt;
+[?2004l[?2004h>         long lastAnswered = -1;
+[?2004l[?2004h> 
+[?2004lm[?2004h>         Mirror(String repository, String host) {
+[?2004l[?2004h>             this.repository = repository;
+[?2004l[?2004h>             this.host = host;
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static final class Host {
+[?2004l[?2004h>         final String name;
+[?2004l[?2004h>         HostStage stage = HostStage.ACTIVE;
+[?2004l[?2004h>         int used;
+[?2004l[?2004h>         boolean seriesOpen;
+[?2004l[?2004h>         long lastAnswered = -1;
+[?2004l[?2004h> 
+[?2004l[?2004h>         Host(String name) {
+[?2004l[?2004h>             this.name = name;
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final FetchPolicy policy;
+[?2004l[?2004h>     private final TreeMap<String, Mirror> mirrors = new TreeMap<String, Mirror>();
+[?2004l[?2004h>     private final TreeMap<String, Host> hosts = new TreeMap<String, Host>();
+[?2004l[?2004h> 
+[?2004l[?2004h>     public FetchPlanner(FetchPolicy policy) {
+[?2004l[?2004h>         if (policy == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("policy must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         this.policy = policy;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public FetchPolicy policy() {
+[?2004l[?2004h>         return policy;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean enroll(String repository, String host, long now) {
+[?2004l[?2004h>         if (repository == null || repository.isEmpty()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("repository must not be null or empty");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (host == null || host.isEmpty()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("host must not be null or empty");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (mirrors.containsKey(repository)) {
+[?2004l[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Host h = hosts.get(host);
+[?2004l[?2004h>         if (h == null) {
+[?2004l[?2004h>             h = new Host(host);
+[?2004l[?2004h>             if (policy.isBlocked(host)) {
+[?2004l[?2004h>                 h.stage = HostStage.BLOCKED;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             hosts.put(host, h);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Mirror m = new Mirror(repository, host);
+[?2004l[?2004h>         m.eligibleAt = now;
+[?2004l[?2004h>         mirrors.put(repository, m);
+[?2004l[?2004h>         return true;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean withdraw(String repository) {
+[?2004l[?2004h>         if (repository == null) {
+[?2004l[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Mirror m = mirrors.remove(repository);
+[?2004l[?2004h>         if (m == null) {
+[?2004l[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (countMirrors(m.host) == 0) {
+[?2004l[?2004h>             hosts.remove(m.host);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return true;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public List<String> ready(long now) {
+[?2004l[?2004h>         List<Mirror> candidates = new ArrayList<Mirror>();
+[?2004l[?2004h>         Set<String> busy = new HashSet<String>();
+[?2004l[?2004h>         int inProgress = 0;
+[?2004l[?2004h>         for (Mirror m : mirrors.values()) {
+[?2004l[?2004h>             if (m.stage == MirrorStage.FETCHING) {
+[?2004l[?2004h>                 inProgress++;
+[?2004l[?2004h>                 busy.add(m.host);
+[?2004l[?2004h>             } else if (m.eligibleAt <= now) {
+[?2004l[?2004h>                 candidates.add(m);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Collections.sort(candidates, new Comparator<Mirror>() {
+[?2004l[?2004h>             @Override
+[?2004l[?2004h>             public int compare(Mirror a, Mirror b) {
+[?2004l[?2004h>                 if (a.eligibleAt != b.eligibleAt) {
+[?2004l[?2004h>                     return a.eligibleAt < b.eligibleAt ? -1 : 1;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 return a.repository.compareTo(b.repository);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         });
+[?2004l[?2004h>         List<String> started = new ArrayList<String>();
+[?2004l[?2004h>         for (Mirror m : candidates) {
+[?2004l[?2004h>             if (inProgress >= policy.maxConcurrent()) {
+[?2004l[?2004h>                 break;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Host h = hosts.get(m.host);
+[?2004l[?2004h>             if (h.stage != HostStage.ACTIVE || busy.contains(m.host)) {
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if (h.seriesOpen && h.used >= policy.failureLimit()) {
+[?2004l[?2004h>                 // the open series has no attempt left (R5.4); only possible
+[?2004l[?2004h>                 // after a read, see attemptsLeft
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if (h.seriesOpen) {
+[?2004l[?2004h>                 h.used++;
+[?2004l[?2004h>             } else {
+[?2004l[?2004h>                 h.seriesOpen = true;
+[?2004l[?2004h>                 h.used = 1;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             m.stage = MirrorStage.FETCHING;
+[?2004l[?2004h>             busy.add(m.host);
+[?2004l[?2004h>             inProgress++;
+[?2004l[?2004h>             started.add(m.repository);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return started;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public void settle(String repository, FetchOutcome outcome, long now) {
+[?2004l[?2004h>         Mirror m = repository == null ? null : mirrors.get(repository);
+[?2004l[?2004h>         if (m == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("unknown repository: " + repository);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (outcome == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("outcome must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (m.stage != MirrorStage.FETCHING) {
+[?2004l[?2004h>             throw new IllegalStateException("mirror is not being fetched: " + repository);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Host h = hosts.get(m.host);
+[?2004l[?2004h>         m.stage = MirrorStage.WAITING;
+[?2004l[?2004h>         if (outcome.isAnswer()) {
+[?2004l[?2004h>             h.seriesOpen = false;
+[?2004l[?2004h>             m.eligibleAt = now + policy.period();
+[?2004l[?2004h>             m.lastAnswered = now;
+[?2004l[?2004h>             h.lastAnswered = now;
+[?2004l[?2004h>         } else if (h.seriesOpen && h.used < policy.failureLimit()) {
+[?2004l[?2004h>             m.eligibleAt = now + backoff(h.used);
+[?2004l[?2004h>         } else if (h.seriesOpen) {
+[?2004l[?2004h>             if (h.stage == HostStage.ACTIVE) {
+[?2004l[?2004h>                 h.stage = HostStage.SUSPENDED;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             m.eligibleAt = now;
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             // the series was closed by an answer for another mirror while this
+[?2004l[?2004h>             // fetch was running; cannot happen with one fetch per host, but
+[?2004l byt[?2004h>             // be lenient
+[?2004l[?2004h>             m.eligibleAt = now + backoff(1);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     private long backoff(int used) {
+[?2004l[?2004h>         long period = policy.period();
+[?2004l[?2004h>         long delay = policy.retryDelay();
+[?2004l[?2004h>         for (int i = 1; i < used && delay > 0 && delay < period; i++) {
+[?2004l[?2004h>             if (delay > period / 2) {
+[?2004l[?2004h>                 delay = period;
+[?2004l[?2004h>             } else {
+[?2004l[?2004h>                 delay *= 2;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return Math.min(period, delay);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean resume(String host, long now) {
+[?2004l[?2004h>         Host h = host == null ? null : hosts.get(host);
+[?2004l[?2004h>         if (h == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("unknown host: " + host);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (h.stage != HostStage.SUSPENDED) {
+[?2004l[?2004h>             return false;
+[?2004l [?2004h>         }
+[?2004l[?2004h>         h.stage = HostStage.ACTIVE;
+[?2004l[?2004h>         h.used = 0;
+[?2004l[?2004h>         h.seriesOpen = false;
+[?2004l[?2004h>         for (Mirror m : mirrors.values()) {
+[?2004l[?2004h>             if (m.host.equals(host) && m.eligibleAt > now) {
+[?2004l[?2004h>                 m.eligibleAt = now;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return true;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public MirrorStatus status(String repository) {
+[?2004l[?2004h>         Mirror m = repository == null ? null : mirrors.get(repository);
+[?2004l[?2004h>         if (m == null) {
+[?2004l[?2004h>             return null;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return new MirrorStatus(m.repository, m.host, m.stage, m.eligibleAt, m.lastAnswered);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public HostStatus hostStatus(String host) {
+[?2004l[?2004h>         Host h = host == null ? null : hosts.get(host);
+[?2004l[?2004h>         if (h == null) {
+[?2004l[?2004h>             return null;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return new HostStatus(h.name, h.stage, h.used, h.lastAnswered, countMirrors(h.name));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int attemptsLeft(String host) {
+[?2004l[?2004h>         Host h = host == null ? null : hosts.get(host);
+[?2004l[?2004h>         if (h == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("unknown host: " + host);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (h.stage.isClosed()) {
+[?2004l[?2004h>             return 0;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (h.seriesOpen) {
+[?2004l[?2004h>             return Math.max(0, policy.failureLimit() - h.used);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return policy.failureLimit();
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004ll[?2004h>     public List<String> repositories() {
+[?2004l[?2004h>         return new ArrayList<String>(mirrors.keySet());
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l
+[?2004h>     public List<String> hosts() {
+[?2004l[?2004h>         return new ArrayList<String>(hosts.keySet());
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public List<String> fetching() {
+[?2004l[?2004h>         List<String> list = new ArrayList<String>();
+[?2004l[?2004h>         for (Mirror m : mirrors.values()) {
+[?2004l[?2004h>             if (m.stage == MirrorStage.FETCHING) {
+[?2004l[?2004h>                 list.add(m.repository);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return list;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l([?2004h>     private int countMirrors(String host) {
+[?2004l[?2004h>         int n = 0;
+[?2004l[?2004h>         for (Mirror m : mirrors.values()) {
+[?2004l[?2004h>             if (m.host.equals(host)) {
+[?2004l[?2004h>                 n++;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return n;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     // ---------------------------------------------------------------- bytes
+[?2004l[?2004h> 
+[?2004l [?2004h>     public byte[] write() {
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             ByteArrayOutputStream bos = new ByteArrayOutputStream();
+[?2004l[?2004h>             DataOutputStream out = new DataOutputStream(bos);
+[?2004l[?2004h>             out.writeInt(MAGIC);
+[?2004l[?2004h>             out.writeInt(VERSION);
+[?2004l[?2004h>             out.writeInt(hosts.size());
+[?2004l[?2004h>             for (Host h : hosts.values()) {
+[?2004l[?2004h>                 writeString(out, h.name);
+[?2004l[?2004h>                 out.writeByte(h.stage.ordinal());
+[?2004l[?2004h>                 out.writeInt(h.used);
+[?2004l[?2004h>                 out.writeBoolean(h.seriesOpen);
+[?2004l[?2004h>                 out.writeLong(h.lastAnswered);
+[?2004l[?2004h>             }
+[?2004l[?2004h>             out.writeInt(mirrors.size());
+[?2004l[?2004h>             for (Mirror m : mirrors.values()) {
+[?2004l[?2004h>                 writeString(out, m.repository);
+[?2004l[?2004h>                 writeString(out, m.host);
+[?2004l[?2004h>                 out.writeByte(m.stage.ordinal());
+[?2004l[?2004h>                 out.writeLong(m.eligibleAt);
+[?2004l.[?2004h>                 out.writeLong(m.lastAnswered);
+[?2004l[?2004h>             }
+[?2004lr[?2004h>             out.flush();
+[?2004l[?2004h>             CRC32 crc = new CRC32();
+[?2004l[?2004h>             crc.update(bos.toByteArray());
+[?2004l[?2004h>             out.writeLong(crc.getValue());
+[?2004l[?2004h>             out.flush();
+[?2004l[?2004h>             return bos.toByteArray();
+[?2004l[?2004h>         } catch (IOException e) {
+[?2004l[?2004h>             throw new IllegalStateException(e);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static void writeString(DataOutputStream out, String s) throws IOException {
+[?2004l[?2004h>         byte[] b = s.getBytes(UTF8);
+[?2004l[?2004h>         out.writeInt(b.length);
+[?2004l[?2004h>         out.write(b);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l)[?2004h>     private static String readString(DataInputStream in) throws IOException {
+[?2004l[?2004h>         int len = in.readInt();
+[?2004l[?2004h>         if (len < 0 || len > in.available()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         byte[] b = new byte[len];
+[?2004l[?2004h>         in.readFully(b);
+[?2004l[?2004h>         return new String(b, UTF8);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public static FetchPlanner read(byte[] data, FetchPolicy policy, long now) {
+[?2004l[?2004h>         if (data == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("data must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (policy == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("policy must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             return parse(data, policy, now);
+[?2004l[?2004h>         } catch (IllegalArgumentException e) {
+[?2004l[?2004h>             throw e;
+[?2004l[?2004h>         } catch (Exception e) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data", e);
+[?2004l[?2004h>         } catch (Error e) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data", e);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static FetchPlanner parse(byte[] data, FetchPolicy policy, long now) throws IOException {
+[?2004l[?2004h>         if (data.length < 24) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         int body = data.length - 8;
+[?2004l[?2004h>         CRC32 crc = new CRC32();
+[?2004l[?2004h>         crc.update(data, 0, body);
+[?2004l[?2004h>         DataInputStream tail = new DataInputStream(new ByteArrayInputStream(data, body, 8));
+[?2004l[?2004h>         if (tail.readLong() != crc.getValue()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         DataInputStream in = new DataInputStream(new ByteArrayInputStream(data, 0, body));
+[?2004l[?2004h>         if (in.readInt() != MAGIC || in.readInt() != VERSION) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         FetchPlanner planner = new FetchPlanner(policy);
+[?2004l[?2004h>         HostStage[] hostStages = HostStage.values();
+[?2004l[?2004h>         MirrorStage[] mirrorStages = MirrorStage.values();
+[?2004l[?2004h>         int hostCount = in.readInt();
+[?2004l[?2004h>         if (hostCount < 0 || hostCount > in.available()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (int i = 0; i < hostCount; i++) {
+[?2004l[?2004h>             String name = readString(in);
+[?2004l[?2004h>             int stage = in.readUnsignedByte();
+[?2004l[?2004h>             int used = in.readInt();
+[?2004l[?2004h>             boolean open = in.readBoolean();
+[?2004l[?2004h>             long lastAnswered = in.readLong();
+[?2004l[?2004h>             if (name.isEmpty() || stage >= hostStages.length || used < 0 || (open && used == 0)
+[?2004l[?2004h>                     || planner.hosts.containsKey(name)) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Host h = new Host(name);
+[?2004l[?2004h>             h.stage = hostStages[stage];
+[?2004l[?2004h>             if (policy.isBlocked(name)) {
+[?2004l[?2004h>                 h.stage = HostStage.BLOCKED;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             h.used = used;
+[?2004l[?2004h>             h.seriesOpen = open;
+[?2004l[?2004h>             h.lastAnswered = lastAnswered;
+[?2004l[?2004h>             planner.hosts.put(name, h);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         int mirrorCount = in.readInt();
+[?2004l[?2004h>         if (mirrorCount < 0 || mirrorCount > in.available()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Set<String> seen = new HashSet<String>();
+[?2004l[?2004h>         for (int i = 0; i < mirrorCount; i++) {
+[?2004l[?2004h>             String repository = readString(in);
+[?2004l[?2004h>             String host = readString(in);
+[?2004l[?2004h>             int stage = in.readUnsignedByte();
+[?2004l[?2004h>             long eligibleAt = in.readLong();
+[?2004l[?2004h>             long lastAnswered = in.readLong();
+[?2004l[?2004h>             if (repository.isEmpty() || stage >= mirrorStages.length || !planner.hosts.containsKey(host)
+[?2004l[?2004h>                     || planner.mirrors.containsKey(repository)) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Mirror m = new Mirror(repository, host);
+[?2004l[?2004h>             // a fetch in progress when the plan was written never finished
+[?2004l[?2004h>             m.eligibleAt = mirrorStages[stage] == MirrorStage.FETCHING ? now : eligibleAt;
+[?2004l[?2004h>             m.lastAnswered = lastAnswered;
+[?2004l[?2004h>             planner.mirrors.put(repository, m);
+[?2004l[?2004h>             seen.add(host);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (in.available() != 0) {
+[?2004l[?2004h>             throw new IllegalArgumentException("damaged plan data");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (Iterator<Map.Entry<String, Host>> it = planner.hosts.entrySet().iterator(); it.hasNext();) {
+[?2004l[?2004h>             if (!seen.contains(it.next().getKey())) {
+[?2004l[?2004h>                 it.remove();
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return planner;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app/src/main/java/com/gitblit/service/fetchplan# cd /app
+[?2004l[?2004hroot@ad43a04f2d50:/app# clear; sed -n 130,182p src/main/java/com/gitblit/service/MirrorService.java | sed 's/^\t\t\t//' | cut -c1-150
+[?2004l[H[J[3J	}
+
+	// find the first mirror remote - there should only be one
+	StoredConfig rc = repository.getConfig();
+	RemoteConfig mirror = null;
+	List<RemoteConfig> configs = RemoteConfig.getAllRemoteConfigs(rc);
+	for (RemoteConfig config : configs) {
+		if (config.isMirror()) {
+			mirror = config;
+			break;
+		}
+	}
+
+	if (mirror == null) {
+		// repository does not have a mirror remote
+		logger.debug("mirror is skipping {} no mirror remote found", repositoryName);
+		continue;
+	}
+
+	logger.debug("checking {} remote {} for ref updates", repositoryName, mirror.getName());
+	final boolean testing = false;
+	Git git = new Git(repository);
+	CredentialsProvider creds = null;
+	URIish fetchUri = mirror.getURIs().get(0);
+	if (fetchUri.getUser() != null && fetchUri.getPass() != null) {
+	    creds = new UsernamePasswordCredentialsProvider(fetchUri.getUser(), fetchUri.getPass());
+	}
+	FetchResult result = git.fetch().setCredentialsProvider(creds).setRemote(mirror.getName()).setDryRun(testing).call();
+	Collection<TrackingRefUpdate> refUpdates = result.getTrackingRefUpdates();
+	if (refUpdates.size() > 0) {
+		ReceiveCommand ticketBranchCmd = null;
+		for (TrackingRefUpdate ru : refUpdates) {
+			StringBuilder sb = new StringBuilder();
+			sb.append("updated mirror ");
+			sb.append(repositoryName);
+			sb.append(" ");
+			sb.append(ru.getRemoteName());
+			sb.append(" -> ");
+			sb.append(ru.getLocalName());
+			if (ru.getResult() == Result.FORCED) {
+				sb.append(" (forced)");
+			}
+			sb.append(" ");
+			sb.append(ru.getOldObjectId() == null ? "" : ru.getOldObjectId().abbreviate(7).name());
+			sb.append("..");
+			sb.append(ru.getNewObjectId() == null ? "" : ru.getNewObjectId().abbreviate(7).name());
+			logger.info(sb.toString());
+
+			if (BranchTicketService.BRANCH.equals(ru.getLocalName())) {
+				ReceiveCommand.Type type = null;
+				switch (ru.getResult()) {
+				case NEW:
+					type = Type.CREATE;
+[?2004hroot@ad43a04f2d50:/app# clear; cat > src/main/java/com/gitblit/service/MirrorFetchService.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.service;
+[?2004l[?2004h> 
+[?2004l[?2004h> import java.io.File;
+[?2004l[?2004h> import java.nio.file.Files;
+[?2004l[?2004h> import java.nio.file.StandardCopyOption;
+[?2004l[?2004h> import java.util.Collection;
+[?2004l[?2004h> import java.util.Collections;
+[?2004l[?2004h> import java.util.HashSet;
+[?2004l[?2004h> import java.util.List;
+[?2004l[?2004h> import java.util.Locale;
+[?2004l[?2004h> import java.util.Set;
+[?2004l[?2004h> import java.util.concurrent.atomic.AtomicBoolean;
+[?2004l[?2004h> 
+[?2004la[?2004h> import org.eclipse.jgit.api.Git;
+[?2004l[?2004h> import org.eclipse.jgit.lib.RefUpdate.Result;
+[?2004l[?2004h> import org.eclipse.jgit.lib.Repository;
+[?2004l[?2004h> import org.eclipse.jgit.transport.CredentialsProvider;
+[?2004l[?2004h> import org.eclipse.jgit.transport.FetchResult;
+[?2004l[?2004h> import org.eclipse.jgit.transport.ReceiveCommand;
+[?2004l[?2004h> import org.eclipse.jgit.transport.ReceiveCommand.Type;
+[?2004l[?2004h> import org.eclipse.jgit.transport.RemoteConfig;
+[?2004l[?2004h> import org.eclipse.jgit.transport.TrackingRefUpdate;
+[?2004l[?2004h> import org.eclipse.jgit.transport.URIish;
+[?2004l[?2004h> import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
+[?2004l[?2004h> import org.slf4j.Logger;
+[?2004l[?2004h> import org.slf4j.LoggerFactory;
+[?2004l[?2004h> 
+[?2004l[?2004h> import com.gitblit.IStoredSettings;
+[?2004l[?2004h> import com.gitblit.Keys;
+[?2004l[?2004h> import com.gitblit.git.ReceiveCommandEvent;
+[?2004l[?2004h> import com.gitblit.manager.IRepositoryManager;
+[?2004l[?2004h> import com.gitblit.models.RepositoryModel;
+[?2004l[?2004h> import com.gitblit.service.fetchplan.FetchOutcome;
+[?2004l[?2004h> import com.gitblit.service.fetchplan.FetchPlanner;
+[?2004l[?2004h> import com.gitblit.service.fetchplan.FetchPolicy;
+[?2004l[?2004h> import com.gitblit.service.fetchplan.HostStage;
+[?2004l[?2004h> import com.gitblit.service.fetchplan.HostStatus;
+[?2004l[?2004h> import com.gitblit.service.fetchplan.MirrorStatus;
+[?2004l[?2004h> import com.gitblit.tickets.BranchTicketService;
+[?2004l[?2004h> import com.gitblit.utils.JGitUtils;
+[?2004l[?2004h> 
+[?2004l[?2004h> /**
+[?2004l[?2004h>  * Fetches mirrored repositories through a {@link FetchPlanner}: only the
+[?2004l[?2004h>  * mirrors that are due, with retry waits, per-host pacing and host suspension
+[?2004l[?2004h>  * that are kept in a plan file across restarts.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public class MirrorFetchService implements Runnable {
+[?2004l[?2004h> 
+[?2004l[?2004h>     /** How long a started fetch waits for a garbage collection to finish. */
+[?2004l[?2004h>     private static final long GC_WAIT_MILLIS = 60000L;
+[?2004l[?2004h> 
+[?2004l [?2004h>     private final Logger logger = LoggerFactory.getLogger(MirrorFetchService.class);
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final Set<String> repairAttempted = Collections.synchronizedSet(new HashSet<String>());
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final IStoredSettings settings;
+[?2004l[?2004h> 
+[?2004lp[?2004h>     private final IRepositoryManager repositoryManager;
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final File planFile;
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final Object lock = new Object();
+[?2004l[?2004h> 
+[?2004l [?2004h>     private final FetchPlanner planner;
+[?2004l[?2004h> 
+[?2004l[?2004h>     private final AtomicBoolean running = new AtomicBoolean(false);
+[?2004l[?2004h> 
+[?2004l.[?2004h>     private final AtomicBoolean forceClose = new AtomicBoolean(false);
+[?2004l[?2004h> 
+[?2004l[?2004h>     public MirrorFetchService(IStoredSettings settings, IRepositoryManager repositoryManager) {
+[?2004l[?2004h>         this(settings, repositoryManager, null);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public MirrorFetchService(IStoredSettings settings, IRepositoryManager repositoryManager, File planFile) {
+[?2004l[?2004h>         this.settings = settings;
+[?2004l[?2004h>         this.repositoryManager = repositoryManager;
+[?2004l[?2004h>         this.planFile = planFile;
+[?2004l[?2004h>         this.planner = load(FetchPolicy.fromSettings(settings));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     private FetchPlanner load(FetchPolicy policy) {
+[?2004l[?2004h>         if (planFile != null && planFile.isFile()) {
+[?2004l[?2004h>             try {
+[?2004l[?2004h>                 byte[] data = Files.readAllBytes(planFile.toPath());
+[?2004l[?2004h>                 return FetchPlanner.read(data, policy, System.currentTimeMillis());
+[?2004l[?2004h>             } catch (Exception e) {
+[?2004l[?2004h>                 logger.warn("Could not read mirror plan {}, starting an empty plan", planFile, e);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return new FetchPlanner(policy);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private void save() {
+[?2004l[?2004h>         if (planFile == null) {
+[?2004l[?2004h>             return;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             byte[] data;
+[?2004l[?2004h>             synchronized (lock) {
+[?2004l[?2004h>                 data = planner.write();
+[?2004l[?2004h>             }
+[?2004l[?2004h>             File folder = planFile.getAbsoluteFile().getParentFile();
+[?2004l[?2004h>             if (folder != null && !folder.exists()) {
+[?2004l[?2004h>                 folder.mkdirs();
+[?2004l[?2004h>             }
+[?2004l[?2004h>             File tmp = new File(planFile.getAbsolutePath() + ".tmp");
+[?2004l[?2004h>             Files.write(tmp.toPath(), data);
+[?2004l[?2004h>             Files.move(tmp.toPath(), planFile.getAbsoluteFile().toPath(), StandardCopyOption.REPLACE_EXISTING);
+[?2004l[?2004h>         } catch (Exception e) {
+[?2004l[?2004h>             logger.error("Could not write mirror plan {}", planFile, e);
+[?2004l[?2004h>         }
+[?2004li[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isReady() {
+[?2004l[?2004h>         return settings.getBoolean(Keys.git.enableMirroring, false);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     public boolean isRunning() {
+[?2004l[?2004h>         return running.get();
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004le[?2004h>     public void close() {
+[?2004l[?2004h>         forceClose.set(true);
+[?2004l[?2004h>     }
+[?2004lCon[?2004h> 
+[?2004l[?2004h>     public MirrorStatus getStatus(String repositoryName) {
+[?2004l[?2004h>         synchronized (lock) {
+[?2004l[?2004h>             return planner.status(repositoryName);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lr[?2004h>     public HostStatus getHostStatus(String host) {
+[?2004l[?2004h>         synchronized (lock) {
+[?2004l[?2004h>             return planner.hostStatus(host);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l=[?2004h>     public boolean resume(String host) {
+[?2004l[?2004h>         boolean resumed;
+[?2004l[?2004h>         synchronized (lock) {
+[?2004l[?2004h>             if (planner.hostStatus(host) == null) {
+[?2004l[?2004h>                 return false;
+[?2004l[?2004h>             }
+[?2004li[?2004h>             resumed = planner.resume(host, System.currentTimeMillis());
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (resumed) {
+[?2004l[?2004h>             logger.info("Mirror host {} resumed", host);
+[?2004l[?2004h>             save();
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return resumed;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public void run() {
+[?2004l[?2004h>         if (!isReady()) {
+[?2004l[?2004h>             return;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         running.set(true);
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             syncMirrors();
+[?2004l[?2004h>             while (!forceClose.get()) {
+[?2004l[?2004h>                 List<String> batch;
+[?2004l[?2004h>                 synchronized (lock) {
+[?2004l[?2004h>                     batch = planner.ready(System.currentTimeMillis());
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 if (batch.isEmpty()) {
+[?2004l[?2004h>                     break;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 for (String repositoryName : batch) {
+[?2004l[?2004h>                     if (forceClose.get()) {
+[?2004l[?2004h>                         // shutting down: the fetch stays unfinished in the plan
+[?2004l[?2004h>                         break;
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                     fetchAndSettle(repositoryName);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>             warnExhaustedHosts();
+[?2004l[?2004h>         } catch (Exception e) {
+[?2004l[?2004h>             logger.error("Mirror service pass failed", e);
+[?2004l[?2004h>         } finally {
+[?2004l[?2004h>             save();
+[?2004l[?2004h>             running.set(false);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l
+[?2004h>     /** Enrolls repositories with a mirror remote and withdraws vanished ones. */
+[?2004l[?2004h>     private void syncMirrors() {
+[?2004l[?2004h>         List<String> names = repositoryManager.getRepositoryList();
+[?2004l[?2004h>         Set<String> existing = new HashSet<String>(names);
+[?2004l[?2004h>         List<String> known;
+[?2004l[?2004h>         synchronized (lock) {
+[?2004l[?2004h>             known = planner.repositories();
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (String name : known) {
+[?2004l[?2004h>             if (!existing.contains(name)) {
+[?2004l[?2004h>                 synchronized (lock) {
+[?2004l[?2004h>                     planner.withdraw(name);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 logger.info("mirror {} no longer exists, withdrawn from the fetch plan", name);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (String repositoryName : names) {
+[?2004l[?2004h>             if (forceClose.get()) {
+[?2004l[?2004h>                 break;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Repository repository = null;
+[?2004l[?2004h>             try {
+[?2004l[?2004h>                 RepositoryModel model = repositoryManager.getRepositoryModel(repositoryName);
+[?2004l[?2004h>                 if (model == null || (!model.isMirror && !model.isBare)) {
+[?2004l[?2004h>                     continue;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 repository = repositoryManager.getRepository(repositoryName);
+[?2004l[?2004h>                 if (repository == null) {
+[?2004l[?2004h>                     continue;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 RemoteConfig mirror = findMirror(repository);
+[?2004l[?2004h>                 long now = System.currentTimeMillis();
+[?2004l[?2004h>                 synchronized (lock) {
+[?2004l[?2004h>                     MirrorStatus status = planner.status(repositoryName);
+[?2004l[?2004h>                     if (mirror == null) {
+[?2004l[?2004h>                         if (status != null) {
+[?2004l[?2004h>                             planner.withdraw(repositoryName);
+[?2004l[?2004h>                         }
+[?2004l[?2004h>                         continue;
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                     String host = hostOf(mirror);
+[?2004l[?2004h>                     if (status != null && !status.host().equals(host)) {
+[?2004l[?2004h>                         // the origin moved to another host
+[?2004l[?2004h>                         planner.withdraw(repositoryName);
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                     planner.enroll(repositoryName, host, now);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             } catch (Exception e) {
+[?2004l[?2004h>                 logger.error("Error inspecting mirror {}", repositoryName, e);
+[?2004l[?2004h>             } finally {
+[?2004l[?2004h>                 if (repository != null) {
+[?2004l[?2004h>                     repository.close();
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static RemoteConfig findMirror(Repository repository) throws Exception {
+[?2004l[?2004h>         for (RemoteConfig config : RemoteConfig.getAllRemoteConfigs(repository.getConfig())) {
+[?2004l[?2004h>             if (config.isMirror() && !config.getURIs().isEmpty()) {
+[?2004l[?2004h>                 return config;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return null;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static String hostOf(RemoteConfig mirror) {
+[?2004l[?2004h>         String host = mirror.getURIs().get(0).getHost();
+[?2004l[?2004h>         if (host == null || host.isEmpty()) {
+[?2004l[?2004h>             return "localhost";
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return host.toLowerCase(Locale.ROOT);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004ld[?2004h>     private void fetchAndSettle(String repositoryName) {
+[?2004l[?2004h>         FetchOutcome outcome;
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             outcome = fetch(repositoryName) ? FetchOutcome.UPDATED : FetchOutcome.UNCHANGED;
+[?2004l[?2004h>         } catch (InterruptedException e) {
+[?2004l[?2004h>             // shutting down: leave the fetch unfinished
+[?2004l[?2004h>             Thread.currentThread().interrupt();
+[?2004l[?2004h>             forceClose.set(true);
+[?2004l[?2004h>             return;
+[?2004l[?2004h>         } catch (Exception e) {
+[?2004l[?2004h>             logger.error("Error updating mirror {}", repositoryName, e);
+[?2004l[?2004h>             outcome = FetchOutcome.FAILED;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         synchronized (lock) {
+[?2004l[?2004h>             MirrorStatus status = planner.status(repositoryName);
+[?2004l[?2004h>             if (status == null) {
+[?2004l[?2004h>                 return;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             planner.settle(repositoryName, outcome, System.currentTimeMillis());
+[?2004l[?2004h>             HostStatus host = planner.hostStatus(status.host());
+[?2004l[?2004h>             if (host != null && host.stage() == HostStage.SUSPENDED) {
+[?2004l[?2004h>                 logger.warn("Mirror host {} did not answer {} fetches in a row and is suspended; "
+[?2004l[?2004h>                         + "its {} mirror(s) are not fetched until it is resumed",
+[?2004l[?2004h>                         host.host(), host.used(), host.mirrors());
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l
+[?2004h>     private void warnExhaustedHosts() {
+[?2004l[?2004h>         synchronized (lock) {
+[?2004l[?2004h>             for (String name : planner.hosts()) {
+[?2004l[?2004h>                 HostStatus host = planner.hostStatus(name);
+[?2004l[?2004h>                 if (host.isOpen() && planner.attemptsLeft(name) == 0) {
+[?2004l[?2004h>                     logger.warn("Mirror host {} has no fetch attempts left under the current "
+[?2004l[?2004h>                             + "git.mirrorFailureLimit and is not being fetched", name);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /**
+[?2004l[?2004h>      * Fetches the mirror.
+[?2004l[?2004h>      *
+[?2004l[?2004h>      * @return true if refs were updated
+[?2004l[?2004h>      */
+[?2004l[?2004h>     private boolean fetch(String repositoryName) throws Exception {
+[?2004l[?2004h>         long waited = 0;
+[?2004l[?2004h>         while (repositoryManager.isCollectingGarbage(repositoryName)) {
+[?2004l[?2004h>             if (waited >= GC_WAIT_MILLIS) {
+[?2004l[?2004h>                 throw new IllegalStateException("repository is still collecting garbage");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Thread.sleep(1000L);
+[?2004l[?2004h>             waited += 1000L;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Repository repository = repositoryManager.getRepository(repositoryName);
+[?2004l[?2004h>         if (repository == null) {
+[?2004l[?2004h>             throw new IllegalStateException("missing repository " + repositoryName);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             RepositoryModel model = repositoryManager.getRepositoryModel(repositoryName);
+[?2004l[?2004h> 
+[?2004l[?2004h>             // automatically repair (some) invalid fetch ref specs
+[?2004l[?2004h>             if (repairAttempted.add(repositoryName)) {
+[?2004l[?2004h>                 JGitUtils.repairFetchSpecs(repository);
+[?2004l[?2004h>             }
+[?2004l[?2004h> 
+[?2004l[?2004h>             RemoteConfig mirror = findMirror(repository);
+[?2004l[?2004h>             if (mirror == null) {
+[?2004l[?2004h>                 throw new IllegalStateException("no mirror remote found");
+[?2004l[?2004h>             }
+[?2004l[?2004h> 
+[?2004l[?2004h>             logger.debug("checking {} remote {} for ref updates", repositoryName, mirror.getName());
+[?2004l[?2004h>             Git git = new Git(repository);
+[?2004l[?2004h>             CredentialsProvider creds = null;
+[?2004l[?2004h>             URIish fetchUri = mirror.getURIs().get(0);
+[?2004l[?2004h>             if (fetchUri.getUser() != null && fetchUri.getPass() != null) {
+[?2004l[?2004h>                 creds = new UsernamePasswordCredentialsProvider(fetchUri.getUser(), fetchUri.getPass());
+[?2004l[?2004h>             }
+[?2004l[?2004h>             FetchResult result = git.fetch().setCredentialsProvider(creds).setRemote(mirror.getName()).call();
+[?2004l[?2004h>             Collection<TrackingRefUpdate> refUpdates = result.getTrackingRefUpdates();
+[?2004l[?2004h>             if (refUpdates.isEmpty()) {
+[?2004l[?2004h>                 return false;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             ReceiveCommand ticketBranchCmd = null;
+[?2004l[?2004h>             for (TrackingRefUpdate ru : refUpdates) {
+[?2004l[?2004h>                 StringBuilder sb = new StringBuilder();
+[?2004l[?2004h>                 sb.append("updated mirror ");
+[?2004l[?2004h>                 sb.append(repositoryName);
+[?2004l[?2004h>                 sb.append(" ");
+[?2004l[?2004h>                 sb.append(ru.getRemoteName());
+[?2004l[?2004h>                 sb.append(" -> ");
+[?2004l[?2004h>                 sb.append(ru.getLocalName());
+[?2004l[?2004h>                 if (ru.getResult() == Result.FORCED) {
+[?2004l[?2004h>                     sb.append(" (forced)");
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 sb.append(" ");
+[?2004l[?2004h>                 sb.append(ru.getOldObjectId() == null ? "" : ru.getOldObjectId().abbreviate(7).name());
+[?2004l[?2004h>                 sb.append("..");
+[?2004l[?2004h>                 sb.append(ru.getNewObjectId() == null ? "" : ru.getNewObjectId().abbreviate(7).name());
+[?2004l[?2004h>                 logger.info(sb.toString());
+[?2004l[?2004h> 
+[?2004l[?2004h>                 if (BranchTicketService.BRANCH.equals(ru.getLocalName())) {
+[?2004l[?2004h>                     ReceiveCommand.Type type = null;
+[?2004l[?2004h>                     switch (ru.getResult()) {
+[?2004l[?2004h>                     case NEW:
+[?2004l[?2004h>                         type = Type.CREATE;
+[?2004l[?2004h>                         break;
+[?2004l[?2004h>                     case FAST_FORWARD:
+[?2004l[?2004h>                         type = Type.UPDATE;
+[?2004l[?2004h>                         break;
+[?2004l[?2004h>                     case FORCED:
+[?2004l[?2004h>                         type = Type.UPDATE_NONFASTFORWARD;
+[?2004l[?2004h>                         break;
+[?2004l[?2004h>                     default:
+[?2004l[?2004h>                         type = null;
+[?2004l[?2004h>                         break;
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                     if (type != null) {
+[?2004l[?2004h>                         ticketBranchCmd = new ReceiveCommand(ru.getOldObjectId(), ru.getNewObjectId(),
+[?2004l[?2004h>                                 ru.getLocalName(), type);
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if (ticketBranchCmd != null && model != null) {
+[?2004l[?2004h>                 repository.fireEvent(new ReceiveCommandEvent(model, ticketBranchCmd));
+[?2004l[?2004h>             }
+[?2004l[?2004h>             return true;
+[?2004l[?2004h>         } finally {
+[?2004l[?2004h>             repository.close();
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@ad43a04f2d50:/app# mvn -o -q compile 2>&1 | tail -20
+[?2004lPicked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+[?2004hroot@ad43a04f2d50:/app# sed -n 116,130p src/main/java/com/gitblit/service/MirrorService.java | cut -c1-140; sed -n 126,150p src/main/java/com/gitblit/manager/RepositoryManager.java; sed -n 1910,1924p src/main/java/com/gitblit/manager/RepositoryManager.java; sed -n 240,270p src/main/java/com/gitblit/IStoredSettings.java M[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[Ka
+[?2004l					logger.debug("mirror is skipping {} !mirror !bare", repositoryName);
+					continue;
+				}
+
+				repository = repositoryManager.getRepository(repositoryName);
+				if (repository == null) {
+					logger.warn("MirrorExecutor is missing repository {}?!?", repositoryName);
+					continue;
+				}
+
+				// automatically repair (some) invalid fetch ref specs
+				if (!repairAttempted.contains(repositoryName)) {
+					repairAttempted.add(repositoryName);
+					JGitUtils.repairFetchSpecs(repository);
+				}
+	private File repositoriesFolder;
+
+	private LuceneService luceneExecutor;
+
+	private GarbageCollectorService gcExecutor;
+
+	private MirrorService mirrorExecutor;
+
+	@Inject
+	public RepositoryManager(
+			IRuntimeManager runtimeManager,
+			IPluginManager pluginManager,
+			IUserManager userManager) {
+
+		this.settings = runtimeManager.getSettings();
+		this.runtimeManager = runtimeManager;
+		this.pluginManager = pluginManager;
+		this.userManager = userManager;
+	}
+
+	@Override
+	public RepositoryManager start() {
+		repositoriesFolder = runtimeManager.getFileOrFolder(Keys.git.repositoriesFolder, "${baseFolder}/git");
+		logger.info("Repositories folder : {}", repositoriesFolder.getAbsolutePath());
+
+	}
+
+	protected void configureMirrorExecutor() {
+		mirrorExecutor = new MirrorService(settings, this);
+		if (mirrorExecutor.isReady()) {
+			int mins = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, "30 mins"), 5);
+			int delay = 1;
+			scheduledExecutor.scheduleAtFixedRate(mirrorExecutor, delay, mins,  TimeUnit.MINUTES);
+			logger.info("Mirror service will fetch updates every {} minutes.", mins);
+			logger.info("Next scheduled mirror fetch is in {} minutes", delay);
+		} else {
+			logger.info("Mirror service is disabled.");
+		}
+	}
+
+	 * Returns a list of space-separated strings from the specified key.
+	 *
+	 * @param name
+	 * @return list of strings
+	 */
+	public List<String> getStrings(String name) {
+		return getStrings(name, " ");
+	}
+
+	/**
+	 * Returns a list of strings from the specified key using the specified
+	 * string separator.
+	 *
+	 * @param name
+	 * @param separator
+	 * @return list of strings
+	 */
+	public List<String> getStrings(String name, String separator) {
+		List<String> strings = new ArrayList<String>();
+		Properties props = getSettings();
+		if (props.containsKey(name)) {
+			String value = props.getProperty(name);
+			strings = StringUtils.getStringsFromValue(value, separator);
+		}
+		return strings;
+	}
+
+	/**
+	 * Returns a list of space-separated integers from the specified key.
+	 *
+	 * @param name
+[?2004hroot@ad43a04f2d50:/app# clear; mvn -o -q compile 2>&1 | tail -15; echo COMPILE_DONE
+[?2004l[H[J[3JPicked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+COMPILE_DONE
+[?2004hroot@ad43a04f2d50:/app# grep -n 'runtimeManager\|scheduledExecutor' src/main/java/com/gitblit/manager/RepositoryManager.java | head -12; grep -n 'isMirror()' -B4 -A6 src/main/java/com/gitblit/service/MirrorService.java | cut -c1-130; grep -n 'getInteger' src/main/java/com/gitblit/IStoredSettings.java
+[?2004l108:	private final ScheduledExecutorService scheduledExecutor = Executors.newScheduledThreadPool(5);
+120:	private final IRuntimeManager runtimeManager;
+136:			IRuntimeManager runtimeManager,
+140:		this.settings = runtimeManager.getSettings();
+141:		this.runtimeManager = runtimeManager;
+148:		repositoriesFolder = runtimeManager.getFileOrFolder(Keys.git.repositoriesFolder, "${baseFolder}/git");
+177:		scheduledExecutor.shutdownNow();
+224:		return runtimeManager.getFileOrFolder(Keys.groovy.scriptsFolder, "${baseFolder}/groovy");
+235:		return runtimeManager.getFileOrFolder(Keys.groovy.grapeFolder, "${baseFolder}/groovy/grape");
+1300:		List<Metric> metrics = MetricUtils.getDateMetrics(repository, null, true, null, runtimeManager.getTimezone());
+1879:		scheduledExecutor.scheduleAtFixedRate(luceneExecutor, 1, mins,  TimeUnit.MINUTES);
+1906:			scheduledExecutor.scheduleAtFixedRate(gcExecutor, delay, 60 * 24, TimeUnit.MINUTES);
+133-				StoredConfig rc = repository.getConfig();
+134-				RemoteConfig mirror = null;
+135-				List<RemoteConfig> configs = RemoteConfig.getAllRemoteConfigs(rc);
+136-				for (RemoteConfig config : configs) {
+137:					if (config.isMirror()) {
+138-						mirror = config;
+139-						break;
+140-					}
+141-				}
+142-
+143-				if (mirror == null) {
+[32m[K110[m[K[36m[K:[m[K	public int [01;31m[KgetInteger[m[K(String name, int defaultValue) {
+[32m[K273[m[K[36m[K:[m[K	public List<Integer> [01;31m[KgetInteger[m[Ks(String name) {
+[32m[K274[m[K[36m[K:[m[K		return [01;31m[KgetInteger[m[Ks(name, " ");
+[32m[K285[m[K[36m[K:[m[K	public List<Integer> [01;31m[KgetInteger[m[Ks(String name, String separator) {
+[?2004hroot@ad43a04f2d50:/app# clear; python3 - <<'EOF'
+[?2004l[?2004h> p='src/main/java/com/gitblit/manager/RepositoryManager.java'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> s=s.replace('import com.gitblit.service.MirrorService;','import com.gitblit.service.MirrorFetchService;\nimport com.gitblit.service.fetchplan.FetchPolicy;',1) M[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[C[K)
+[?2004l[?2004h> s=s.replace('private MirrorService mirrorExecutor;','private MirrorFetchService mirrorExecutor;',1)
+[?2004l[?2004h> old_a='\t\tmirrorExecutor = new MirrorService(settings, this);\n'
+[?2004l[?2004h> assert old_a in s
+[?2004l[?2004h> s=s.replace(old_a,'\t\tFile planFile = runtimeManager.getFileOrFolder(Keys.git.mirrorPlanFile, "${baseFolder}/mirrors.plan");\n\t\tmirrorExecutor = new MirrorFetchService(settings, this, planFile);\n',1)
+[?2004l[?2004h> old_b='\t\t\tint mins = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, "30 mins"), 5);\n'
+[?2004l[?2004h> assert old_b in s
+[?2004l[?2004h> s=s.replace(old_b,'\t\t\tint period = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, FetchPolicy.DEFAULT_PERIOD), 5);\n\t\t\tint retry = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorRetryDelay, FetchPolicy.DEFAULT_RETRY_DELAY), 1);\n\t\t\tint mins = Math.min(period, retry);\n',1)
+[?2004l[?2004h> s=s.replace('logger.info("Mirror service will fetch updates every {} minutes.", mins);','logger.info("Mirror service will check for due mirrors every {} minutes.", mins);',1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@ad43a04f2d50:/app# grep -n '^import java.io.File;' src/main/java/com/gitblit/manager/RepositoryManager.java; sed -n 1911,1928p src/main/java/com/gitblit/manager/RepositoryManager.java
+[?2004l[32m[K18[m[K[36m[K:[m[K[01;31m[Kimport java.io.File;[m[K
+	}
+
+	protected void configureMirrorExecutor() {
+		File planFile = runtimeManager.getFileOrFolder(Keys.git.mirrorPlanFile, "${baseFolder}/mirrors.plan");
+		mirrorExecutor = new MirrorFetchService(settings, this, planFile);
+		if (mirrorExecutor.isReady()) {
+			int period = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, FetchPolicy.DEFAULT_PERIOD), 5);
+			int retry = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorRetryDelay, FetchPolicy.DEFAULT_RETRY_DELAY), 1);
+			int mins = Math.min(period, retry);
+			int delay = 1;
+			scheduledExecutor.scheduleAtFixedRate(mirrorExecutor, delay, mins,  TimeUnit.MINUTES);
+			logger.info("Mirror service will check for due mirrors every {} minutes.", mins);
+			logger.info("Next scheduled mirror fetch is in {} minutes", delay);
+		} else {
+			logger.info("Mirror service is disabled.");
+		}
+	}
+
+[?2004hroot@ad43a04f2d50:/app# cat > src/test/java/com/gitblit/tests/FetchPlannerTest.java <<'EOF'
+[?2004l[?2004h> package com.gitblit.tests;
+[?2004l[?2004h> 
+[?2004l[?2004h> import static org.junit.Assert.*;
+[?2004l[?2004h> 
+[?2004l[?2004h> import java.util.Arrays;
+[?2004l[?2004h> import java.util.HashMap;
+[?2004l[?2004h> import java.util.Map;
+[?2004l[?2004h> 
+[?2004l[?2004h> import org.junit.Test;
+[?2004lt());
+        [?2004h> 
+[?2004l[?2004h> import com.gitblit.Keys;
+[?2004l[?2004h> import com.gitblit.service.fetchplan.*;
+[?2004l[?2004h> import com.gitblit.tests.mock.MemorySettings;
+[?2004l[?2004h> 
+[?2004l[?2004h> public class FetchPlannerTest {
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Test
+[?2004l[?2004h>     public void policy() {
+[?2004l[?2004h>         FetchPolicy p = new FetchPolicy(2, 3, 100, 1000);
+[?2004l[?2004h>         FetchPolicy q = p.withBlockedHost("bad");
+[?2004l[?2004h>         assertFalse(p.isBlocked("bad"));
+[?2004l[?2004h>         assertTrue(q.isBlocked("bad"));
+[?2004l[?2004h>         assertFalse(q.isBlocked("BAD"));
+[?2004l[?2004h>         try { new FetchPolicy(0, 1, 0, 1); fail(); } catch (IllegalArgumentException e) { }
+[?2004l[?2004h>         try { new FetchPolicy(1, 1, -1, 1); fail(); } catch (IllegalArgumentException e) { }
+[?2004l[?2004h>         try { new FetchPolicy(1, 1, 0, 0); fail(); } catch (IllegalArgumentException e) { }
+[?2004l[?2004h>         try { p.withBlockedHost(""); fail(); } catch (IllegalArgumentException e) { }
+[?2004l[?2004h>         Map<String, Object> m = new HashMap<String, Object>();
+[?2004l[?2004h>         FetchPolicy d = FetchPolicy.fromSettings(new MemorySettings(m));
+[?2004l[?2004h>         assertEquals(4, d.maxConcurrent());
+[?2004l[?2004h>         assertEquals(5, d.failureLimit());
+[?2004l[?2004h>         assertEquals(300000L, d.retryDelay());
+[?2004l[?2004h>         assertEquals(1800000L, d.period());
+[?2004l[?2004h>         m.put(Keys.git.mirrorMaxConcurrentFetches, "0");
+[?2004l[?2004h>         m.put(Keys.git.mirrorFailureLimit, "-3");
+[?2004l[?2004h>         m.put(Keys.git.mirrorRetryDelay, "2 mins");
+[?2004l[?2004h>         m.put(Keys.git.mirrorPeriod, "1 mins");
+[?2004l[?2004h>         m.put(Keys.git.mirrorBlockedHosts, "a.example b.example");
+[?2004l[?2004h>         d = FetchPolicy.fromSettings(new MemorySettings(m));
+[?2004l[?2004h>         assertEquals(1, d.maxConcurrent());
+[?2004l[?2004h>         assertEquals(1, d.failureLimit());
+[?2004l[?2004h>         assertEquals(120000L, d.retryDelay());
+[?2004l[?2004h>         assertEquals(300000L, d.period());
+[?2004l[?2004h>         assertTrue(d.isBlocked("b.example"));
+[?2004l[?2004h>         assertFalse(d.isBlocked("c.example"));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Test
+[?2004l[?2004h>     public void startOrderAndLimits() {
+[?2004l[?2004h>         FetchPlanner p = new FetchPlanner(new FetchPolicy(2, 3, 100, 1000).withBlockedHost("bad"));
+[?2004l[?2004h>         assertTrue(p.enroll("b", "h1", 0));
+[?2004l[?2004h>         assertTrue(p.enroll("a", "h1", 0));
+[?2004l[?2004h>         assertTrue(p.enroll("c", "h2", 0));
+[?2004l[?2004h>         assertTrue(p.enroll("d", "h3", 0));
+[?2004l[?2004h>         assertTrue(p.enroll("x", "bad", 0));
+[?2004l[?2004h>         assertFalse(p.enroll("a", "h9", 5));
+[?2004l[?2004h>         assertEquals(HostStage.BLOCKED, p.hostStatus("bad").stage());
+[?2004l[?2004h>         assertEquals(0, p.attemptsLeft("bad"));
+[?2004l[?2004h>         assertFalse(p.resume("bad", 0));
+[?2004l[?2004h>         assertEquals(Arrays.asList("a", "c"), p.ready(0));
+[?2004l[?2004h>         assertEquals(Arrays.asList(), p.ready(0));
+[?2004l[?2004h>         p.settle("a", FetchOutcome.UPDATED, 10);
+[?2004l[?2004h>         assertEquals(1010, p.status("a").eligibleAt());
+[?2004l[?2004h>         assertEquals(10, p.hostStatus("h1").lastAnswered());
+[?2004l[?2004h>         assertEquals(1, p.hostStatus("h1").used());
+[?2004l[?2004h>         assertEquals(3, p.attemptsLeft("h1"));
+[?2004l[?2004h>         assertEquals(Arrays.asList("b"), p.ready(10));
+[?2004l[?2004h>         assertEquals(Arrays.asList("b", "c"), p.fetching());
+[?2004l[?2004h>         assertTrue(p.withdraw("c"));
+[?2004l[?2004h>         assertNull(p.hostStatus("h2"));
+[?2004l[?2004h>         assertEquals(Arrays.asList("d"), p.ready(10));
+[?2004l[?2004h>         try { p.settle("a", FetchOutcome.FAILED, 1); fail(); } catch (IllegalStateException e) { }
+[?2004l[?2004h>         try { p.settle("zz", FetchOutcome.FAILED, 1); fail(); } catch (IllegalArgumentException e) { }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Test
+[?2004l[?2004h>     public void backoffSuspendResumeRestart() {
+[?2004l[?2004h>         FetchPolicy pol = new FetchPolicy(4, 3, 100, 150);
+[?2004l[?2004h>         FetchPlanner p = new FetchPlanner(pol);
+[?2004l[?2004h>         p.enroll("a", "h", 0);
+[?2004l[?2004h>         p.enroll("b", "h", 500);
+[?2004l[?2004h>         assertEquals(Arrays.asList("a"), p.ready(0));
+[?2004l[?2004h>         p.settle("a", FetchOutcome.FAILED, 0);
+[?2004l[?2004h>         assertEquals(100, p.status("a").eligibleAt());
+[?2004l[?2004h>         assertEquals(Arrays.asList(), p.ready(99));
+[?2004l[?2004h>         assertEquals(Arrays.asList("a"), p.ready(100));
+[?2004l[?2004h>         p.settle("a", FetchOutcome.FAILED, 100);
+[?2004l[?2004h>         assertEquals(250, p.status("a").eligibleAt());
+[?2004l[?2004h>         assertEquals(1, p.attemptsLeft("h"));
+[?2004l[?2004h>         assertEquals(Arrays.asList("a"), p.ready(250));
+[?2004l[?2004h>         assertEquals(0, p.attemptsLeft("h"));
+[?2004l[?2004h> 
+[?2004l[?2004h>         // restart in the middle of the last allowed fetch
+[?2004l[?2004h>         FetchPlanner r = FetchPlanner.read(p.write(), pol, 300);
+[?2004l[?2004h>         assertEquals(Arrays.asList(), r.fetching());
+[?2004l[?2004h>         assertEquals(300, r.status("a").eligibleAt());
+[?2004l[?2004h>         assertEquals(500, r.status("b").eligibleAt());
+[?2004l[?2004h>         assertEquals(3, r.hostStatus("h").used());
+[?2004l[?2004h>         assertEquals(0, r.attemptsLeft("h"));
+[?2004l[?2004h>         assertEquals(Arrays.asList(), r.ready(1000));
+[?2004l[?2004h>         assertEquals(3, r.hostStatus("h").used());
+[?2004l[?2004h> 
+[?2004l[?2004h>         p.settle("a", FetchOutcome.FAILED, 260);
+[?2004l[?2004h>         assertEquals(HostStage.SUSPENDED, p.hostStatus("h").stage());
+[?2004l[?2004h>         assertEquals(Arrays.asList(), p.ready(10000));
+[?2004l[?2004h>         FetchPlanner s = FetchPlanner.read(p.write(), new FetchPolicy(4, 10, 100, 150), 300);
+[?2004l[?2004h>         assertEquals(HostStage.SUSPENDED, s.hostStatus("h").stage());
+[?2004l[?2004h>         assertTrue(s.resume("h", 400));
+[?2004l[?2004h>         assertEquals(0, s.hostStatus("h").used());
+[?2004l[?2004h>         assertEquals(10, s.attemptsLeft("h"));
+[?2004l[?2004h>         assertEquals(400, s.status("b").eligibleAt());
+[?2004l[?2004h>         assertFalse(s.resume("h", 400));
+[?2004l[?2004h>         try { s.resume("nope", 1); fail(); } catch (IllegalArgumentException e) { }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Test
+[?2004l[?2004h>     public void damagedData() {
+[?2004l[?2004h>         FetchPolicy pol = new FetchPolicy(4, 3, 100, 150);
+[?2004l[?2004h>         FetchPlanner p = new FetchPlanner(pol);
+[?2004l[?2004h>         p.enroll("a", "h", 0);
+[?2004l[?2004h>         p.enroll("b", "g", 0);
+[?2004l[?2004h>         p.ready(0);
+[?2004l[?2004h>         byte[] good = p.write();
+[?2004l[?2004h>         try { FetchPlanner.read(null, pol, 0); fail(); } catch (IllegalArgumentException e) { }
+[?2004l[?2004h>         for (int len = 0; len <= good.length + 3; len++) {
+[?2004l[?2004h>             check(Arrays.copyOf(good, len), pol, len == good.length);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (int i = 0; i < good.length; i++) {
+[?2004l[?2004h>             byte[] bad = good.clone();
+[?2004l[?2004h>             bad[i] ^= 0x41;
+[?2004l[?2004h>             check(bad, pol, false);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         check("junk".getBytes(), pol, false);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private void check(byte[] data, FetchPolicy pol, boolean mustRead) {
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             FetchPlanner r = FetchPlanner.read(data, pol, 7);
+[?2004l[?2004h>             assertTrue(r.fetching().isEmpty());
+[?2004l[?2004h>         } catch (IllegalArgumentException e) {
+[?2004l[?2004h>             assertFalse(mustRead);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@ad43a04f2d50:/app# ls src/test/java/com/gitblit/tests/mock/ | head; mvn -o -q compile 2>&1 | tail -15; echo COMPILE_DONE
+[?2004lMemorySettings.java
+MockGitblitContext.java
+MockRuntimeManager.java
+Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+COMPILE_DONE
+[?2004hroot@ad43a04f2d50:/app# mvn -o -q test -Dtest=FetchPlannerTest 2>&1 | tail -40; echo TEST_DONE
+[?2004lPicked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+TEST_DONE
+[?2004hroot@ad43a04f2d50:/app# clear; grep -h -o 'testsuite [^>]*' target/surefire-reports/TEST-*FetchPlannerTest.xml | grep -o '\(tests\|errors\|failures\|skipped\)="[0-9]*"' | tr '\n' ' '; echo; git diff src/main/java/com/gitblit/manager/RepositoryManager.java | grep '^[+-]' | cut -c1-170; git status --short
+[?2004l[H[J[3Jtests="4" errors="0" skipped="0" failures="0" 
+--- a/src/main/java/com/gitblit/manager/RepositoryManager.java
++++ b/src/main/java/com/gitblit/manager/RepositoryManager.java
+-import com.gitblit.service.MirrorService;
++import com.gitblit.service.MirrorFetchService;
++import com.gitblit.service.fetchplan.FetchPolicy;
+-	private MirrorService mirrorExecutor;
++	private MirrorFetchService mirrorExecutor;
+-		mirrorExecutor = new MirrorService(settings, this);
++		File planFile = runtimeManager.getFileOrFolder(Keys.git.mirrorPlanFile, "${baseFolder}/mirrors.plan");
++		mirrorExecutor = new MirrorFetchService(settings, this, planFile);
+-			int mins = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, "30 mins"), 5);
++			int period = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, FetchPolicy.DEFAULT_PERIOD), 5);
++			int retry = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorRetryDelay, FetchPolicy.DEFAULT_RETRY_DELAY), 1);
++			int mins = Math.min(period, retry);
+-			logger.info("Mirror service will fetch updates every {} minutes.", mins);
++			logger.info("Mirror service will check for due mirrors every {} minutes.", mins);
+ [31mM[m src/main/distrib/data/defaults.properties
+ [31mM[m src/main/java/com/gitblit/manager/RepositoryManager.java
+[31m??[m src/main/java/com/gitblit/service/MirrorFetchService.java
+[31m??[m src/main/java/com/gitblit/service/fetchplan/
+[31m??[m src/test/java/com/gitblit/tests/FetchPlannerTest.java
+[?2004hroot@ad43a04f2d50:/app# mvn -o -q test -Dtest=TimeUtilsTest 2>&1 | tail -8; grep -h -o '\(tests\|errors\|failures\)="[0-9]*"' target/surefire-reports/TEST-*TimeUtilsTest.xml | head -3 | tr '\n' ' '; echo CHECK_DONE
+[?2004lPicked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+tests="16" errors="0" failures="0" CHECK_DONE
+[?2004hroot@ad43a04f2d50:/app# 

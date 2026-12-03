@@ -1,0 +1,2398 @@
+[?2004hroot@789bec7052ae:/app# ls -la src/common/metrics src/common/metrics/src
+[?2004lsrc/common/metrics:
+total 16
+drwxr-xr-x  3 root root 4096 Nov 29 14:36 .
+drwxr-xr-x 14 root root 4096 Nov 29 14:36 ..
+-rw-r--r--  1 root root 1360 Nov 29 14:36 Cargo.toml
+drwxr-xr-x  3 root root 4096 Nov 29 14:36 src
+
+src/common/metrics/src:
+total 80
+drwxr-xr-x 3 root root  4096 Nov 29 14:36 .
+drwxr-xr-x 3 root root  4096 Nov 29 14:36 ..
+-rw-r--r-- 1 root root  2583 Nov 29 14:36 error_metrics.rs
+-rw-r--r-- 1 root root  2019 Nov 29 14:36 gauge_ext.rs
+-rw-r--r-- 1 root root 18234 Nov 29 14:36 guarded_metrics.rs
+-rw-r--r-- 1 root root  4830 Nov 29 14:36 lib.rs
+-rw-r--r-- 1 root root  1505 Nov 29 14:36 metrics.rs
+drwxr-xr-x 2 root root  4096 Nov 29 14:36 monitor
+-rw-r--r-- 1 root root 25500 Nov 29 14:36 relabeled_metric.rs
+[?2004hroot@789bec7052ae:/app# cat src/common/metrics/Cargo.toml
+[?2004l[package]
+name = "risingwave_common_metrics"
+version = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+auto_impl = "1"
+bytes = "1"
+cfg-or-panic = "0.2"
+clap = { workspace = true }
+easy-ext = "1"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
+http = "1"
+hyper = { version = "1" }
+hyper-util = { version = "0.1", features = ["client-legacy"] }
+hytra = { workspace = true }
+itertools = { workspace = true }
+parking_lot = { workspace = true }
+pin-project-lite = { workspace = true }
+prometheus = { version = "0.14" }
+rw_resource_util = { workspace = true }
+serde = { workspace = true }
+thiserror-ext = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
+tracing = "0.1"
+tracing-subscriber = "0.3.20"
+
+[target.'cfg(not(madsim))'.dependencies]
+http-body = "1"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+procfs = { version = "0.18", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+darwin-libproc = { git = "https://github.com/risingwavelabs/darwin-libproc.git", rev = "a502be24bd0971463f5bcbfe035a248d8ba503b7" }
+libc = "0.2"
+mach2 = "0.7"
+
+[lints]
+workspace = true
+[?2004hroot@789bec7052ae:/app# cat src/common/metrics/src/lib.rs
+[?2004l// Copyright 2024 RisingWave Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![feature(type_alias_impl_trait)]
+#![feature(impl_trait_in_assoc_type)]
+#![feature(register_tool)]
+#![feature(trait_alias)]
+#![register_tool(rw)]
+
+use std::ops::Deref;
+use std::sync::LazyLock;
+
+use hytra::TrAdder;
+use prometheus::core::{Atomic, AtomicU64, GenericCounter, GenericGauge};
+use prometheus::proto::Metric;
+use prometheus::register_int_counter_with_registry;
+use tracing::Subscriber;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::LookupSpan;
+
+mod error_metrics;
+mod gauge_ext;
+mod guarded_metrics;
+mod metrics;
+pub mod monitor;
+mod relabeled_metric;
+
+pub use error_metrics::*;
+pub use gauge_ext::*;
+pub use guarded_metrics::*;
+pub use metrics::*;
+pub use relabeled_metric::*;
+
+#[derive(Debug)]
+pub struct TrAdderAtomic(TrAdder<i64>);
+
+impl Atomic for TrAdderAtomic {
+    type T = i64;
+
+    fn new(val: i64) -> Self {
+        let v = TrAdderAtomic(TrAdder::new());
+        v.0.inc(val);
+        v
+    }
+
+    fn set(&self, _val: i64) {
+        panic!("TrAdderAtomic doesn't support set operation.")
+    }
+
+    fn get(&self) -> i64 {
+        self.0.get()
+    }
+
+    fn inc_by(&self, delta: i64) {
+        self.0.inc(delta)
+    }
+
+    fn dec_by(&self, delta: i64) {
+        self.0.inc(-delta)
+    }
+}
+
+pub type TrAdderGauge = GenericGauge<TrAdderAtomic>;
+
+/// [`MetricsLayer`] is a struct used for monitoring the frequency of certain specific logs and
+/// counting them using Prometheus metrics. Currently, it is used to monitor the frequency of retry
+/// occurrences of aws sdk.
+pub struct MetricsLayer {
+    pub aws_sdk_retry_counts: GenericCounter<AtomicU64>,
+}
+
+impl<S> Layer<S> for MetricsLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_event(&self, _event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        // Currently one retry will only generate one debug log,
+        // so we can monitor the number of retry only through the metadata target.
+        // Refer to <https://docs.rs/aws-smithy-client/0.55.3/src/aws_smithy_client/retry.rs.html>
+        self.aws_sdk_retry_counts.inc();
+    }
+}
+
+impl MetricsLayer {
+    #[expect(clippy::new_without_default)]
+    pub fn new() -> Self {
+        static AWS_SDK_RETRY_COUNTS: LazyLock<GenericCounter<AtomicU64>> = LazyLock::new(|| {
+            let registry = crate::monitor::GLOBAL_METRICS_REGISTRY.deref();
+            register_int_counter_with_registry!(
+                "aws_sdk_retry_counts",
+                "Total number of aws sdk retry happens",
+                registry
+            )
+            .unwrap()
+        });
+
+        Self {
+            aws_sdk_retry_counts: AWS_SDK_RETRY_COUNTS.deref().clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum MetricLevel {
+    #[default]
+    Disabled = 0,
+    Critical = 1,
+    Info = 2,
+    Debug = 3,
+}
+
+impl clap::ValueEnum for MetricLevel {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Disabled, Self::Critical, Self::Info, Self::Debug]
+    }
+
+    fn to_possible_value<'a>(&self) -> ::std::option::Option<clap::builder::PossibleValue> {
+        match self {
+            Self::Disabled => Some(clap::builder::PossibleValue::new("disabled").alias("0")),
+            Self::Critical => Some(clap::builder::PossibleValue::new("critical")),
+            Self::Info => Some(clap::builder::PossibleValue::new("info").alias("1")),
+            Self::Debug => Some(clap::builder::PossibleValue::new("debug")),
+        }
+    }
+}
+
+impl PartialEq<Self> for MetricLevel {
+    fn eq(&self, other: &Self) -> bool {
+        (*self as u8).eq(&(*other as u8))
+    }
+}
+
+impl PartialOrd for MetricLevel {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (*self as u8).partial_cmp(&(*other as u8))
+    }
+}
+
+pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {
+    metric
+        .get_label()
+        .iter()
+        .find(|lp| lp.name() == label)
+        .and_then(|lp| lp.value().parse::<T>().ok())
+}
+
+// Must ensure the label exists and can be parsed into `T`
+pub fn get_label_infallible<T: std::str::FromStr>(metric: &Metric, label: &str) -> T {
+    get_label(metric, label).expect("label not found or can't be parsed")
+}
+[?2004hroot@789bec7052ae:/app# sed -n '/\[workspace.lints/,/^$/p' Cargo.toml
+[?2004l[workspace.lints.rust]
+# `forbid` will also prevent the misuse of `#[allow(unused)]`
+unused_must_use = "forbid"
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+# Backward compatibility is not important for an application.
+async_fn_in_trait = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(madsim)',
+    'cfg(coverage)',
+    'cfg(dashboard_built)',
+] }
+
+[workspace.lints.clippy]
+uninlined_format_args = "allow"
+dbg_macro = "warn"
+disallowed_methods = "warn"
+disallowed_types = "warn"
+doc_markdown = "warn"
+explicit_into_iter_loop = "warn"
+explicit_iter_loop = "warn"
+inconsistent_struct_constructor = "warn"
+unused_async = "warn"
+map_flatten = "warn"
+await_holding_lock = "warn"
+# For private code, this is a little pedantic and not worth fixing.
+# &Vec or &String is acceptable
+ptr_arg = "allow"
+# a little pedantic
+get_first = "allow"
+new_without_default = "allow"
+# TODO: remove later https://github.com/rust-lang/rust-clippy/issues/12537
+# duplicated_attributes = "allow"
+# TODO: remove later https://github.com/rust-lang/rust-clippy/issues/12436
+#mixed_attributes_style = "allow"
+too_long_first_doc_paragraph = "allow"
+# TODO: remove later when EnumAsInner, bitfield and EnumTryAs does not fire this warning
+double_parens = "allow"
+str_to_string = "warn"
+redundant_clone = "warn"
+implicit_clone = "warn"
+
+[workspace.lints.rustdoc]
+private_intra_doc_links = "allow"
+# Explicit lints don't hurt, and sometimes rust-analyzer works better with explicit links.
+redundant_explicit_links = "allow"
+
+[?2004hroot@789bec7052ae:/app# cargo test -p risingwave_common_metrics --lib
+[?2004l    Finished `test` profile [unoptimized] target(s) in 0.70s
+     Running unittests src/lib.rs (target/debug/deps/risingwave_common_metrics-0727f55b28d08aa0)
+
+running 12 tests
+test monitor::in_mem::tests::test_count_map ... [32mok[m
+test guarded_metrics::tests::test_short_lived_guarded_gauge ... [32mok[m
+test guarded_metrics::tests::test_label_guarded_metrics_drop ... [32mok[m
+test monitor::in_mem::tests::test_count_map_drop ... [32mok[m
+test relabeled_metric::tests::test_aggregation_follows_the_effective_first_label ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_uninitialized_handles ... [32mok[m
+test relabeled_metric::tests::test_debug_passthrough_and_distinct_groups ... [32mok[m
+test relabeled_metric::tests::test_sum_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_concurrent_adds_and_sets_keep_exported_value_consistent ... [32mok[m
+
+test result: [32mok[m. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+[?2004hroot@789bec7052ae:/app# ls -la clippy.toml .clippy.toml 2>/dev/null; cat clippy.toml 2>/dev/null
+[?2004l-rw-r--r-- 1 root root 3258 Nov 29 14:36 clippy.toml
+disallowed-methods = [
+    { path = "std::iter::Iterator::zip", reason = "Please use `zip_eq_fast` if it's available. Otherwise use `zip_eq_debug`" },
+    { path = "itertools::Itertools::zip_eq", reason = "Please use `zip_eq_fast` if it's available. Otherwise use `zip_eq_debug`" },
+    { path = "futures::stream::select_all", reason = "Please use `risingwave_common::util::select_all` instead." },
+    { path = "tokio_retry::strategy::ExponentialBackoff::from_millis", reason = "Please use `risingwave_common::util::retry::exponential_backoff` instead; `from_millis` sets the exponent base, not the initial delay." },
+    { path = "std::panic::catch_unwind", reason = "Please use `risingwave_common::util::panic::rw_catch_unwind` instead." },
+    { path = "futures::FutureExt::catch_unwind", reason = "Please use `risingwave_common::util::panic::FutureCatchUnwindExt::rw_catch_unwind` instead." },
+    { path = "num_traits::sign::Signed::is_positive", reason = "This returns true for 0.0 but false for 0." },
+    { path = "num_traits::sign::Signed::is_negative", reason = "This returns true for -0.0 but false for 0." },
+    { path = "num_traits::sign::Signed::signum", reason = "This returns 1.0 for 0.0 but 0 for 0." },
+    { path = "speedate::DateTime::parse_str", reason = "Please use `parse_str_rfc3339` instead." },
+    { path = "speedate::DateTime::parse_bytes", reason = "Please use `parse_bytes_rfc3339` instead." },
+    { path = "speedate::DateTime::parse_bytes_with_config", reason = "Please use `parse_bytes_rfc3339_with_config` instead." },
+    { path = "speedate::Date::parse_str", reason = "Please use `parse_str_rfc3339` instead." },
+    { path = "speedate::Date::parse_bytes", reason = "Please use `parse_bytes_rfc3339` instead." },
+    { path = "tonic::transport::Endpoint::connect", reason = "Please use `EndpointExt::monitored_connect` instead." },
+    { path = "tonic::transport::Endpoint::connect_lazy", reason = "Please use `EndpointExt::monitored_connect_lazy` instead." },
+]
+disallowed-types = [
+    { path = "num_traits::AsPrimitive", reason = "Please use `From` or `TryFrom` with `OrderedFloat` instead." },
+    { path = "num_traits::FromPrimitive", reason = "Please use `From` or `TryFrom` with `OrderedFloat` instead." },
+    { path = "num_traits::ToPrimitive", reason = "Please use `From` or `TryFrom` with `OrderedFloat` instead." },
+    { path = "num_traits::NumCast", reason = "Please use `From` or `TryFrom` with `OrderedFloat` instead." },
+    { path = "aws_smithy_types::error::display::DisplayErrorContext", reason = "Please use `thiserror_ext::AsReport` instead." },
+    { path = "iceberg::Error", reason = "Please use `risingwave_common::error::IcebergError` instead." },
+]
+disallowed-macros = [
+    { path = "lazy_static::lazy_static", reason = "Please use `std::sync::LazyLock` instead." },
+]
+doc-valid-idents = [
+    "RisingWave",
+    "MinIO",
+    "ProtoBuf",
+    "BloomFilter",
+    "gRPC",
+    "PostgreSQL",
+    "MySQL",
+    "TopN",
+    "VNode",
+    "IPv4",
+    "DataFusion",
+]
+avoid-breaking-exported-api = false
+upper-case-acronyms-aggressive = true
+too-many-arguments-threshold = 10
+ignore-interior-mutability = [
+    "risingwave_frontend::expr::ExprImpl" # XXX: Where does ExprImpl have interior mutability?
+]
+[?2004hroot@789bec7052ae:/app# grep -rn "get_label" src/common/metrics/
+[?2004lsrc/common/metrics/src/lib.rs:151:pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {
+src/common/metrics/src/lib.rs:153:        .get_label()
+src/common/metrics/src/lib.rs:160:pub fn get_label_infallible<T: std::str::FromStr>(metric: &Metric, label: &str) -> T {
+src/common/metrics/src/lib.rs:161:    get_label(metric, label).expect("label not found or can't be parsed")
+src/common/metrics/src/relabeled_metric.rs:696:            .map(|metric| crate::get_label::<String>(metric, "actor_id").unwrap())
+[?2004hroot@789bec7052ae:/app# cat <<'EOF' > src/common/metrics/src/alerts.rs
+[?2004l[?2004h> // Copyright 2024 RisingWave Labs
+[?2004l[?2004h> //
+[?2004l[?2004h> // Licensed under the Apache License, Version 2.0 (the "License");
+[?2004l[?2004h> // you may not use this file except in compliance with the License.
+[?2004lca[?2004h> // You may obtain a copy of the License at
+[?2004l[?2004h> //
+[?2004l[?2004h> //     http://www.apache.org/licenses/LICENSE-2.0
+[?2004l[?2004h> //
+[?2004l   [?2004h> // Unless required by applicable law or agreed to in writing, software
+[?2004l[?2004h> // distributed under the License is distributed on an "AS IS" BASIS,
+[?2004l[?2004h> // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+[?2004l[?2004h> // See the License for the specific language governing permissions and
+[?2004l[?2004h> // limitations under the License.
+[?2004l[?2004h> 
+[?2004l [?2004h> use std::collections::HashSet;
+[?2004l[?2004h> use std::fmt;
+[?2004l[?2004h> 
+[?2004le[?2004h> const RECORD_MAGIC: &[u8; 8] = b"RWAB\x01\x00\x00\x00";
+[?2004l[?2004h> const DIGEST_LEN: usize = 32;
+[?2004l[?2004h> 
+[?2004l[?2004h> pub fn label_value<'a>(
+[?2004l[?2004h>     labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+[?2004l[?2004h>     name: &str,
+[?2004l[?2004h> ) -> Option<&'a str> {
+[?2004l[?2004h>     for (k, v) in labels {
+[?2004l[?2004h>         if k == name {
+[?2004l[?2004h>             return Some(v);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     None
+[?2004l| r[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+[?2004l)[?2004h> pub enum Severity {
+[?2004l[?2004h>     Critical,
+[?2004l[?2004h>     Warning,
+[?2004l[?2004h>     None,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l 0 [?2004h> impl Severity {
+[?2004l[?2004h>     pub const fn as_str(&self) -> &'static str {
+[?2004l[?2004h>         match self {
+[?2004l [?2004h>             Self::Critical => "critical",
+[?2004l[?2004h>             Self::Warning => "warning",
+[?2004l[?2004h>             Self::None => "none",
+[?2004lr[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     const fn to_tag(self) -> u8 {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::Critical => 0,
+[?2004l[?2004h>             Self::Warning => 1,
+[?2004l[?2004h>             Self::None => 2,
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     const fn from_tag(tag: u8) -> Option<Self> {
+[?2004l[?2004h>         match tag {
+[?2004l[?2004h>             0 => Some(Self::Critical),
+[?2004l[?2004h>             1 => Some(Self::Warning),
+[?2004l[?2004h>             2 => Some(Self::None),
+[?2004l[?2004h>             _ => None,
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l
+ [?2004h> 
+[?2004l [?2004h> impl fmt::Display for Severity {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+[?2004l[?2004h>         f.write_str(self.as_str())
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+[?2004l[?2004h> pub enum AlertState {
+[?2004l[?2004h>     Raised,
+[?2004l[?2004h>     Rerouting,
+[?2004l[?2004h>     Lapsed,
+[?2004l[?2004h>     Resolved,
+[?2004l [?2004h>     Abandoned,
+[?2004l[?2004h>     Orphaned,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl AlertState {
+[?2004l[?2004h>     pub const fn is_raised(&self) -> bool {
+[?2004l[?2004h>         matches!(self, Self::Raised)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub const fn is_rerouting(&self) -> bool {
+[?2004l[?2004h>         matches!(self, Self::Rerouting)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub const fn is_open(&self) -> bool {
+[?2004l[?2004h>         matches!(self, Self::Raised | Self::Rerouting)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lc[?2004h>     pub const fn is_closed(&self) -> bool {
+[?2004l[?2004h>         matches!(
+[?2004l([?2004h>             self,
+[?2004l[?2004h>             Self::Lapsed | Self::Resolved | Self::Abandoned | Self::Orphaned
+[?2004l[?2004h>         )
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l_[?2004h>     pub const fn as_str(&self) -> &'static str {
+[?2004l,[?2004h>         match self {
+[?2004l[?2004h>             Self::Raised => "raised",
+[?2004l[?2004h>             Self::Rerouting => "rerouting",
+[?2004lp[?2004h>             Self::Lapsed => "lapsed",
+[?2004l[?2004h>             Self::Resolved => "resolved",
+[?2004l[?2004h>             Self::Abandoned => "abandoned",
+[?2004l[?2004h>             Self::Orphaned => "orphaned",
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     const fn to_tag(self) -> u8 {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::Raised => 0,
+[?2004l[?2004h>             Self::Rerouting => 1,
+[?2004l[?2004h>             Self::Lapsed => 2,
+[?2004l3[?2004h>             Self::Resolved => 3,
+[?2004l[?2004h>             Self::Abandoned => 4,
+[?2004l[?2004h>             Self::Orphaned => 5,
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     const fn from_tag(tag: u8) -> Option<Self> {
+[?2004l[?2004h>         match tag {
+[?2004l[?2004h>             0 => Some(Self::Raised),
+[?2004l[?2004h>             1 => Some(Self::Rerouting),
+[?2004l [?2004h>             2 => Some(Self::Lapsed),
+[?2004l([?2004h>             3 => Some(Self::Resolved),
+[?2004l[?2004h>             4 => Some(Self::Abandoned),
+[?2004l[?2004h>             5 => Some(Self::Orphaned),
+[?2004l[?2004h>             _ => None,
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l s[?2004h> 
+[?2004l[?2004h> impl fmt::Display for AlertState {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+[?2004l[?2004h>         f.write_str(self.as_str())
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lv[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> struct ReceiverSpec {
+[?2004l[?2004h>     name: String,
+[?2004l[?2004h>     horizon: u32,
+[?2004l[?2004h>     notifications: u32,
+[?2004l[?2004h>     cap: u32,
+[?2004l[?2004h> }
+[?2004l [?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct AlertTerms {
+[?2004l[?2004h>     slot_secs: u64,
+[?2004l[?2004h>     capacity: u32,
+[?2004l[?2004h>     receivers: Vec<ReceiverSpec>,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> impl AlertTerms {
+[?2004l[?2004h>     pub fn new(slot_secs: u64, capacity: u32) -> AlertTerms {
+[?2004l[?2004h>         AlertTerms {
+[?2004l[?2004h>             slot_secs,
+[?2004l [?2004h>             capacity,
+[?2004l[?2004h>             receivers: Vec::new(),
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lA[?2004h>     pub fn receiver(
+[?2004l[?2004h>         mut self,
+[?2004l[?2004h>         name: &str,
+[?2004l[?2004h>         horizon: u32,
+[?2004l[?2004h>         notifications: u32,
+[?2004l[?2004h>         cap: u32,
+[?2004l[?2004h>     ) -> AlertTerms {
+[?2004l[?2004h>         self.receivers.push(ReceiverSpec {
+[?2004l[?2004h>             name: name.to_owned(),
+[?2004l[?2004h>             horizon,
+[?2004l[?2004h>             notifications,
+[?2004l[?2004h>             cap,
+[?2004l[?2004h>         });
+[?2004l)[?2004h>         self
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn slot_secs(&self) -> u64 {
+[?2004l[?2004h>         self.slot_secs
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lr[?2004h>     pub fn capacity(&self) -> u32 {
+[?2004l[?2004h>         self.capacity
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn receivers(&self) -> Vec<String> {
+[?2004l[?2004h>         self.receivers.iter().map(|r| r.name.clone()).collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lv[?2004h>     pub fn horizon_of(&self, receiver: &str) -> Option<u32> {
+[?2004l[?2004h>         self.find_spec(receiver).map(|r| r.horizon)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn notifications_of(&self, receiver: &str) -> Option<u32> {
+[?2004l[?2004h>         self.find_spec(receiver).map(|r| r.notifications)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn cap_of(&self, receiver: &str) -> Option<u32> {
+[?2004l[?2004h>         self.find_spec(receiver).map(|r| r.cap)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn find_spec(&self, receiver: &str) -> Option<&ReceiverSpec> {
+[?2004l[?2004h>         self.receivers.iter().find(|r| r.name == receiver)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004ln[?2004h>     fn validate(&self) -> Result<(), AlertError> {
+[?2004l[?2004h>         if self.slot_secs == 0 {
+[?2004l[?2004h>             return Err(AlertError::ZeroSlot);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if self.capacity == 0 {
+[?2004l[?2004h>             return Err(AlertError::ZeroCapacity);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let mut seen = HashSet::with_capacity(self.receivers.len());
+[?2004l[?2004h>         for r in &self.receivers {
+[?2004lf[?2004h>             if !seen.insert(r.name.as_str()) {
+[?2004l([?2004h>                 return Err(AlertError::ReceiverTwice(r.name.clone()));
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if r.notifications == 0 {
+[?2004l[?2004h>                 return Err(AlertError::ZeroNotifications(r.name.clone()));
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if r.cap == 0 {
+[?2004l[?2004h>                 return Err(AlertError::ZeroCap(r.name.clone()));
+[?2004l[?2004h>             }
+[?2004l>[?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004le[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct Alert {
+[?2004l[?2004h>     fingerprint: String,
+[?2004l[?2004h>     receiver: String,
+[?2004l[?2004h>     check: String,
+[?2004l[?2004h>     severity: Severity,
+[?2004l[?2004h>     state: AlertState,
+[?2004l[?2004h>     since: u64,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl Alert {
+[?2004l[?2004h>     pub fn fingerprint(&self) -> &str {
+[?2004l[?2004h>         &self.fingerprint
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn receiver(&self) -> &str {
+[?2004l[?2004h>         &self.receiver
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn check(&self) -> &str {
+[?2004l[?2004h>         &self.check
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn severity(&self) -> Severity {
+[?2004l[?2004h>         self.severity
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn state(&self) -> AlertState {
+[?2004l[?2004h>         self.state
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn since(&self) -> u64 {
+[?2004l[?2004h>         self.since
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn is_open(&self) -> bool {
+[?2004l[?2004h>         self.state.is_open()
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn is_closed(&self) -> bool {
+[?2004l[?2004h>         self.state.is_closed()
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+[?2004l[?2004h> pub struct Tally {
+[?2004l[?2004h>     alerts: u32,
+[?2004l[?2004h>     raised: u32,
+[?2004l[?2004h>     rerouting: u32,
+[?2004l[?2004h>     lapsed: u32,
+[?2004l[?2004h>     resolved: u32,
+[?2004l[?2004h>     abandoned: u32,
+[?2004l[?2004h>     orphaned: u32,
+[?2004l[?2004h>     open: u32,
+[?2004l[?2004h>     critical: u32,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl Tally {
+[?2004l[?2004h>     pub fn alerts(&self) -> u32 {
+[?2004l[?2004h>         self.alerts
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn raised(&self) -> u32 {
+[?2004l[?2004h>         self.raised
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn rerouting(&self) -> u32 {
+[?2004l[?2004h>         self.rerouting
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn lapsed(&self) -> u32 {
+[?2004l[?2004h>         self.lapsed
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn resolved(&self) -> u32 {
+[?2004l[?2004h>         self.resolved
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn abandoned(&self) -> u32 {
+[?2004l[?2004h>         self.abandoned
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn orphaned(&self) -> u32 {
+[?2004l[?2004h>         self.orphaned
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn open(&self) -> u32 {
+[?2004l[?2004h>         self.open
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn critical(&self) -> u32 {
+[?2004l[?2004h>         self.critical
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn is_empty(&self) -> bool {
+[?2004l[?2004h>         self.alerts == 0
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct ReceiverTally {
+[?2004l[?2004h>     receiver: String,
+[?2004l[?2004h>     tally: Tally,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl ReceiverTally {
+[?2004l[?2004h>     pub fn receiver(&self) -> &str {
+[?2004l[?2004h>         &self.receiver
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn tally(&self) -> Tally {
+[?2004l[?2004h>         self.tally
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub enum AlertError {
+[?2004l[?2004h>     ZeroSlot,
+[?2004l[?2004h>     ZeroCapacity,
+[?2004l[?2004h>     ReceiverTwice(String),
+[?2004l[?2004h>     ZeroNotifications(String),
+[?2004l[?2004h>     ZeroCap(String),
+[?2004l[?2004h>     UnknownReceiver(String),
+[?2004l[?2004h>     ReceiverSilenced(String),
+[?2004l[?2004h>     AlreadyRaised(String),
+[?2004l[?2004h>     BeforeMark { slot: u64, mark: u64 },
+[?2004l[?2004h>     NothingToRaise(String),
+[?2004l[?2004h>     Full,
+[?2004l[?2004h>     ReceiverFull(String),
+[?2004l[?2004h>     NoNotifications(String),
+[?2004l[?2004h>     NoSuchAlert(String),
+[?2004l[?2004h>     NotRaised(String),
+[?2004l[?2004h>     NotRerouting(String),
+[?2004l[?2004h>     NotOpen(String),
+[?2004l[?2004h>     Unreadable,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl fmt::Display for AlertError {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::ZeroSlot => f.write_str("slot length must be greater than zero"),
+[?2004l[?2004h>             Self::ZeroCapacity => f.write_str("book capacity must be greater than zero"),
+[?2004l[?2004h>             Self::ReceiverTwice(r) => write!(f, "receiver '{r}' appears on terms more than once"),
+[?2004l[?2004h>             Self::ZeroNotifications(r) => {
+[?2004l[?2004h>                 write!(f, "receiver '{r}' notifications must be greater than zero")
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Self::ZeroCap(r) => write!(f, "receiver '{r}' cap must be greater than zero"),
+[?2004l[?2004h>             Self::UnknownReceiver(r) => write!(f, "unknown receiver '{r}'"),
+[?2004l[?2004h>             Self::ReceiverSilenced(r) => write!(f, "receiver '{r}' is silenced"),
+[?2004l[?2004h>             Self::AlreadyRaised(fp) => write!(f, "alert '{fp}' is already open"),
+[?2004l[?2004h>             Self::BeforeMark { slot, mark } => {
+[?2004l[?2004h>                 write!(f, "slot {slot} is earlier than mark {mark}")
+[?2004l[?2004h>             }
+[?2004l[?2004h>             Self::NothingToRaise(fp) => write!(f, "alert '{fp}' has severity none"),
+[?2004l[?2004h>             Self::Full => f.write_str("alert book is at capacity"),
+[?2004l[?2004h>             Self::ReceiverFull(r) => write!(f, "receiver '{r}' is at cap"),
+[?2004l[?2004h>             Self::NoNotifications(r) => write!(f, "receiver '{r}' has no notifications left"),
+[?2004l[?2004h>             Self::NoSuchAlert(fp) => write!(f, "no alert for fingerprint '{fp}'"),
+[?2004l[?2004h>             Self::NotRaised(fp) => write!(f, "alert '{fp}' is not raised"),
+[?2004l[?2004h>             Self::NotRerouting(fp) => write!(f, "alert '{fp}' is not being rerouted"),
+[?2004l[?2004h>             Self::NotOpen(fp) => write!(f, "alert '{fp}' is not open"),
+[?2004l[?2004h>             Self::Unreadable => f.write_str("alert record is unreadable"),
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl std::error::Error for AlertError {}
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@789bec7052ae:/app# cat <<'EOF' >> src/common/metrics/src/alerts.rs
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> struct ReceiverState {
+[?2004l[?2004h>     name: String,
+[?2004l[?2004h>     used_notifications: u32,
+[?2004l[?2004h>     last_reset: Option<u64>,
+[?2004l[?2004h>     silenced: bool,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct AlertBook {
+[?2004l[?2004h>     terms: AlertTerms,
+[?2004l  [?2004h>     mark: u64,
+[?2004l[?2004h>     receivers: Vec<ReceiverState>,
+[?2004l[?2004h>     alerts: Vec<Alert>,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl AlertBook {
+[?2004l[?2004h>     pub fn open(terms: AlertTerms) -> Result<AlertBook, AlertError> {
+[?2004l[?2004h>         terms.validate()?;
+[?2004l[?2004h>         let receivers = terms
+[?2004l[?2004h>             .receivers
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .map(|r| ReceiverState {
+[?2004l[?2004h>                 name: r.name.clone(),
+[?2004l[?2004h>                 used_notifications: 0,
+[?2004l[?2004h>                 last_reset: None,
+[?2004l[?2004h>                 silenced: false,
+[?2004l[?2004h>             })
+[?2004l[?2004h>             .collect();
+[?2004l[?2004h>         Ok(AlertBook {
+[?2004l[?2004h>             terms,
+[?2004l[?2004h>             mark: 0,
+[?2004l[?2004h>             receivers,
+[?2004l[?2004h>             alerts: Vec::new(),
+[?2004l[?2004h>         })
+[?2004l[?2004h>     }
+[?2004lg(f[?2004h> 
+[?2004l[?2004h>     pub fn terms(&self) -> &AlertTerms {
+[?2004l[?2004h>         &self.terms
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn mark(&self) -> u64 {
+[?2004l[?2004h>         self.mark
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn open_count(&self) -> u32 {
+[?2004l[?2004h>         self.alerts
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .filter(|a| a.is_open())
+[?2004l[?2004h>             .fold(0u32, |acc, _| acc.saturating_add(1))
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lm[?2004h>     fn slot_of(&self, at: u64) -> u64 {
+[?2004l[?2004h>         at / self.terms.slot_secs
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn receiver_idx(&self, receiver: &str) -> Option<usize> {
+[?2004l[?2004h>         self.receivers.iter().position(|r| r.name == receiver)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn alert_idx(&self, fingerprint: &str) -> Option<usize> {
+[?2004l[?2004h>         self.alerts
+[?2004l[?2004h>             .iter()
+[?2004l.[?2004h>             .position(|a| a.fingerprint == fingerprint)
+[?2004l[?2004h>     }
+[?2004l  [?2004h> 
+[?2004l [?2004h>     fn fresh_through_alert(&self, alert: &Alert) -> u64 {
+[?2004l_[?2004h>         match self.terms.horizon_of(&alert.receiver) {
+[?2004l[?2004h>             Some(h) => alert.since.saturating_add(u64::from(h)),
+[?2004l[?2004h>             None => alert.since,
+[?2004le[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     fn receiver_notifications_left(&self, idx: usize) -> u32 {
+[?2004la_i[?2004h>         let limit = self.terms.receivers[idx].notifications;
+[?2004l[?2004h>         let used = self.receivers[idx].used_notifications;
+[?2004l[?2004h>         limit.saturating_sub(used)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn raise(
+[?2004l[?2004h>         &mut self,
+[?2004l[?2004h>         fingerprint: &str,
+[?2004l[?2004h>         receiver: &str,
+[?2004l[?2004h>         check: &str,
+[?2004l[?2004h>         severity: Severity,
+[?2004l[?2004h>         at: u64,
+[?2004l[?2004h>     ) -> Result<(), AlertError> {
+[?2004l[?2004h>         let Some(r_idx) = self.receiver_idx(receiver) else {
+[?2004l[?2004h>             return Err(AlertError::UnknownReceiver(receiver.to_owned()));
+[?2004l[?2004h>         };
+[?2004l[?2004h>         if self.receivers[r_idx].silenced {
+[?2004l[?2004h>             return Err(AlertError::ReceiverSilenced(receiver.to_owned()));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let existing_idx = self.alert_idx(fingerprint);
+[?2004l[?2004h>         if let Some(a_idx) = existing_idx
+[?2004ll[?2004h>             && self.alerts[a_idx].is_open()
+[?2004l [?2004h>         {
+[?2004l[?2004h>             return Err(AlertError::AlreadyRaised(fingerprint.to_owned()));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let slot = self.slot_of(at);
+[?2004l[?2004h>         if slot < self.mark {
+[?2004l[?2004h>             return Err(AlertError::BeforeMark {
+[?2004l[?2004h>                 slot,
+[?2004lt_[?2004h>                 mark: self.mark,
+[?2004l[?2004h>             });
+[?2004l[?2004h>         }
+[?2004lnc[?2004h>         if severity == Severity::None {
+[?2004l[?2004h>             return Err(AlertError::NothingToRaise(fingerprint.to_owned()));
+[?2004l[?2004h>         }
+[?2004l [?2004h>         if self.open_count() >= self.terms.capacity {
+[?2004l[?2004h>             return Err(AlertError::Full);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let receiver_open = self
+[?2004l[?2004h>             .alerts
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .filter(|a| a.is_open() && a.receiver == receiver)
+[?2004li[?2004h>             .fold(0u32, |acc, _| acc.saturating_add(1));
+[?2004lu[?2004h>         if receiver_open >= self.terms.receivers[r_idx].cap {
+[?2004l[?2004h>             return Err(AlertError::ReceiverFull(receiver.to_owned()));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if self.receiver_notifications_left(r_idx) == 0 {
+[?2004ll[?2004h>             return Err(AlertError::NoNotifications(receiver.to_owned()));
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l [?2004h>         if let Some(a_idx) = existing_idx {
+[?2004l[?2004h>             self.alerts.remove(a_idx);
+[?2004lr[?2004h>         }
+[?2004l[?2004h>         self.receivers[r_idx].used_notifications =
+[?2004l[?2004h>             self.receivers[r_idx].used_notifications.saturating_add(1);
+[?2004lt[?2004h>         self.alerts.push(Alert {
+[?2004l[?2004h>             fingerprint: fingerprint.to_owned(),
+[?2004lfr[?2004h>             receiver: receiver.to_owned(),
+[?2004l[?2004h>             check: check.to_owned(),
+[?2004l[?2004h>             severity,
+[?2004l[?2004h>             state: AlertState::Raised,
+[?2004l[?2004h>             since: slot,
+[?2004l[?2004h>         });
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn begin_reroute(&mut self, fingerprint: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         let Some(a_idx) = self.alert_idx(fingerprint) else {
+[?2004l[?2004h>             return Err(AlertError::NoSuchAlert(fingerprint.to_owned()));
+[?2004l[?2004h>         };
+[?2004l[?2004h>         if !self.alerts[a_idx].state.is_raised() {
+[?2004l[?2004h>             return Err(AlertError::NotRaised(fingerprint.to_owned()));
+[?2004l[?2004h>         }
+[?2004l)
+    [?2004h>         self.alerts[a_idx].state = AlertState::Rerouting;
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn rerouted(
+[?2004l[?2004h>         &mut self,
+[?2004l[?2004h>         fingerprint: &str,
+[?2004lt[?2004h>         check: &str,
+[?2004l[?2004h>         severity: Severity,
+[?2004l[?2004h>         at: u64,
+[?2004l[?2004h>     ) -> Result<(), AlertError> {
+[?2004l[?2004h>         let Some(a_idx) = self.alert_idx(fingerprint) else {
+[?2004l[?2004h>             return Err(AlertError::NoSuchAlert(fingerprint.to_owned()));
+[?2004l[?2004h>         };
+[?2004l[?2004h>         if !self.alerts[a_idx].state.is_rerouting() {
+[?2004l[?2004h>             return Err(AlertError::NotRerouting(fingerprint.to_owned()));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let slot = self.slot_of(at);
+[?2004l[?2004h>         if slot < self.mark {
+[?2004l[?2004h>             return Err(AlertError::BeforeMark {
+[?2004l[?2004h>                 slot,
+[?2004l[?2004h>                 mark: self.mark,
+[?2004l.receiver_idx(rece[?2004h>             });
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let r_name = self.alerts[a_idx].receiver.clone();
+[?2004l[?2004h>         let Some(r_idx) = self.receiver_idx(&r_name) else {
+[?2004l[?2004h>             return Err(AlertError::UnknownReceiver(r_name));
+[?2004l[?2004h>         };
+[?2004l [?2004h>         if self.receiver_notifications_left(r_idx) == 0 {
+[?2004l[?2004h>             return Err(AlertError::NoNotifications(r_name));
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         self.receivers[r_idx].used_notifications =
+[?2004l[?2004h>             self.receivers[r_idx].used_notifications.saturating_add(1);
+[?2004l[?2004h>         if severity == Severity::None {
+[?2004l[?2004h>             self.alerts[a_idx].state = AlertState::Resolved;
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             self.alerts[a_idx].check = check.to_owned();
+[?2004l[?2004h>             self.alerts[a_idx].severity = severity;
+[?2004l[?2004h>             self.alerts[a_idx].since = slot;
+[?2004l[?2004h>             self.alerts[a_idx].state = AlertState::Raised;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l64[?2004h> 
+[?2004l[?2004h>     pub fn resolve(&mut self, fingerprint: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         let Some(a_idx) = self.alert_idx(fingerprint) else {
+[?2004l[?2004h>             return Err(AlertError::NoSuchAlert(fingerprint.to_owned()));
+[?2004l[?2004h>         };
+[?2004l[?2004h>         if !self.alerts[a_idx].is_open() {
+[?2004l[?2004h>             return Err(AlertError::NotOpen(fingerprint.to_owned()));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         self.alerts[a_idx].state = AlertState::Resolved;
+[?2004l[?2004h>         Ok(())
+[?2004l [?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     pub fn reset(&mut self, receiver: &str, at: u64) -> Result<(), AlertError> {
+[?2004l[?2004h>         let Some(r_idx) = self.receiver_idx(receiver) else {
+[?2004l[?2004h>             return Err(AlertError::UnknownReceiver(receiver.to_owned()));
+[?2004l[?2004h>         };
+[?2004lrts
+ [?2004h>         let slot = self.slot_of(at);
+[?2004l[?2004h>         if slot < self.mark {
+[?2004lt[?2004h>             return Err(AlertError::BeforeMark {
+[?2004l[?2004h>                 slot,
+[?2004l[?2004h>                 mark: self.mark,
+[?2004l[?2004h>             });
+[?2004l[?2004h>         }
+[?2004l [?2004h>         self.receivers[r_idx].used_notifications = 0;
+[?2004l[?2004h>         self.receivers[r_idx].last_reset = Some(slot);
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn silence(&mut self, receiver: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         let Some(r_idx) = self.receiver_idx(receiver) else {
+[?2004l[?2004h>             return Err(AlertError::UnknownReceiver(receiver.to_owned()));
+[?2004l.[?2004h>         };
+[?2004l[?2004h>         self.receivers[r_idx].silenced = true;
+[?2004l[?2004h>         Ok(())
+[?2004l n[?2004h>     }
+[?2004l[?2004h> 
+[?2004la[?2004h>     pub fn unsilence(&mut self, receiver: &str) -> Result<(), AlertError> {
+[?2004lx = self.re[?2004h>         let Some(r_idx) = self.receiver_idx(receiver) else {
+[?2004l[?2004h>             return Err(AlertError::UnknownReceiver(receiver.to_owned()));
+[?2004l[?2004h>         };
+[?2004l[?2004h>         self.receivers[r_idx].silenced = false;
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004le[?2004h>     pub fn sweep(&mut self, at: u64) -> Result<Vec<String>, AlertError> {
+[?2004l[?2004h>         let slot = self.slot_of(at);
+[?2004l[?2004h>         if slot < self.mark {
+[?2004l[?2004h>             return Err(AlertError::BeforeMark {
+[?2004l[?2004h>                 slot,
+[?2004l[?2004h>                 mark: self.mark,
+[?2004l[?2004h>             });
+[?2004l[?2004h>         }
+[?2004l[?2004h>         self.mark = slot;
+[?2004l[?2004h>         let mut lapsed = Vec::new();
+[?2004l[?2004h>         for i in 0..self.alerts.len() {
+[?2004l[?2004h>             if self.alerts[i].state.is_raised() {
+[?2004l[?2004h>                 let fresh = self.fresh_through_alert(&self.alerts[i]);
+[?2004l[?2004h>                 if slot > fresh {
+[?2004l[?2004h>                     self.alerts[i].state = AlertState::Lapsed;
+[?2004l[?2004h>                     lapsed.push(self.alerts[i].fingerprint.clone());
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(lapsed)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn alert_of(&self, fingerprint: &str) -> Option<Alert> {
+[?2004l[?2004h>         self.alert_idx(fingerprint).map(|i| self.alerts[i].clone())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004le[?2004h>     pub fn state(&self, fingerprint: &str) -> Option<AlertState> {
+[?2004l[?2004h>         self.alert_idx(fingerprint).map(|i| self.alerts[i].state)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn firing_as(&self, fingerprint: &str) -> Option<(String, Severity)> {
+[?2004l[?2004h>         let idx = self.alert_idx(fingerprint)?;
+[?2004l[?2004h>         let alert = &self.alerts[idx];
+[?2004l[?2004h>         if alert.is_open() {
+[?2004l[?2004h>             Some((alert.check.clone(), alert.severity))
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             None
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn fresh_through(&self, fingerprint: &str) -> Option<u64> {
+[?2004l[?2004h>         let idx = self.alert_idx(fingerprint)?;
+[?2004l[?2004h>         Some(self.fresh_through_alert(&self.alerts[idx]))
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     pub fn fingerprints(&self) -> Vec<String> {
+[?2004l[?2004h>         self.alerts.iter().map(|a| a.fingerprint.clone()).collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn raised(&self, receiver: &str) -> Vec<String> {
+[?2004l[?2004h>         if self.receiver_idx(receiver).is_none() {
+[?2004l[?2004h>             return Vec::new();
+[?2004l[?2004h>         }
+[?2004l[?2004h>         self.alerts
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .filter(|a| a.state.is_raised() && a.receiver == receiver)
+[?2004l[?2004h>             .map(|a| a.fingerprint.clone())
+[?2004l[?2004h>             .collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn rerouting(&self) -> Vec<String> {
+[?2004l[?2004h>         self.alerts
+[?2004l[?2004h>             .iter()
+[?2004l([?2004h>             .filter(|a| a.state.is_rerouting())
+[?2004l[?2004h>             .map(|a| a.fingerprint.clone())
+[?2004l[?2004h>             .collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn critical(&self) -> Vec<String> {
+[?2004l[?2004h>         self.alerts
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .filter(|a| a.is_open() && a.severity == Severity::Critical)
+[?2004l[?2004h>             .map(|a| a.fingerprint.clone())
+[?2004l[?2004h>             .collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn next_lapse(&self, receiver: &str) -> Option<(String, u64)> {
+[?2004l[?2004h>         self.receiver_idx(receiver)?;
+[?2004l[?2004h>         let mut best: Option<(&str, u64)> = None;
+[?2004l[?2004h>         for alert in &self.alerts {
+[?2004l[?2004h>             if alert.state.is_raised() && alert.receiver == receiver {
+[?2004l[?2004h>                 let fresh = self.fresh_through_alert(alert);
+[?2004l[?2004h>                 match best {
+[?2004l[?2004h>                     None => best = Some((&alert.fingerprint, fresh)),
+[?2004l[?2004h>                     Some((_, best_fresh)) if fresh < best_fresh => {
+[?2004l  buf.p[?2004h>                         best = Some((&alert.fingerprint, fresh));
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                     Some(_) => {}
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         best.map(|(fp, fresh)| (fp.to_owned(), fresh))
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004ld[?2004h>     pub fn lapsing_by(&self, slot: u64) -> Vec<String> {
+[?2004l[?2004h>         self.alerts
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .filter(|a| {
+[?2004l[?2004h>                 a.state.is_raised()
+[?2004l[?2004h>                     && self.receiver_idx(&a.receiver).is_some()
+[?2004l[?2004h>                     && self.fresh_through_alert(a) <= slot
+[?2004l[?2004h>             })
+[?2004l[?2004h>             .map(|a| a.fingerprint.clone())
+[?2004l[?2004h>             .collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn open_of(&self, receiver: &str) -> Option<u32> {
+[?2004l[?2004h>         self.receiver_idx(receiver)?;
+[?2004l[?2004h>         Some(
+[?2004l[?2004h>             self.alerts
+[?2004l)] != RECORD_MAGIC {
+            return Err(AlertError::Unreadable);
+        }
+        let expected = sha256(body);
+        if expected.as_slice() != tag {
+            return Err(Aler[?2004h>                 .iter()
+[?2004l[?2004h>                 .filter(|a| a.is_open() && a.receiver == receiver)
+[?2004l[?2004h>                 .fold(0u32, |acc, _| acc.saturating_add(1)),
+[?2004l[?2004h>         )
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lursor).ok_or(AlertError::Unreadable)?;
+
+        l[?2004h>     pub fn notifications_left(&self, receiver: &str) -> Option<u32> {
+[?2004l[?2004h>         let idx = self.receiver_idx(receiver)?;
+[?2004l[?2004h>         Some(self.receiver_notifications_left(idx))
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn is_silenced(&self, receiver: &str) -> Option<bool> {
+[?2004le[?2004h>         let idx = self.receiver_idx(receiver)?;
+[?2004l[?2004h>         Some(self.receivers[idx].silenced)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lr[?2004h>     pub fn last_reset(&self, receiver: &str) -> Option<u64> {
+[?2004l[?2004h>         let idx = self.receiver_idx(receiver)?;
+[?2004l[?2004h>         self.receivers[idx].last_reset
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn tally_of(&self, receiver: &str) -> Tally {
+[?2004l[?2004h>         let mut tally = Tally::default();
+[?2004l[?2004h>         for alert in &self.alerts {
+[?2004l[?2004h>             if alert.receiver != receiver {
+[?2004lk[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l [?2004h>             tally.alerts = tally.alerts.saturating_add(1);
+[?2004lEr[?2004h>             match alert.state {
+[?2004l [?2004h>                 AlertState::Raised => {
+[?2004l[?2004h>                     tally.raised = tally.raised.saturating_add(1);
+[?2004l[?2004h>                     tally.open = tally.open.saturating_add(1);
+[?2004l[?2004h>                     if alert.severity == Severity::Critical {
+[?2004l[?2004h>                         tally.critical = tally.critical.saturating_add(1);
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 AlertState::Rerouting => {
+[?2004l[?2004h>                     tally.rerouting = tally.rerouting.saturating_add(1);
+[?2004l[?2004h>                     tally.open = tally.open.saturating_add(1);
+[?2004l [?2004h>                     if alert.severity == Severity::Critical {
+[?2004l[?2004h>                         tally.critical = tally.critical.saturating_add(1);
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                 }
+[?2004la[?2004h>                 AlertState::Lapsed => {
+[?2004l [?2004h>                     tally.lapsed = tally.lapsed.saturating_add(1);
+[?2004lr::[?2004h>                 }
+[?2004l[?2004h>                 AlertState::Resolved => {
+[?2004la[?2004h>                     tally.resolved = tally.resolved.saturating_add(1);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 AlertState::Abandoned => {
+[?2004l[?2004h>                     tally.abandoned = tally.abandoned.saturating_add(1);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 AlertState::Orphaned => {
+[?2004l [?2004h>                     tally.orphaned = tally.orphaned.saturating_add(1);
+[?2004l [?2004h>                 }
+[?2004ler[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         tally
+[?2004lr[?2004h>     }
+[?2004lU[?2004h> 
+[?2004ln[?2004h>     pub fn tallies(&self) -> Vec<ReceiverTally> {
+[?2004l[?2004h>         self.terms
+[?2004l[?2004h>             .receivers
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .map(|r| ReceiverTally {
+[?2004lE[?2004h>                 receiver: r.name.clone(),
+[?2004l[?2004h>                 tally: self.tally_of(&r.name),
+[?2004l[?2004h>             })
+[?2004l[?2004h>             .collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004la[?2004h>     pub fn write(&self) -> Vec<u8> {
+[?2004l[?2004h>         let mut buf = Vec::new();
+[?2004l[?2004h>         buf.extend_from_slice(RECORD_MAGIC);
+[?2004l[?2004h>         put_u64(&mut buf, self.mark);
+[?2004l[?2004h> 
+[?2004lt[?2004h>         put_u64(&mut buf, self.receivers.len() as u64);
+[?2004l[?2004h>         for r in &self.receivers {
+[?2004l[?2004h>             put_str(&mut buf, &r.name);
+[?2004l[?2004h>             put_u32(&mut buf, r.used_notifications);
+[?2004l[?2004h>             match r.last_reset {
+[?2004l[?2004h>                 None => buf.push(0),
+[?2004l[?2004h>                 Some(slot) => {
+[?2004l[?2004h>                     buf.push(1);
+[?2004lt[?2004h>                     put_u64(&mut buf, slot);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             }
+[?2004l[?2004h>             buf.push(u8::from(r.silenced));
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         put_u64(&mut buf, self.alerts.len() as u64);
+[?2004l[?2004h>         for a in &self.alerts {
+[?2004l[?2004h>             put_str(&mut buf, &a.fingerprint);
+[?2004l[?2004h>             put_str(&mut buf, &a.receiver);
+[?2004l[?2004h>             put_str(&mut buf, &a.check);
+[?2004l[?2004h>             buf.push(a.severity.to_tag());
+[?2004l[?2004h>             buf.push(a.state.to_tag());
+[?2004l[?2004h>             put_u64(&mut buf, a.since);
+[?2004l[?2004h>         }
+[?2004l [?2004h> 
+[?2004ls[?2004h>         let digest = sha256(&buf);
+[?2004l[?2004h>         buf.extend_from_slice(&digest);
+[?2004l[?2004h>         buf
+[?2004l[?2004h>     }
+[?2004l [?2004h> 
+[?2004l[?2004h>     pub fn read(record: &[u8], terms: &AlertTerms) -> Result<AlertBook, AlertError> {
+[?2004l[?2004h>         terms.validate()?;
+[?2004l[?2004h> 
+[?2004l[?2004h>         if record.len() < RECORD_MAGIC.len() + DIGEST_LEN {
+[?2004l[?2004h>             return Err(AlertError::Unreadable);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let (body, tag) = record.split_at(record.len() - DIGEST_LEN);
+[?2004l[?2004h>         if &body[..RECORD_MAGIC.len()] != RECORD_MAGIC {
+[?2004l[?2004h>             return Err(AlertError::Unreadable);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let expected = sha256(body);
+[?2004l[?2004h>         if expected.as_slice() != tag {
+[?2004l[?2004h>             return Err(AlertError::Unreadable);
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         let mut cursor = &body[RECORD_MAGIC.len()..];
+[?2004l[?2004h>         let mark = take_u64(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h> 
+[?2004l[?2004h>         let r_count_u64 = take_u64(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l?[?2004h>         let r_count = usize::try_from(r_count_u64).map_err(|_| AlertError::Unreadable)?;
+[?2004l[?2004h>         if r_count > cursor.len() {
+[?2004lr[?2004h>             return Err(AlertError::Unreadable);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let mut saved_receivers = Vec::with_capacity(r_count);
+[?2004l[?2004h>         let mut seen_receivers = HashSet::with_capacity(r_count);
+[?2004lmu[?2004h>         for _ in 0..r_count {
+[?2004lion<u64> {
+    [?2004h>             let name = take_str(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004lurso[?2004h>             if !seen_receivers.insert(name.clone()) {
+[?2004l8;[?2004h>                 return Err(AlertError::Unreadable);
+[?2004l[?2004h>             }
+[?2004l[?2004h>             let used_notifications = take_u32(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             let last_reset = match take_u8(&mut cursor).ok_or(AlertError::Unreadable)? {
+[?2004l [?2004h>                 0 => None,
+[?2004l[?2004h>                 1 => Some(take_u64(&mut cursor).ok_or(AlertError::Unreadable)?),
+[?2004l[?2004h>                 _ => return Err(AlertError::Unreadable),
+[?2004l[?2004h>             };
+[?2004l [?2004h>             let silenced = match take_u8(&mut cursor).ok_or(AlertError::Unreadable)? {
+[?2004l[?2004h>                 0 => false,
+[?2004l[?2004h>                 1 => true,
+[?2004le[?2004h>                 _ => return Err(AlertError::Unreadable),
+[?2004l[?2004h>             };
+[?2004l[?2004h>             saved_receivers.push(ReceiverState {
+[?2004l5[?2004h>                 name,
+[?2004l [?2004h>                 used_notifications,
+[?2004lc[?2004h>                 last_reset,
+[?2004l0[?2004h>                 silenced,
+[?2004l1[?2004h>             });
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         let a_count_u64 = take_u64(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>         let a_count = usize::try_from(a_count_u64).map_err(|_| AlertError::Unreadable)?;
+[?2004l[?2004h>         if a_count > cursor.len() {
+[?2004l[?2004h>             return Err(AlertError::Unreadable);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let mut alerts = Vec::with_capacity(a_count);
+[?2004l[?2004h>         let mut seen_fingerprints = HashSet::with_capacity(a_count);
+[?2004l[?2004h>         for _ in 0..a_count {
+[?2004l[?2004h>             let fingerprint = take_str(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             if !seen_fingerprints.insert(fingerprint.clone()) {
+[?2004l[?2004h>                 return Err(AlertError::Unreadable);
+[?2004l[?2004h>             }
+[?2004l[?2004h>             let receiver = take_str(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             let check = take_str(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             let sev_tag = take_u8(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             let severity = Severity::from_tag(sev_tag).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             let st_tag = take_u8(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             let mut state = AlertState::from_tag(st_tag).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>             let since = take_u64(&mut cursor).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h> 
+[?2004l[?2004h>             if state.is_rerouting() {
+[?2004l1[?2004h>                 state = AlertState::Abandoned;
+[?2004l[?2004h>             } else if state.is_open() && terms.find_spec(&receiver).is_none() {
+[?2004l[?2004h>                 state = AlertState::Orphaned;
+[?2004le[?2004h>             }
+[?2004l[?2004h> 
+[?2004la[?2004h>             alerts.push(Alert {
+[?2004l[?2004h>                 fingerprint,
+[?2004l[?2004h>                 receiver,
+[?2004l[?2004h>                 check,
+[?2004l[?2004h>                 severity,
+[?2004l[?2004h>                 state,
+[?2004l[?2004h>                 since,
+[?2004l[?2004h>             });
+[?2004l[?2004h>         }
+[?2004l[?2004h> 
+[?2004l[?2004h>         if !cursor.is_empty() {
+[?2004l[?2004h>             return Err(AlertError::Unreadable);
+[?2004l[?2004h>         }
+[?2004l ^[?2004h> 
+[?2004l [?2004h>         let receivers = terms
+[?2004l[?2004h>             .receivers
+[?2004l[?2004h>             .iter()
+[?2004l[?2004h>             .map(|spec| {
+[?2004l[?2004h>                 if let Some(saved) = saved_receivers.iter().find(|s| s.name == spec.name) {
+[?2004l[?2004h>                     saved.clone()
+[?2004l    }
+
+    let mut a = state[0];
+    let mut b = state[1][?2004h>                 } else {
+[?2004l[?2004h>                     ReceiverState {
+[?2004l[?2004h>                         name: spec.name.clone(),
+[?2004l[?2004h>                         used_notifications: 0,
+[?2004l[?2004h>                         last_reset: None,
+[?2004l[?2004h>                         silenced: false,
+[?2004l[?2004h>                     }
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             })
+[?2004l[?2004h>             .collect();
+[?2004lh
+[?2004h> 
+[?2004l[?2004h>         Ok(AlertBook {
+[?2004lpping_ad[?2004h>             terms: terms.clone(),
+[?2004l[?2004h>             mark,
+[?2004l[?2004h>             receivers,
+[?2004l[?2004h>             alerts,
+[?2004l[?2004h>         })
+[?2004l)[?2004h>     }
+[?2004l   [?2004h> }
+[?2004l  [?2004h> 
+[?2004l[?2004h> fn put_u32(buf: &mut Vec<u8>, v: u32) {
+[?2004l[?2004h>     buf.extend_from_slice(&v.to_le_bytes());
+[?2004la[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> fn put_u64(buf: &mut Vec<u8>, v: u64) {
+[?2004l[?2004h>     buf.extend_from_slice(&v.to_le_bytes());
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> fn put_str(buf: &mut Vec<u8>, s: &str) {
+[?2004l[?2004h>     put_u64(buf, s.len() as u64);
+[?2004l [?2004h>     buf.extend_from_slice(s.as_bytes());
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> fn take_u8(cursor: &mut &[u8]) -> Option<u8> {
+[?2004l[?2004h>     let (&b, rest) = cursor.split_first()?;
+[?2004l[?2004h>     *cursor = rest;
+[?2004l_[?2004h>     Some(b)
+[?2004l [?2004h> }
+[?2004lt[?2004h> 
+[?2004la[?2004h> fn take_u32(cursor: &mut &[u8]) -> Option<u32> {
+[?2004l[?2004h>     if cursor.len() < 4 {
+[?2004l[?2004h>         return None;
+[?2004l[[?2004h>     }
+[?2004la[?2004h>     let (head, rest) = cursor.split_at(4);
+[?2004l[?2004h>     *cursor = rest;
+[?2004l[?2004h>     let bytes: [u8; 4] = head.try_into().ok()?;
+[?2004l[?2004h>     Some(u32::from_le_bytes(bytes))
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> fn take_u64(cursor: &mut &[u8]) -> Option<u64> {
+[?2004l[?2004h>     if cursor.len() < 8 {
+[?2004l[?2004h>         return None;
+[?2004l[?2004h>     }
+[?2004l[?2004h>     let (head, rest) = cursor.split_at(8);
+[?2004l[?2004h>     *cursor = rest;
+[?2004l[?2004h>     let bytes: [u8; 8] = head.try_into().ok()?;
+[?2004l[?2004h>     Some(u64::from_le_bytes(bytes))
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> fn take_str(cursor: &mut &[u8]) -> Option<String> {
+[?2004l[?2004h>     let len_u64 = take_u64(cursor)?;
+[?2004l[?2004h>     let len = usize::try_from(len_u64).ok()?;
+[?2004l[?2004h>     if cursor.len() < len {
+[?2004l[?2004h>         return None;
+[?2004l[?2004h>     }
+[?2004l[?2004h>     let (head, rest) = cursor.split_at(len);
+[?2004l[?2004h>     *cursor = rest;
+[?2004l[?2004h>     std::str::from_utf8(head).ok().map(str::to_owned)
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> const SHA256_K: [u32; 64] = [
+[?2004l[?2004h>     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+[?2004l[?2004h>     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+[?2004l[?2004h>     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+[?2004l[?2004h>     0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+[?2004l[?2004h>     0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+[?2004l[?2004h>     0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+[?2004l[?2004h>     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+[?2004l[?2004h>     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+[?2004l[?2004h> ];
+[?2004l[?2004h> 
+[?2004l[?2004h> fn sha256(data: &[u8]) -> [u8; 32] {
+[?2004l[?2004h>     let mut state: [u32; 8] = [
+[?2004l[?2004h>         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+[?2004l[?2004h>         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+[?2004l[?2004h>     ];
+[?2004l[?2004h> 
+[?2004l[?2004h>     let bit_len = (data.len() as u64).wrapping_mul(8);
+[?2004l[?2004h>     let mut chunks = data.chunks_exact(64);
+[?2004l[?2004h>     for block in &mut chunks {
+[?2004l[?2004h>         sha256_compress(&mut state, block);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     let rem = chunks.remainder();
+[?2004l[?2004h>     let mut tail = [0u8; 128];
+[?2004l[?2004h>     tail[..rem.len()].copy_from_slice(rem);
+[?2004l[?2004h>     tail[rem.len()] = 0x80;
+[?2004l[?2004h>     let total_tail = if rem.len() < 56 { 64 } else { 128 };
+[?2004l[?2004h>     tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+[?2004l[?2004h>     for block in tail[..total_tail].chunks_exact(64) {
+[?2004l[?2004h>         sha256_compress(&mut state, block);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     let mut out = [0u8; 32];
+[?2004l[?2004h>     for (i, word) in state.iter().enumerate() {
+[?2004l[?2004h>         out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+[?2004l[?2004h>     }
+[?2004l[?2004h>     out
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
+[?2004l[?2004h>     let mut w = [0u32; 64];
+[?2004l[?2004h>     for (i, item) in w.iter_mut().enumerate().take(16) {
+[?2004l[?2004h>         let bytes: [u8; 4] = block[i * 4..(i + 1) * 4].try_into().unwrap();
+[?2004l[?2004h>         *item = u32::from_be_bytes(bytes);
+[?2004l[?2004h>     }
+[?2004l[?2004h>     for i in 16..64 {
+[?2004l[?2004h>         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+[?2004l[?2004h>         let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+[?2004l[?2004h>         w[i] = w[i - 16]
+[?2004l[?2004h>             .wrapping_add(s0)
+[?2004l[?2004h>             .wrapping_add(w[i - 7])
+[?2004l[?2004h>             .wrapping_add(s1);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     let mut a = state[0];
+[?2004l[?2004h>     let mut b = state[1];
+[?2004l[?2004h>     let mut c = state[2];
+[?2004l[?2004h>     let mut d = state[3];
+[?2004l[?2004h>     let mut e = state[4];
+[?2004l[?2004h>     let mut f = state[5];
+[?2004l[?2004h>     let mut g = state[6];
+[?2004l[?2004h>     let mut h = state[7];
+[?2004l[?2004h> 
+[?2004l[?2004h>     for i in 0..64 {
+[?2004l[?2004h>         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+[?2004l[?2004h>         let ch = (e & f) ^ ((!e) & g);
+[?2004l[?2004h>         let temp1 = h
+[?2004l[?2004h>             .wrapping_add(s1)
+[?2004l[?2004h>             .wrapping_add(ch)
+[?2004l[?2004h>             .wrapping_add(SHA256_K[i])
+[?2004l[?2004h>             .wrapping_add(w[i]);
+[?2004l[?2004h>         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+[?2004l[?2004h>         let maj = (a & b) ^ (a & c) ^ (b & c);
+[?2004l[?2004h>         let temp2 = s0.wrapping_add(maj);
+[?2004l[?2004h> 
+[?2004l[?2004h>         h = g;
+[?2004l[?2004h>         g = f;
+[?2004l[?2004h>         f = e;
+[?2004l[?2004h>         e = d.wrapping_add(temp1);
+[?2004l[?2004h>         d = c;
+[?2004l[?2004h>         c = b;
+[?2004l[?2004h>         b = a;
+[?2004l[?2004h>         a = temp1.wrapping_add(temp2);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     state[0] = state[0].wrapping_add(a);
+[?2004l[?2004h>     state[1] = state[1].wrapping_add(b);
+[?2004l[?2004h>     state[2] = state[2].wrapping_add(c);
+[?2004l[?2004h>     state[3] = state[3].wrapping_add(d);
+[?2004l[?2004h>     state[4] = state[4].wrapping_add(e);
+[?2004l[?2004h>     state[5] = state[5].wrapping_add(f);
+[?2004l[?2004h>     state[6] = state[6].wrapping_add(g);
+[?2004l[?2004h>     state[7] = state[7].wrapping_add(h);
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@789bec7052ae:/app# python3 - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('src/common/metrics/src/lib.rs')
+[?2004l[?2004h> s = p.read_text()
+[?2004l[?2004h> assert 'mod error_metrics;' in s
+[?2004l[?2004h> s = s.replace('mod error_metrics;', 'pub mod alerts;\nmod error_metrics;', 1)
+[?2004l[?2004h> old_get_label = '''pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {
+[?2004l[?2004h>     metric
+[?2004l[?2004h>         .get_label()
+[?2004l[?2004h>         .iter()
+[?2004l[?2004h>         .find(|lp| lp.name() == label)
+[?2004l[?2004h>         .and_then(|lp| lp.value().parse::<T>().ok())
+[?2004l[?2004h> }'''
+[?2004l[?2004h> new_get_label = '''pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {
+[?2004l[?2004h>     alerts::label_value(
+[?2004l[?2004h>         metric.get_label().iter().map(|lp| (lp.name(), lp.value())),
+[?2004l[?2004h>         label,
+[?2004l[?2004h>     )
+[?2004l[?2004h>     .and_then(|v| v.parse::<T>().ok())
+[?2004l[?2004h> }'''
+[?2004l[?2004h> assert old_get_label in s
+[?2004l[?2004h> s = s.replace(old_get_label, new_get_label, 1)
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@789bec7052ae:/app# git diff src/common/metrics/src/lib.rs
+[?2004l[1mdiff --git a/src/common/metrics/src/lib.rs b/src/common/metrics/src/lib.rs[m
+[1mindex 9f54fd3..1579d14 100644[m
+[1m--- a/src/common/metrics/src/lib.rs[m
+[1m+++ b/src/common/metrics/src/lib.rs[m
+[36m@@ -30,6 +30,7 @@[m [muse tracing_subscriber::Layer;[m
+ use tracing_subscriber::layer::Context;[m
+ use tracing_subscriber::registry::LookupSpan;[m
+ [m
+[32m+[m[32mpub mod alerts;[m
+ mod error_metrics;[m
+ mod gauge_ext;[m
+ mod guarded_metrics;[m
+[36m@@ -149,11 +150,11 @@[m [mimpl PartialOrd for MetricLevel {[m
+ }[m
+ [m
+ pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {[m
+[31m-    metric[m
+[31m-        .get_label()[m
+[31m-        .iter()[m
+[31m-        .find(|lp| lp.name() == label)[m
+[31m-        .and_then(|lp| lp.value().parse::<T>().ok())[m
+[32m+[m[32m    alerts::label_value([m
+[32m+[m[32m        metric.get_label().iter().map(|lp| (lp.name(), lp.value())),[m
+[32m+[m[32m        label,[m
+[32m+[m[32m    )[m
+[32m+[m[32m    .and_then(|v| v.parse::<T>().ok())[m
+ }[m
+ [m
+ // Must ensure the label exists and can be parsed into `T`[m
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K[7mNo previous regular expression[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K[?2004hroot@789bec7052ae:/app# cargo test -p risingwave_common_metrics --lib
+[?2004l   Compiling risingwave_common_metrics v3.2.0-alpha (/app/src/common/metrics)
+    Building [=======================> ] 184/185: risingwave_common_metrics(test)                                                                                 Finished `test` profile [unoptimized] target(s) in 5.43s
+     Running unittests src/lib.rs (target/debug/deps/risingwave_common_metrics-0727f55b28d08aa0)
+
+running 12 tests
+test monitor::in_mem::tests::test_count_map ... [32mok[m
+test monitor::in_mem::tests::test_count_map_drop ... [32mok[m
+test guarded_metrics::tests::test_short_lived_guarded_gauge ... [32mok[m
+test guarded_metrics::tests::test_label_guarded_metrics_drop ... [32mok[m
+test relabeled_metric::tests::test_aggregation_follows_the_effective_first_label ... [32mok[m
+test relabeled_metric::tests::test_debug_passthrough_and_distinct_groups ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_uninitialized_handles ... [32mok[m
+test relabeled_metric::tests::test_sum_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_concurrent_adds_and_sets_keep_exported_value_consistent ... [32mok[m
+
+test result: [32mok[m. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+[?2004hroot@789bec7052ae:/app# cargo clippy -p risingwave_common_metrics --all-targets -- -D warnings
+[?2004l[1m[31merror:[0m 'cargo-clippy' is not installed for the toolchain 'nightly-2026-06-21-x86_64-unknown-linux-gnu'.
+help: run `rustup component add clippy` to install it
+[?2004hroot@789bec7052ae:/app# cat <<'EOF' >> src/common/metrics/src/alerts.rs
+[?2004l[?2004h> 
+[?2004l[?2004h> #[cfg(test)]
+[?2004l[?2004h> mod tests {
+[?2004l[?2004h>     use prometheus::proto::{LabelPair, Metric};
+[?2004l[?2004h> 
+[?2004l[?2004h>     use super::*;
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn assert_common_traits<T: fmt::Debug + Clone + PartialEq + Eq>() {}
+[?2004l[?2004h>     fn assert_copy_traits<T: fmt::Debug + Clone + Copy + PartialEq + Eq>() {}
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn test_public_traits_and_strings() {
+[?2004l[?2004h>         assert_copy_traits::<Severity>();
+[?2004l[?2004h>         assert_copy_traits::<AlertState>();
+[?2004l[?2004h>         assert_copy_traits::<Tally>();
+[?2004l[?2004h>         assert_common_traits::<AlertTerms>();
+[?2004l[?2004h>         assert_common_traits::<Alert>();
+[?2004l[?2004h>         assert_common_traits::<AlertBook>();
+[?2004l[?2004h>         assert_common_traits::<AlertError>();
+[?2004l[?2004h>         assert_common_traits::<ReceiverTally>();
+[?2004l[?2004h> 
+[?2004l[?2004h>         let _: Tally = Tally::default();
+[?2004l[?2004h>         let err: &dyn std::error::Error = &AlertError::Full;
+[?2004l[?2004h>         assert!(!err.to_string().is_empty());
+[?2004l[?2004h> 
+[?2004l[?2004h>         assert_eq!(Severity::Critical.as_str(), "critical");
+[?2004l[?2004h>         assert_eq!(Severity::Warning.as_str(), "warning");
+[?2004l[?2004h>         assert_eq!(Severity::None.as_str(), "none");
+[?2004l[?2004h>         assert_eq!(Severity::Critical.to_string(), "critical");
+[?2004l[?2004h>         assert_eq!(Severity::Warning.to_string(), "warning");
+[?2004l[?2004h>         assert_eq!(Severity::None.to_string(), "none");
+[?2004l[?2004h> 
+[?2004l[?2004h>         let states = [
+[?2004l[?2004h>             (AlertState::Raised, "raised", true, false, true),
+[?2004l[?2004h>             (AlertState::Rerouting, "rerouting", false, true, true),
+[?2004l[?2004h>             (AlertState::Lapsed, "lapsed", false, false, false),
+[?2004l[?2004h>             (AlertState::Resolved, "resolved", false, false, false),
+[?2004l[?2004h>             (AlertState::Abandoned, "abandoned", false, false, false),
+[?2004l[?2004h>             (AlertState::Orphaned, "orphaned", false, false, false),
+[?2004l[?2004h>         ];
+[?2004l[?2004h>         for (st, name, raised, rerouting, open) in states {
+[?2004l[?2004h>             assert_eq!(st.as_str(), name);
+[?2004l[?2004h>             assert_eq!(st.to_string(), name);
+[?2004l[?2004h>             assert_eq!(st.is_raised(), raised);
+[?2004l[?2004h>             assert_eq!(st.is_rerouting(), rerouting);
+[?2004l[?2004h>             assert_eq!(st.is_open(), open);
+[?2004l[?2004h>             assert_eq!(st.is_closed(), !open);
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn test_label_value_and_get_label() {
+[?2004l[?2004h>         let pairs = [("actor_id", ""), ("actor_id", "42"), ("table_id", "7")];
+[?2004l[?2004h>         assert_eq!(label_value(pairs, "actor_id"), Some(""));
+[?2004l[?2004h>         assert_eq!(label_value(pairs, "table_id"), Some("7"));
+[?2004l[?2004h>         assert_eq!(label_value(pairs, "Actor_id"), None);
+[?2004l[?2004h>         assert_eq!(label_value(std::iter::empty(), "actor_id"), None);
+[?2004l[?2004h> 
+[?2004l[?2004h>         let mut m = Metric::default();
+[?2004l[?2004h>         let mut lp1 = LabelPair::default();
+[?2004l[?2004h>         lp1.set_name("fragment_id".to_owned());
+[?2004l[?2004h>         lp1.set_value("12".to_owned());
+[?2004l[?2004h>         let mut lp2 = LabelPair::default();
+[?2004l[?2004h>         lp2.set_name("fragment_id".to_owned());
+[?2004l[?2004h>         lp2.set_value("99".to_owned());
+[?2004l[?2004h>         let mut lp3 = LabelPair::default();
+[?2004l[?2004h>         lp3.set_name("empty".to_owned());
+[?2004l[?2004h>         lp3.set_value(String::new());
+[?2004l[?2004h>         m.mut_label().push(lp1);
+[?2004l[?2004h>         m.mut_label().push(lp2);
+[?2004l[?2004h>         m.mut_label().push(lp3);
+[?2004l[?2004h> 
+[?2004l[?2004h>         assert_eq!(crate::get_label::<u32>(&m, "fragment_id"), Some(12));
+[?2004l[?2004h>         assert_eq!(crate::get_label::<String>(&m, "empty"), Some(String::new()));
+[?2004l[?2004h>         assert_eq!(crate::get_label::<u32>(&m, "empty"), None);
+[?2004l[?2004h>         assert_eq!(crate::get_label::<u32>(&m, "missing"), None);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn test_terms_and_open_validation_order() {
+[?2004l[?2004h>         // Sound empty terms
+[?2004l[?2004h>         let empty_terms = AlertTerms::new(10, 5);
+[?2004l[?2004h>         assert_eq!(empty_terms.slot_secs(), 10);
+[?2004l[?2004h>         assert_eq!(empty_terms.capacity(), 5);
+[?2004l[?2004h>         assert!(empty_terms.receivers().is_empty());
+[?2004l[?2004h>         assert_eq!(empty_terms.horizon_of("pager"), None);
+[?2004l[?2004h>         assert_eq!(empty_terms.notifications_of("pager"), None);
+[?2004l[?2004h>         assert_eq!(empty_terms.cap_of("pager"), None);
+[?2004l[?2004h>         let book = AlertBook::open(empty_terms.clone()).unwrap();
+[?2004l[?2004h>         assert_eq!(book.terms(), &empty_terms);
+[?2004l[?2004h>         assert_eq!(book.mark(), 0);
+[?2004l[?2004h>         assert_eq!(book.open_count(), 0);
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Unvalidated terms still inspectable
+[?2004l[?2004h>         let raw = AlertTerms::new(0, 0)
+[?2004l[?2004h>             .receiver("pager", 0, 0, 0)
+[?2004l[?2004h>             .receiver("email", 3, 10, 2);
+[?2004l[?2004h>         assert_eq!(raw.receivers(), vec!["pager".to_owned(), "email".to_owned()]);
+[?2004l[?2004h>         assert_eq!(raw.horizon_of("pager"), Some(0));
+[?2004l[?2004h>         assert_eq!(raw.notifications_of("email"), Some(10));
+[?2004l[?2004h>         assert_eq!(raw.cap_of("email"), Some(2));
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Precedence: ZeroSlot -> ZeroCapacity -> per-receiver (Twice -> ZeroNotifications -> ZeroCap)
+[?2004l[?2004h>         assert_eq!(AlertBook::open(raw), Err(AlertError::ZeroSlot));
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             AlertBook::open(AlertTerms::new(5, 0).receiver("a", 1, 0, 0)),
+[?2004l[?2004h>             Err(AlertError::ZeroCapacity)
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             AlertBook::open(
+[?2004l[?2004h>                 AlertTerms::new(5, 5)
+[?2004l[?2004h>                     .receiver("a", 0, 1, 1)
+[?2004l[?2004h>                     .receiver("a", 0, 0, 0)
+[?2004l[?2004h>                     .receiver("b", 0, 0, 0)
+[?2004l[?2004h>             ),
+[?2004l[?2004h>             Err(AlertError::ReceiverTwice("a".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             AlertBook::open(
+[?2004l[?2004h>                 AlertTerms::new(5, 5)
+[?2004l[?2004h>                     .receiver("a", 0, 1, 1)
+[?2004l[?2004h>                     .receiver("b", 0, 0, 0)
+[?2004l[?2004h>                     .receiver("a", 0, 1, 1)
+[?2004l[?2004h>             ),
+[?2004l[?2004h>             Err(AlertError::ZeroNotifications("b".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             AlertBook::open(AlertTerms::new(5, 5).receiver("b", 0, 2, 0)),
+[?2004l[?2004h>             Err(AlertError::ZeroCap("b".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn test_raise_precedence_and_replacement() {
+[?2004l[?2004h>         let terms = AlertTerms::new(10, 2)
+[?2004l[?2004h>             .receiver("pager", 2, 2, 1)
+[?2004l[?2004h>             .receiver("email", 0, 5, 2);
+[?2004l[?2004h>         let mut book = AlertBook::open(terms).unwrap();
+[?2004l[?2004h>         let _ = book.sweep(25).unwrap(); // mark = 2
+[?2004l[?2004h>         book.silence("pager").unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>         // 1. UnknownReceiver beats everything
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp1", "nope", "chk", Severity::None, 0),
+[?2004l[?2004h>             Err(AlertError::UnknownReceiver("nope".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         // 2. ReceiverSilenced beats AlreadyRaised / BeforeMark / Severity::None
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp1", "pager", "chk", Severity::None, 0),
+[?2004l[?2004h>             Err(AlertError::ReceiverSilenced("pager".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         book.unsilence("pager").unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>         book.raise("fp1", "pager", "chk", Severity::Critical, 20)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         // 3. AlreadyRaised beats BeforeMark / Severity::None / Full / ReceiverFull
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp1", "email", "chk", Severity::None, 0),
+[?2004l[?2004h>             Err(AlertError::AlreadyRaised("fp1".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         // 4. BeforeMark beats NothingToRaise
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp2", "email", "chk", Severity::None, 19),
+[?2004l[?2004h>             Err(AlertError::BeforeMark { slot: 1, mark: 2 })
+[?2004l[?2004h>         );
+[?2004l[?2004h>         // 5. NothingToRaise beats Full / ReceiverFull / NoNotifications
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp2", "pager", "chk", Severity::None, 20),
+[?2004l[?2004h>             Err(AlertError::NothingToRaise("fp2".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         // 7. ReceiverFull on pager (cap=1, book open=1 < capacity=2)
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp2", "pager", "chk", Severity::Warning, 20),
+[?2004l[?2004h>             Err(AlertError::ReceiverFull("pager".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Fill book capacity (capacity=2) via email
+[?2004l[?2004h>         book.raise("fp2", "email", "chk", Severity::Warning, 20)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         // 6. Full beats ReceiverFull
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp3", "pager", "chk", Severity::Warning, 20),
+[?2004l[?2004h>             Err(AlertError::Full)
+[?2004l[?2004h>         );
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Resolve fp1 and raise another on pager to exhaust notifications (2 total)
+[?2004l[?2004h>         book.resolve("fp1").unwrap();
+[?2004l[?2004h>         book.raise("fp3", "pager", "chk", Severity::Warning, 20)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         book.resolve("fp3").unwrap();
+[?2004l[?2004h>         assert_eq!(book.notifications_left("pager"), Some(0));
+[?2004l[?2004h>         // 8. NoNotifications
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.raise("fp4", "pager", "chk", Severity::Warning, 20),
+[?2004l[?2004h>             Err(AlertError::NoNotifications("pager".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Replacing closed alert fp1 moves it to the end and removes old alert from pager tally
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.fingerprints(),
+[?2004l[?2004h>             vec!["fp1".to_owned(), "fp2".to_owned(), "fp3".to_owned()]
+[?2004l[?2004h>         );
+[?2004l[?2004h>         book.raise("fp1", "email", "new_chk", Severity::Critical, 30)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.fingerprints(),
+[?2004l[?2004h>             vec!["fp2".to_owned(), "fp3".to_owned(), "fp1".to_owned()]
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(book.tally_of("pager").alerts(), 1); // only fp3 remains on pager
+[?2004l[?2004h>         assert_eq!(book.tally_of("email").alerts(), 2); // fp2 and fp1
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn test_reroute_sweep_reset_silence_and_queries() {
+[?2004l[?2004h>         let terms = AlertTerms::new(10, 10)
+[?2004l[?2004h>             .receiver("pager", 2, 3, 5)
+[?2004l[?2004h>             .receiver("email", 0, 2, 5);
+[?2004l[?2004h>         let mut book = AlertBook::open(terms).unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>         book.raise("a", "pager", "c1", Severity::Critical, 15)
+[?2004l[?2004h>             .unwrap(); // slot 1, fresh through 3
+[?2004l[?2004h>         book.raise("b", "pager", "c2", Severity::Warning, 25)
+[?2004l[?2004h>             .unwrap(); // slot 2, fresh through 4
+[?2004l[?2004h>         book.raise("c", "email", "c3", Severity::Critical, 25)
+[?2004l[?2004h>             .unwrap(); // slot 2, fresh through 2
+[?2004l[?2004h> 
+[?2004l[?2004h>         assert_eq!(book.next_lapse("pager"), Some(("a".to_owned(), 3)));
+[?2004l[?2004h>         assert_eq!(book.lapsing_by(2), vec!["c".to_owned()]);
+[?2004l[?2004h>         assert_eq!(book.lapsing_by(3), vec!["a".to_owned(), "c".to_owned()]);
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Begin reroute on 'a'; while rerouting it is open & critical, not raised, and does not lapse on sweep!
+[?2004l[?2004h>         book.begin_reroute("a").unwrap();
+[?2004l[?2004h>         assert_eq!(book.begin_reroute("a"), Err(AlertError::NotRaised("a".to_owned())));
+[?2004l[?2004h>         assert_eq!(book.begin_reroute("zzz"), Err(AlertError::NoSuchAlert("zzz".to_owned())));
+[?2004l[?2004h>         assert_eq!(book.rerouting(), vec!["a".to_owned()]);
+[?2004l[?2004h>         assert_eq!(book.raised("pager"), vec!["b".to_owned()]);
+[?2004l[?2004h>         assert_eq!(book.critical(), vec!["a".to_owned(), "c".to_owned()]);
+[?2004l[?2004h>         assert_eq!(book.firing_as("a"), Some(("c1".to_owned(), Severity::Critical)));
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Sweep at slot 4: 'c' (fresh through 2) lapses, 'a' (rerouting) stays rerouting, 'b' (fresh through 4) stays raised
+[?2004l[?2004h>         let lapsed = book.sweep(40).unwrap();
+[?2004l[?2004h>         assert_eq!(lapsed, vec!["c".to_owned()]);
+[?2004l[?2004h>         assert_eq!(book.state("c"), Some(AlertState::Lapsed));
+[?2004l[?2004h>         assert_eq!(book.firing_as("c"), None);
+[?2004l[?2004h>         assert_eq!(book.state("a"), Some(AlertState::Rerouting));
+[?2004l[?2004h>         assert_eq!(book.state("b"), Some(AlertState::Raised));
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Silence pager: reroute still goes ahead!
+[?2004l[?2004h>         book.silence("pager").unwrap();
+[?2004l[?2004h>         assert_eq!(book.is_silenced("pager"), Some(true));
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.rerouted("a", "c1_new", Severity::Warning, 39),
+[?2004l[?2004h>             Err(AlertError::BeforeMark { slot: 3, mark: 4 })
+[?2004l[?2004h>         );
+[?2004l[?2004h>         book.rerouted("a", "c1_new", Severity::Warning, 45)
+[?2004l[?2004h>             .unwrap(); // uses 3rd notification of pager
+[?2004l[?2004h>         assert_eq!(book.notifications_left("pager"), Some(0));
+[?2004l[?2004h>         assert_eq!(book.alert_of("a").unwrap().since(), 4);
+[?2004l[?2004h>         assert_eq!(book.alert_of("a").unwrap().check(), "c1_new");
+[?2004l[?2004h>         assert_eq!(book.alert_of("a").unwrap().severity(), Severity::Warning);
+[?2004l[?2004h>         assert_eq!(book.fingerprints(), vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]);
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Rerouting when no notifications left fails; reset restores notifications
+[?2004l[?2004h>         book.begin_reroute("a").unwrap();
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book.rerouted("a", "x", Severity::None, 45),
+[?2004l[?2004h>             Err(AlertError::NoNotifications("pager".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(book.last_reset("pager"), None);
+[?2004l[?2004h>         book.reset("pager", 50).unwrap();
+[?2004l[?2004h>         assert_eq!(book.last_reset("pager"), Some(5));
+[?2004l[?2004h>         assert_eq!(book.notifications_left("pager"), Some(3));
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Reroute with Severity::None resolves, keeping previous check and severity and since
+[?2004l[?2004h>         book.rerouted("a", "ignored", Severity::None, 50).unwrap();
+[?2004l[?2004h>         assert_eq!(book.notifications_left("pager"), Some(2));
+[?2004l[?2004h>         let a_alert = book.alert_of("a").unwrap();
+[?2004l[?2004h>         assert_eq!(a_alert.state(), AlertState::Resolved);
+[?2004l[?2004h>         assert_eq!(a_alert.check(), "c1_new");
+[?2004l[?2004h>         assert_eq!(a_alert.severity(), Severity::Warning);
+[?2004l[?2004h>         assert_eq!(a_alert.since(), 4);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn test_write_read_retune_and_tamper_detection() {
+[?2004l[?2004h>         let terms1 = AlertTerms::new(10, 10)
+[?2004l[?2004h>             .receiver("pager", 5, 5, 5)
+[?2004l[?2004h>             .receiver("legacy", 2, 5, 5);
+[?2004l[?2004h>         let mut book = AlertBook::open(terms1).unwrap();
+[?2004l[?2004h>         book.raise("fp_reroute", "legacy", "chk1", Severity::Critical, 10)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         book.begin_reroute("fp_reroute").unwrap();
+[?2004l[?2004h>         book.raise("fp_orphan", "legacy", "chk2", Severity::Warning, 10)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         book.raise("fp_keep", "pager", "chk3", Severity::Critical, 20)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         book.reset("pager", 20).unwrap();
+[?2004l[?2004h>         book.raise("fp_keep2", "pager", "chk4", Severity::Warning, 20)
+[?2004l[?2004h>             .unwrap(); // 1 notification used since reset
+[?2004l[?2004h>         book.silence("pager").unwrap();
+[?2004l[?2004h>         let _ = book.sweep(25).unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>         let rec1 = book.write();
+[?2004l[?2004h>         let rec2 = book.write();
+[?2004l[?2004h>         assert_eq!(rec1, rec2);
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Invalid terms checked BEFORE record validity
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             AlertBook::read(b"garbage", &AlertTerms::new(0, 5)),
+[?2004l[?2004h>             Err(AlertError::ZeroSlot)
+[?2004l[?2004h>         );
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Retune: drop 'legacy', shrink 'pager' notifications to 1, add 'webhook'
+[?2004l[?2004h>         let terms2 = AlertTerms::new(60, 10)
+[?2004l[?2004h>             .receiver("pager", 1, 1, 5)
+[?2004l[?2004h>             .receiver("webhook", 3, 4, 2);
+[?2004l[?2004h>         let restored = AlertBook::read(&rec1, &terms2).unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>         assert_eq!(restored.mark(), 2);
+[?2004l[?2004h>         assert_eq!(restored.state("fp_reroute"), Some(AlertState::Abandoned));
+[?2004l[?2004h>         assert_eq!(restored.state("fp_orphan"), Some(AlertState::Orphaned));
+[?2004l[?2004h>         assert_eq!(restored.state("fp_keep"), Some(AlertState::Raised));
+[?2004l[?2004h>         assert_eq!(restored.fresh_through("fp_orphan"), Some(1)); // since=1, receiver not on terms
+[?2004l[?2004h>         assert_eq!(restored.fresh_through("fp_keep"), Some(3)); // since=2 + horizon=1
+[?2004l[?2004h>         assert_eq!(restored.is_silenced("pager"), Some(true));
+[?2004l[?2004h>         assert_eq!(restored.last_reset("pager"), Some(2));
+[?2004l[?2004h>         assert_eq!(restored.notifications_left("pager"), Some(0)); // 1 - 1 = 0
+[?2004l[?2004h>         assert_eq!(restored.notifications_left("webhook"), Some(4));
+[?2004l[?2004h>         assert_eq!(restored.last_reset("webhook"), None);
+[?2004l[?2004h> 
+[?2004l[?2004h>         let legacy_tally = restored.tally_of("legacy");
+[?2004l[?2004h>         assert_eq!(legacy_tally.alerts(), 2);
+[?2004l[?2004h>         assert_eq!(legacy_tally.abandoned(), 1);
+[?2004l[?2004h>         assert_eq!(legacy_tally.orphaned(), 1);
+[?2004l[?2004h>         assert_eq!(legacy_tally.open(), 0);
+[?2004l[?2004h>         assert!(!legacy_tally.is_empty());
+[?2004l[?2004h> 
+[?2004l[?2004h>         let tallies = restored.tallies();
+[?2004l[?2004h>         assert_eq!(tallies.len(), 2);
+[?2004l[?2004h>         assert_eq!(tallies[0].receiver(), "pager");
+[?2004l[?2004h>         assert_eq!(tallies[0].tally().raised(), 2);
+[?2004l[?2004h>         assert_eq!(tallies[0].tally().critical(), 1);
+[?2004l[?2004h>         assert_eq!(tallies[1].receiver(), "webhook");
+[?2004l[?2004h>         assert!(tallies[1].tally().is_empty());
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Tampering: truncate, extend, flip every byte
+[?2004l[?2004h>         assert_eq!(AlertBook::read(&[], &terms2), Err(AlertError::Unreadable));
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             AlertBook::read(&rec1[..rec1.len() - 1], &terms2),
+[?2004l[?2004h>             Err(AlertError::Unreadable)
+[?2004l[?2004h>         );
+[?2004l[?2004h>         let mut extended = rec1.clone();
+[?2004l[?2004h>         extended.push(0);
+[?2004l[?2004h>         assert_eq!(AlertBook::read(&extended, &terms2), Err(AlertError::Unreadable));
+[?2004l[?2004h>         for i in 0..rec1.len() {
+[?2004l[?2004h>             let mut mutated = rec1.clone();
+[?2004l[?2004h>             mutated[i] ^= 0x01;
+[?2004l[?2004h>             assert_eq!(
+[?2004l[?2004h>                 AlertBook::read(&mutated, &terms2),
+[?2004l[?2004h>                 Err(AlertError::Unreadable),
+[?2004l[?2004h>                 "byte {i} mutation was not rejected"
+[?2004l[?2004h>             );
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@789bec7052ae:/app# cargo test -p risingwave_common_metrics --lib
+[?2004l   Compiling risingwave_common_metrics v3.2.0-alpha (/app/src/common/metrics)
+    Building [=======================> ] 184/185: risingwave_common_metrics(test)                                                                             error[E0599]: no method named `mut_label` found for struct `prometheus::proto::Metric` in the current scope
+    --> src/common/metrics/src/alerts.rs:1164:11
+     |
+1164 |         m.mut_label().push(lp1);
+     |           ^^^^^^^^^
+     |
+help: there is a method `get_label` with a similar name
+     |
+1164 -         m.mut_label().push(lp1);
+1164 +         m.get_label().push(lp1);
+     |
+
+error[E0599]: no method named `mut_label` found for struct `prometheus::proto::Metric` in the current scope
+    --> src/common/metrics/src/alerts.rs:1165:11
+     |
+1165 |         m.mut_label().push(lp2);
+     |           ^^^^^^^^^
+     |
+help: there is a method `get_label` with a similar name
+     |
+1165 -         m.mut_label().push(lp2);
+1165 +         m.get_label().push(lp2);
+     |
+
+error[E0599]: no method named `mut_label` found for struct `prometheus::proto::Metric` in the current scope
+    --> src/common/metrics/src/alerts.rs:1166:11
+     |
+1166 |         m.mut_label().push(lp3);
+     |           ^^^^^^^^^
+     |
+help: there is a method `get_label` with a similar name
+     |
+1166 -         m.mut_label().push(lp3);
+1166 +         m.get_label().push(lp3);
+     |
+
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `risingwave_common_metrics` (lib test) due to 3 previous errors
+[?2004hroot@789bec7052ae:/app# grep -rn "set_label\|LabelPair" src/common/metrics/src/
+[?2004lsrc/common/metrics/src/alerts.rs:1099:    use prometheus::proto::{LabelPair, Metric};
+src/common/metrics/src/alerts.rs:1155:        let mut lp1 = LabelPair::default();
+src/common/metrics/src/alerts.rs:1158:        let mut lp2 = LabelPair::default();
+src/common/metrics/src/alerts.rs:1161:        let mut lp3 = LabelPair::default();
+[?2004hroot@789bec7052ae:/app# wc -l src/common/metrics/src/alerts.rs; grep -n "pub struct\|pub enum\|#\[cfg(test)\]" src/common/metrics/src/alerts.rs
+[?2004l1460 src/common/metrics/src/alerts.rs
+34:pub enum Severity {
+74:pub enum AlertState {
+153:pub struct AlertTerms {
+236:pub struct Alert {
+273:pub struct Tally {
+319:pub struct ReceiverTally {
+334:pub enum AlertError {
+395:pub struct AlertBook {
+1097:#[cfg(test)]
+[?2004hroot@789bec7052ae:/app# python3 - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('src/common/metrics/src/alerts.rs')
+[?2004l[?2004h> s = p.read_text()
+[?2004l[?2004h> old = '''        m.mut_label().push(lp1);
+[?2004l[?2004h>         m.mut_label().push(lp2);
+[?2004l[?2004h>         m.mut_label().push(lp3);'''
+[?2004l[?2004h> new = '''        m.set_label(vec![lp1, lp2, lp3]);'''
+[?2004l[?2004h> assert old in s
+[?2004l[?2004h> p.write_text(s.replace(old, new, 1))
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@789bec7052ae:/app# cargo test -p risingwave_common_metrics --lib
+[?2004l   Compiling risingwave_common_metrics v3.2.0-alpha (/app/src/common/metrics)
+    Building [=======================> ] 184/185: risingwave_common_metrics(test)                                                                                 Finished `test` profile [unoptimized] target(s) in 2.18s
+     Running unittests src/lib.rs (target/debug/deps/risingwave_common_metrics-0727f55b28d08aa0)
+
+running 18 tests
+test alerts::tests::test_label_value_and_get_label ... [32mok[m
+test alerts::tests::test_reroute_sweep_reset_silence_and_queries ... [32mok[m
+test alerts::tests::test_public_traits_and_strings ... [32mok[m
+test guarded_metrics::tests::test_label_guarded_metrics_drop ... [32mok[m
+test alerts::tests::test_terms_and_open_validation_order ... [32mok[m
+test alerts::tests::test_raise_precedence_and_replacement ... [32mok[m
+test guarded_metrics::tests::test_short_lived_guarded_gauge ... [32mok[m
+test monitor::in_mem::tests::test_count_map_drop ... [32mok[m
+test monitor::in_mem::tests::test_count_map ... [32mok[m
+test relabeled_metric::tests::test_aggregation_follows_the_effective_first_label ... [32mok[m
+test relabeled_metric::tests::test_debug_passthrough_and_distinct_groups ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_uninitialized_handles ... [32mok[m
+test alerts::tests::test_write_read_retune_and_tamper_detection ... [32mok[m
+test relabeled_metric::tests::test_sum_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_concurrent_adds_and_sets_keep_exported_value_consistent ... [32mok[m
+
+test result: [32mok[m. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[?2004hroot@789bec7052ae:/app# python3 - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('src/common/metrics/src/alerts.rs')
+[?2004l[?2004h> s = p.read_text()
+[?2004l[?2004h> extra_test = '''
+[?2004l[?2004h>     #[test]
+[?2004l[?2004h>     fn test_saturation_tiebreak_resolve_and_atomicity() {
+[?2004l[?2004h>         let terms = AlertTerms::new(1, 10)
+[?2004l[?2004h>             .receiver("pager", u32::MAX, 10, 10)
+[?2004l[?2004h>             .receiver("fast", 1, 10, 10);
+[?2004l[?2004h>         let mut book = AlertBook::open(terms).unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Saturation at u64::MAX
+[?2004l[?2004h>         book.raise("max_fp", "pager", "chk", Severity::Critical, u64::MAX - 5)
+[?2004l[?2004h>             .unwrap();
+[?2004l[?2004h>         assert_eq!(book.fresh_through("max_fp"), Some(u64::MAX));
+[?2004l[?2004h>         assert!(book.sweep(u64::MAX).unwrap().is_empty());
+[?2004l[?2004h>         assert_eq!(book.state("max_fp"), Some(AlertState::Raised));
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Tie-breaking in next_lapse and resolve on Rerouting
+[?2004l[?2004h>         let mut book2 = AlertBook::open(
+[?2004l[?2004h>             AlertTerms::new(10, 10)
+[?2004l[?2004h>                 .receiver("r1", 2, 10, 10)
+[?2004l[?2004h>                 .receiver("r2", 1, 10, 10),
+[?2004l[?2004h>         )
+[?2004l[?2004h>         .unwrap();
+[?2004l[?2004h>         book2.raise("first", "r1", "c", Severity::Warning, 20).unwrap(); // fresh 4
+[?2004l[?2004h>         book2.raise("second", "r2", "c", Severity::Warning, 30).unwrap(); // fresh 4
+[?2004l[?2004h>         book2.raise("third", "r1", "c", Severity::Critical, 25).unwrap(); // fresh 4
+[?2004l[?2004h>         assert_eq!(book2.next_lapse("r1"), Some(("first".to_owned(), 4)));
+[?2004l[?2004h>         assert_eq!(book2.next_lapse("unknown"), None);
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Resolve while Rerouting succeeds because Rerouting is open
+[?2004l[?2004h>         book2.begin_reroute("third").unwrap();
+[?2004l[?2004h>         book2.resolve("third").unwrap();
+[?2004l[?2004h>         assert_eq!(book2.state("third"), Some(AlertState::Resolved));
+[?2004l[?2004h>         assert_eq!(book2.resolve("third"), Err(AlertError::NotOpen("third".to_owned())));
+[?2004l[?2004h>         assert_eq!(book2.resolve("missing"), Err(AlertError::NoSuchAlert("missing".to_owned())));
+[?2004l[?2004h> 
+[?2004l[?2004h>         // Refused calls leave book completely unchanged
+[?2004l[?2004h>         let snap = book2.clone();
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book2.rerouted("missing", "c", Severity::Warning, 0),
+[?2004l[?2004h>             Err(AlertError::NoSuchAlert("missing".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book2.rerouted("first", "c", Severity::Warning, 0),
+[?2004l[?2004h>             Err(AlertError::NotRerouting("first".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         let _ = book2.sweep(30).unwrap();
+[?2004l[?2004h>         let snap2 = book2.clone();
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book2.reset("missing", 0),
+[?2004l[?2004h>             Err(AlertError::UnknownReceiver("missing".to_owned()))
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book2.reset("r1", 10),
+[?2004l[?2004h>             Err(AlertError::BeforeMark { slot: 1, mark: 3 })
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(
+[?2004l[?2004h>             book2.sweep(10),
+[?2004l[?2004h>             Err(AlertError::BeforeMark { slot: 1, mark: 3 })
+[?2004l[?2004h>         );
+[?2004l[?2004h>         assert_eq!(book2, snap2);
+[?2004l[?2004h>         let _ = snap;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> '''
+[?2004l[?2004h> assert s.endswith('}\n')
+[?2004l[?2004h> s = s[:-2] + extra_test
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@789bec7052ae:/app# cargo test -p risingwave_common_metrics
+[?2004l   Compiling risingwave_common_metrics v3.2.0-alpha (/app/src/common/metrics)
+    Building [=======================> ] 184/187: risingwave_common_metrics, risingwave_common_metrics(test)                                                      Building [=======================> ] 185/187: risingwave_common_metrics                                                                                       Finished `test` profile [unoptimized] target(s) in 2.91s
+     Running unittests src/lib.rs (target/debug/deps/risingwave_common_metrics-0727f55b28d08aa0)
+
+running 19 tests
+test alerts::tests::test_label_value_and_get_label ... [32mok[m
+test alerts::tests::test_public_traits_and_strings ... [32mok[m
+test alerts::tests::test_raise_precedence_and_replacement ... [32mok[m
+test alerts::tests::test_reroute_sweep_reset_silence_and_queries ... [32mok[m
+test alerts::tests::test_saturation_tiebreak_resolve_and_atomicity ... [32mok[m
+test alerts::tests::test_terms_and_open_validation_order ... [32mok[m
+test guarded_metrics::tests::test_label_guarded_metrics_drop ... [32mok[m
+test guarded_metrics::tests::test_short_lived_guarded_gauge ... [32mok[m
+test monitor::in_mem::tests::test_count_map ... [32mok[m
+test relabeled_metric::tests::test_aggregation_follows_the_effective_first_label ... [32mok[m
+test relabeled_metric::tests::test_debug_passthrough_and_distinct_groups ... [32mok[m
+test monitor::in_mem::tests::test_count_map_drop ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_uninitialized_handles ... [32mok[m
+test relabeled_metric::tests::test_sum_aggregation_update_clone_and_drop ... [32mok[m
+test alerts::tests::test_write_read_retune_and_tamper_detection ... [32mok[m
+test relabeled_metric::tests::test_concurrent_adds_and_sets_keep_exported_value_consistent ... [32mok[m
+
+test result: [32mok[m. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests risingwave_common_metrics
+
+running 0 tests
+
+test result: [32mok[m. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[?2004hroot@789bec7052ae:/app# git status
+[?2004lRefresh index:  38% (2575/6721)Refresh index:  39% (2622/6721)Refresh index:  40% (2689/6721)Refresh index:  41% (2756/6721)Refresh index:  42% (2823/6721)Refresh index:  43% (2891/6721)Refresh index:  44% (2958/6721)Refresh index:  45% (3025/6721)Refresh index:  46% (3092/6721)Refresh index:  47% (3159/6721)Refresh index:  48% (3227/6721)Refresh index:  49% (3294/6721)Refresh index:  50% (3361/6721)Refresh index:  51% (3428/6721)Refresh index:  52% (3495/6721)Refresh index:  53% (3563/6721)Refresh index:  54% (3630/6721)Refresh index:  55% (3697/6721)Refresh index:  56% (3764/6721)Refresh index:  57% (3831/6721)Refresh index:  58% (3899/6721)Refresh index:  59% (3966/6721)Refresh index:  60% (4033/6721)Refresh index:  61% (4100/6721)Refresh index:  62% (4168/6721)Refresh index:  63% (4235/6721)Refresh index:  64% (4302/6721)Refresh index:  65% (4369/6721)Refresh index:  66% (4436/6721)Refresh index:  67% (4504/6721)Refresh index:  68% (4571/6721)Refresh index:  68% (4607/6721)Refresh index:  69% (4638/6721)Refresh index:  70% (4705/6721)Refresh index:  71% (4772/6721)Refresh index:  72% (4840/6721)Refresh index:  73% (4907/6721)Refresh index:  74% (4974/6721)Refresh index:  75% (5041/6721)Refresh index:  76% (5108/6721)Refresh index:  77% (5176/6721)Refresh index:  78% (5243/6721)Refresh index:  79% (5310/6721)Refresh index:  80% (5377/6721)Refresh index:  81% (5445/6721)Refresh index:  82% (5512/6721)Refresh index:  83% (5579/6721)Refresh index:  84% (5646/6721)Refresh index:  85% (5713/6721)Refresh index:  86% (5781/6721)Refresh index:  87% (5848/6721)Refresh index:  88% (5915/6721)Refresh index:  89% (5982/6721)Refresh index:  90% (6049/6721)Refresh index:  91% (6117/6721)Refresh index:  92% (6184/6721)Refresh index:  93% (6251/6721)Refresh index:  94% (6318/6721)Refresh index:  95% (6385/6721)Refresh index:  96% (6453/6721)Refresh index:  96% (6496/6721)Refresh index:  97% (6520/6721)Refresh index:  98% (6587/6721)Refresh index:  99% (6654/6721)Refresh index: 100% (6721/6721)Refresh index: 100% (6721/6721), done.
+[31mHEAD detached at [mFETCH_HEAD
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	[31mmodified:   src/common/metrics/src/lib.rs[m
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	[31msrc/common/metrics/src/alerts.rs[m
+
+no changes added to commit (use "git add" and/or "git commit -a")
+[?2004hroot@789bec7052ae:/app# mkdir -p src/common/metrics/tests && cat <<'EOF' > src/common/metrics/tests/tmp_api_check.rs
+[?2004l[?2004h> use risingwave_common_metrics::alerts::{
+[?2004l[?2004h>     Alert, AlertBook, AlertError, AlertState, AlertTerms, ReceiverTally, Severity, Tally,
+[?2004l[?2004h>     label_value,
+[?2004l[?2004h> };
+[?2004l[?2004h> 
+[?2004l[?2004h> #[test]
+[?2004l[?2004h> fn verify_external_api_signatures() {
+[?2004l[?2004h>     let _: Option<&str> = label_value([("a", "b")], "a");
+[?2004l[?2004h> 
+[?2004l[?2004h>     const _S: &str = Severity::Critical.as_str();
+[?2004l[?2004h>     const _R1: bool = AlertState::Raised.is_raised();
+[?2004l[?2004h>     const _R2: bool = AlertState::Rerouting.is_rerouting();
+[?2004l[?2004h>     const _R3: bool = AlertState::Raised.is_open();
+[?2004l[?2004h>     const _R4: bool = AlertState::Lapsed.is_closed();
+[?2004l[?2004h>     const _R5: &str = AlertState::Orphaned.as_str();
+[?2004l[?2004h> 
+[?2004l[?2004h>     let terms: AlertTerms = AlertTerms::new(10, 5).receiver("r", 1, 2, 3);
+[?2004l[?2004h>     let _: u64 = terms.slot_secs();
+[?2004l[?2004h>     let _: u32 = terms.capacity();
+[?2004l[?2004h>     let _: Vec<String> = terms.receivers();
+[?2004l[?2004h>     let _: Option<u32> = terms.horizon_of("r");
+[?2004l[?2004h>     let _: Option<u32> = terms.notifications_of("r");
+[?2004l[?2004h>     let _: Option<u32> = terms.cap_of("r");
+[?2004l[?2004h> 
+[?2004l[?2004h>     let mut book: AlertBook = AlertBook::open(terms.clone()).unwrap();
+[?2004l[?2004h>     let _: &AlertTerms = book.terms();
+[?2004l[?2004h>     let _: u64 = book.mark();
+[?2004l[?2004h>     let _: u32 = book.open_count();
+[?2004l[?2004h>     let (): () = book.raise("f", "r", "c", Severity::Warning, 0).unwrap();
+[?2004l[?2004h>     let (): () = book.begin_reroute("f").unwrap();
+[?2004l[?2004h>     let (): () = book.rerouted("f", "c2", Severity::Critical, 0).unwrap();
+[?2004l[?2004h>     let _: Vec<String> = book.sweep(0).unwrap();
+[?2004l[?2004h>     let _: Option<Alert> = book.alert_of("f");
+[?2004l[?2004h>     let a: Alert = book.alert_of("f").unwrap();
+[?2004l[?2004h>     let _: &str = a.fingerprint();
+[?2004l[?2004h>     let _: &str = a.receiver();
+[?2004l[?2004h>     let _: &str = a.check();
+[?2004l[?2004h>     let _: Severity = a.severity();
+[?2004l[?2004h>     let _: AlertState = a.state();
+[?2004l[?2004h>     let _: u64 = a.since();
+[?2004l[?2004h>     let _: bool = a.is_open();
+[?2004l[?2004h>     let _: bool = a.is_closed();
+[?2004l[?2004h> 
+[?2004l[?2004h>     let _: Option<AlertState> = book.state("f");
+[?2004l[?2004h>     let _: Option<(String, Severity)> = book.firing_as("f");
+[?2004l[?2004h>     let _: Option<u64> = book.fresh_through("f");
+[?2004l[?2004h>     let _: Vec<String> = book.fingerprints();
+[?2004l[?2004h>     let _: Vec<String> = book.raised("r");
+[?2004l[?2004h>     let _: Vec<String> = book.rerouting();
+[?2004l[?2004h>     let _: Vec<String> = book.critical();
+[?2004l[?2004h>     let _: Option<(String, u64)> = book.next_lapse("r");
+[?2004l[?2004h>     let _: Vec<String> = book.lapsing_by(5);
+[?2004l[?2004h>     let _: Option<u32> = book.open_of("r");
+[?2004l[?2004h>     let _: Option<u32> = book.notifications_left("r");
+[?2004l[?2004h>     let _: Option<bool> = book.is_silenced("r");
+[?2004l[?2004h>     let _: Option<u64> = book.last_reset("r");
+[?2004l[?2004h>     let t: Tally = book.tally_of("r");
+[?2004l[?2004h>     let _: u32 = t.alerts() + t.raised() + t.rerouting() + t.lapsed() + t.resolved() + t.abandoned() + t.orphaned() + t.open() + t.critical();
+[?2004l[?2004h>     let _: bool = t.is_empty();
+[?2004l[?2004h>     let rt: Vec<ReceiverTally> = book.tallies();
+[?2004l[?2004h>     let _: &str = rt[0].receiver();
+[?2004l[?2004h>     let _: Tally = rt[0].tally();
+[?2004l[?2004h> 
+[?2004l[?2004h>     let (): () = book.resolve("f").unwrap();
+[?2004l[?2004h>     let (): () = book.reset("r", 0).unwrap();
+[?2004l[?2004h>     let (): () = book.silence("r").unwrap();
+[?2004l[?2004h>     let (): () = book.unsilence("r").unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>     let bytes: Vec<u8> = book.write();
+[?2004l[?2004h>     let _: AlertBook = AlertBook::read(&bytes, &terms).unwrap();
+[?2004l[?2004h> 
+[?2004l[?2004h>     let _errs = [
+[?2004l[?2004h>         AlertError::ZeroSlot,
+[?2004l[?2004h>         AlertError::ZeroCapacity,
+[?2004l[?2004h>         AlertError::ReceiverTwice(String::new()),
+[?2004l[?2004h>         AlertError::ZeroNotifications(String::new()),
+[?2004l[?2004h>         AlertError::ZeroCap(String::new()),
+[?2004l[?2004h>         AlertError::UnknownReceiver(String::new()),
+[?2004l[?2004h>         AlertError::ReceiverSilenced(String::new()),
+[?2004l[?2004h>         AlertError::AlreadyRaised(String::new()),
+[?2004l[?2004h>         AlertError::BeforeMark { slot: 0, mark: 1 },
+[?2004l[?2004h>         AlertError::NothingToRaise(String::new()),
+[?2004l[?2004h>         AlertError::Full,
+[?2004l[?2004h>         AlertError::ReceiverFull(String::new()),
+[?2004l[?2004h>         AlertError::NoNotifications(String::new()),
+[?2004l[?2004h>         AlertError::NoSuchAlert(String::new()),
+[?2004l[?2004h>         AlertError::NotRaised(String::new()),
+[?2004l[?2004h>         AlertError::NotRerouting(String::new()),
+[?2004l[?2004h>         AlertError::NotOpen(String::new()),
+[?2004l[?2004h>         AlertError::Unreadable,
+[?2004l[?2004h>     ];
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@789bec7052ae:/app# cargo test -p risingwave_common_metrics --test tmp_api_check && rm -rf src/common/metrics/tests
+[?2004l   Compiling risingwave_common_metrics v3.2.0-alpha (/app/src/common/metrics)
+    Building [=======================> ] 185/186: tmp_api_check(test)                                                                                             Finished `test` profile [unoptimized] target(s) in 1.35s
+     Running tests/tmp_api_check.rs (target/debug/deps/tmp_api_check-c88497cb4aca07e1)
+
+running 1 test
+test verify_external_api_signatures ... [32mok[m
+
+test result: [32mok[m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[?2004hroot@789bec7052ae:/app# cargo test -p risingwave_common_metrics --lib && git status
+[?2004l    Finished `test` profile [unoptimized] target(s) in 0.92s
+     Running unittests src/lib.rs (target/debug/deps/risingwave_common_metrics-0727f55b28d08aa0)
+
+running 19 tests
+test alerts::tests::test_label_value_and_get_label ... [32mok[m
+test alerts::tests::test_public_traits_and_strings ... [32mok[m
+test alerts::tests::test_raise_precedence_and_replacement ... [32mok[m
+test alerts::tests::test_terms_and_open_validation_order ... [32mok[m
+test alerts::tests::test_saturation_tiebreak_resolve_and_atomicity ... [32mok[m
+test alerts::tests::test_reroute_sweep_reset_silence_and_queries ... [32mok[m
+test guarded_metrics::tests::test_short_lived_guarded_gauge ... [32mok[m
+test guarded_metrics::tests::test_label_guarded_metrics_drop ... [32mok[m
+test monitor::in_mem::tests::test_count_map ... [32mok[m
+test relabeled_metric::tests::test_aggregation_follows_the_effective_first_label ... [32mok[m
+test monitor::in_mem::tests::test_count_map_drop ... [32mok[m
+test relabeled_metric::tests::test_debug_passthrough_and_distinct_groups ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_max_aggregation_update_clone_and_drop ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_absent_contributions ... [32mok[m
+test relabeled_metric::tests::test_min_aggregation_ignores_uninitialized_handles ... [32mok[m
+test relabeled_metric::tests::test_sum_aggregation_update_clone_and_drop ... [32mok[m
+test alerts::tests::test_write_read_retune_and_tamper_detection ... [32mok[m
+test relabeled_metric::tests::test_concurrent_adds_and_sets_keep_exported_value_consistent ... [32mok[m
+
+test result: [32mok[m. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+[31mHEAD detached at [mFETCH_HEAD
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	[31mmodified:   src/common/metrics/src/lib.rs[m
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	[31msrc/common/metrics/src/alerts.rs[m
+
+no changes added to commit (use "git add" and/or "git commit -a")
+[?2004hroot@789bec7052ae:/app# 

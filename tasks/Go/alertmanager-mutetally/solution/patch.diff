@@ -1,0 +1,1103 @@
+diff --git a/marker/group.go b/marker/group.go
+index b132e479..f9b58383 100644
+--- a/marker/group.go
++++ b/marker/group.go
+@@ -30,6 +30,20 @@ func NewGroupMarker() GroupMarker {
+ 	}
+ }
+ 
++// NewTallyingGroupMarker returns an instance of a TallyingGroupMarker
++// implementation, whose tally is fed by every call of SetMuted. A tally
++// configuration that cannot be used is refused and no marker is made.
++func NewTallyingGroupMarker(cfg TallyConfig) (TallyingGroupMarker, error) {
++	tally, err := NewMuteTally(cfg)
++	if err != nil {
++		return nil, err
++	}
++	return &groupMarker{
++		groups: map[groupMarkerKey]*groupStatus{},
++		tally:  tally,
++	}, nil
++}
++
+ type groupMarkerKey struct {
+ 	routeID  string
+ 	groupKey string
+@@ -45,9 +59,18 @@ func newGroupMarkerKey(routeID, groupKey string) groupMarkerKey {
+ type groupMarker struct {
+ 	groups map[groupMarkerKey]*groupStatus
+ 
++	// tally, when it is there, is told of every call of SetMuted.
++	tally *MuteTally
++
+ 	mtx sync.RWMutex
+ }
+ 
++// Tally implements TallyingGroupMarker. It is nil for a marker made without
++// one, and every method of a nil tally is safe to call.
++func (m *groupMarker) Tally() *MuteTally {
++	return m.tally
++}
++
+ // Muted implements GroupMarker.
+ func (m *groupMarker) Muted(routeID, groupKey string) ([]string, bool) {
+ 	m.mtx.RLock()
+@@ -70,6 +93,7 @@ func (m *groupMarker) SetMuted(routeID, groupKey string, timeIntervalNames []str
+ 		m.groups[key] = status
+ 	}
+ 	status.mutedBy = timeIntervalNames
++	m.tally.Observe(routeID, groupKey, timeIntervalNames)
+ }
+ 
+ func (m *groupMarker) DeleteByGroupKey(routeID, groupKey string) {
+diff --git a/marker/marker.go b/marker/marker.go
+index 90024cbe..6c0f38fd 100644
+--- a/marker/marker.go
++++ b/marker/marker.go
+@@ -59,3 +59,14 @@ type GroupMarker interface {
+ 	// DeleteByGroupKey removes all markers for the GroupKey.
+ 	DeleteByGroupKey(routeID, groupKey string)
+ }
++
++// TallyingGroupMarker is a GroupMarker that also keeps an account of the
++// muting it is told about, reported under the time interval names its
++// configuration accounts for.
++// All methods are goroutine-safe.
++type TallyingGroupMarker interface {
++	GroupMarker
++
++	// Tally returns the mute tally that SetMuted feeds.
++	Tally() *MuteTally
++}
+diff --git a/marker/tally.go b/marker/tally.go
+new file mode 100755
+index 00000000..9e619e73
+--- /dev/null
++++ b/marker/tally.go
+@@ -0,0 +1,436 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package marker
++
++import (
++	"maps"
++	"slices"
++	"strings"
++	"sync"
++)
++
++// tallyReasonState is what one reason of a tally holds.
++type tallyReasonState struct {
++	observations uint64
++	groups       map[groupMarkerKey]struct{}
++	entire       bool
++}
++
++// MuteTally accounts for the muting of groups by the names of the time
++// intervals responsible, reported under the names the configuration accounts
++// for. It holds its reasons and what fell to each, not the observations
++// themselves.
++//
++// All methods are goroutine-safe.
++type MuteTally struct {
++	mtx sync.RWMutex
++
++	cfg     TallyConfig
++	reasons map[string]*tallyReasonState
++
++	clear    uint64
++	unplaced uint64
++	seen     uint64
++}
++
++// NewMuteTally returns a tally with the given configuration. A configuration
++// that cannot be used is refused and no tally is made.
++func NewMuteTally(cfg TallyConfig) (*MuteTally, error) {
++	if err := cfg.Validate(); err != nil {
++		return nil, err
++	}
++	return &MuteTally{
++		cfg:     cfg.Normalise(),
++		reasons: map[string]*tallyReasonState{},
++	}, nil
++}
++
++// Config returns the configuration in force, in order and with its limit
++// filled in.
++func (t *MuteTally) Config() TallyConfig {
++	if t == nil {
++		return TallyConfig{}
++	}
++	t.mtx.RLock()
++	defer t.mtx.RUnlock()
++	return t.cfg
++}
++
++// Len returns how many reasons the tally holds.
++func (t *MuteTally) Len() int {
++	if t == nil {
++		return 0
++	}
++	t.mtx.RLock()
++	defer t.mtx.RUnlock()
++	return len(t.reasons)
++}
++
++// Observe records that a group was seen muted by the given time interval
++// names. It returns the accounted reason the observation fell to, and whether
++// it was counted under a reason at all. An observation muted by nothing is
++// counted as clear and falls to no reason.
++func (t *MuteTally) Observe(routeID, groupKey string, mutedBy []string) ([]string, bool) {
++	if t == nil {
++		return nil, false
++	}
++	t.mtx.Lock()
++	defer t.mtx.Unlock()
++
++	t.seen++
++	if len(mutedBy) == 0 {
++		t.clear++
++		return nil, false
++	}
++
++	names, entire := TallyReason(mutedBy, t.cfg)
++	key := reasonKey(names)
++	state, held := t.reasons[key]
++	if !held {
++		if len(t.reasons) >= t.cfg.Limit {
++			t.unplaced++
++			return nil, false
++		}
++		state = &tallyReasonState{
++			groups: map[groupMarkerKey]struct{}{},
++			entire: true,
++		}
++		t.reasons[key] = state
++	}
++	state.observations++
++	state.groups[newGroupMarkerKey(routeID, groupKey)] = struct{}{}
++	if !entire {
++		state.entire = false
++	}
++	return names, true
++}
++
++// Reconfigure puts a new configuration in force. A configuration that cannot
++// be used is refused and nothing changes.
++func (t *MuteTally) Reconfigure(cfg TallyConfig) error {
++	if t == nil {
++		return ErrTallyLimit
++	}
++	if err := cfg.Validate(); err != nil {
++		return err
++	}
++	t.mtx.Lock()
++	defer t.mtx.Unlock()
++
++	next := cfg.Normalise()
++	if !slices.Equal(next.Accounted, t.cfg.Accounted) {
++		t.recount(next)
++	}
++	t.cfg = next
++	return nil
++}
++
++// recount rebuilds the reasons the tally holds for a new set of accounted
++// names. A reason is carried over under the names of it the new configuration
++// still accounts for, and only while what it holds is the observations that
++// reason stands for and no others.
++func (t *MuteTally) recount(next TallyConfig) {
++	// A name the new configuration accounts for and the old one did not could
++	// have been behind any observation whose reason did not spell every name
++	// it was muted by.
++	widened := len(namesAdded(t.cfg, next)) > 0
++
++	rebuilt := make(map[string]*tallyReasonState, len(t.reasons))
++	for key, state := range t.reasons {
++		names := reasonNames(key)
++		if !state.entire && widened {
++			// The names that were not accounted for were not kept, so these
++			// observations can no longer be placed under any reason.
++			continue
++		}
++		kept, letGo := keepAccounted(names, next)
++		carried := state.entire && !letGo
++
++		target := reasonKey(kept)
++		into, held := rebuilt[target]
++		if !held {
++			into = &tallyReasonState{
++				groups: map[groupMarkerKey]struct{}{},
++				entire: carried,
++			}
++			rebuilt[target] = into
++		} else {
++			into.entire = false
++		}
++		into.observations += state.observations
++		maps.Copy(into.groups, state.groups)
++		if !carried {
++			into.entire = false
++		}
++	}
++	t.reasons = rebuilt
++}
++
++// Reason returns what one reason holds. The names are taken as a set: their
++// order and any repeats among them do not matter.
++func (t *MuteTally) Reason(names ...string) (TallyEntry, bool) {
++	if t == nil {
++		return TallyEntry{}, false
++	}
++	t.mtx.RLock()
++	defer t.mtx.RUnlock()
++	key := reasonKey(tidyNames(names))
++	state, held := t.reasons[key]
++	if !held {
++		return TallyEntry{}, false
++	}
++	return entryOf(key, state), true
++}
++
++// Holds reports whether the tally holds a reason.
++func (t *MuteTally) Holds(names ...string) bool {
++	_, held := t.Reason(names...)
++	return held
++}
++
++// Reasons returns every reason the tally holds, the fewest names first and
++// then by the names themselves.
++func (t *MuteTally) Reasons() []TallyEntry {
++	if t == nil {
++		return nil
++	}
++	t.mtx.RLock()
++	defer t.mtx.RUnlock()
++	return t.entries()
++}
++
++func (t *MuteTally) entries() []TallyEntry {
++	if len(t.reasons) == 0 {
++		return nil
++	}
++	out := make([]TallyEntry, 0, len(t.reasons))
++	for key, state := range t.reasons {
++		out = append(out, entryOf(key, state))
++	}
++	SortTallyEntries(out)
++	return out
++}
++
++func entryOf(key string, state *tallyReasonState) TallyEntry {
++	return TallyEntry{
++		Names:        reasonNames(key),
++		Observations: state.observations,
++		Groups:       len(state.groups),
++		Entire:       state.entire,
++	}
++}
++
++// Responsible returns the reasons an accounted name takes part in, in the
++// order the tally reports them.
++func (t *MuteTally) Responsible(name string) []TallyEntry {
++	var out []TallyEntry
++	for _, e := range t.Reasons() {
++		if e.Responsible(name) {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// Sole returns the reasons exactly one accounted name is responsible for.
++func (t *MuteTally) Sole() []TallyEntry {
++	var out []TallyEntry
++	for _, e := range t.Reasons() {
++		if e.Sole() {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// Shared returns the reasons two or more accounted names are responsible for
++// together.
++func (t *MuteTally) Shared() []TallyEntry {
++	var out []TallyEntry
++	for _, e := range t.Reasons() {
++		if e.Shared() {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// Nameless returns the reason no accounted name is responsible for.
++func (t *MuteTally) Nameless() (TallyEntry, bool) {
++	return t.Reason()
++}
++
++// Partial returns the reasons standing for names they do not spell.
++func (t *MuteTally) Partial() []TallyEntry {
++	var out []TallyEntry
++	for _, e := range t.Reasons() {
++		if e.Partial() {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// GroupsSeen returns every group the tally has seen muted, by route and then
++// by group key.
++func (t *MuteTally) GroupsSeen() []TallyGroup {
++	if t == nil {
++		return nil
++	}
++	t.mtx.RLock()
++	defer t.mtx.RUnlock()
++	seen := map[groupMarkerKey]struct{}{}
++	for _, state := range t.reasons {
++		maps.Copy(seen, state.groups)
++	}
++	if len(seen) == 0 {
++		return nil
++	}
++	out := make([]TallyGroup, 0, len(seen))
++	for k := range seen {
++		out = append(out, TallyGroup{RouteID: k.routeID, GroupKey: k.groupKey})
++	}
++	SortTallyGroups(out)
++	return out
++}
++
++// Forget stops counting a group among the groups seen under every reason. It
++// returns how many reasons it was seen under. The observations it took part in
++// are left where they are.
++func (t *MuteTally) Forget(routeID, groupKey string) int {
++	if t == nil {
++		return 0
++	}
++	t.mtx.Lock()
++	defer t.mtx.Unlock()
++	key := newGroupMarkerKey(routeID, groupKey)
++	var n int
++	for _, state := range t.reasons {
++		if _, seen := state.groups[key]; seen {
++			delete(state.groups, key)
++			n++
++		}
++	}
++	return n
++}
++
++// Totals accounts for what the tally holds.
++func (t *MuteTally) Totals() MuteTotals {
++	if t == nil {
++		return MuteTotals{}
++	}
++	t.mtx.RLock()
++	defer t.mtx.RUnlock()
++
++	totals := MuteTotals{
++		Accounted: len(t.cfg.Accounted),
++		Limit:     t.cfg.Limit,
++		Reasons:   len(t.reasons),
++		Clear:     t.clear,
++		Unplaced:  t.unplaced,
++		Seen:      t.seen,
++	}
++	groups := map[groupMarkerKey]struct{}{}
++	for _, state := range t.reasons {
++		if state.entire {
++			totals.Entire++
++		} else {
++			totals.Partial++
++		}
++		totals.Observations += state.observations
++		maps.Copy(groups, state.groups)
++	}
++	totals.Groups = len(groups)
++	return totals
++}
++
++// Reset gives up every reason the tally holds. The counts kept from the moment
++// the tally was made are left alone.
++func (t *MuteTally) Reset() {
++	if t == nil {
++		return
++	}
++	t.mtx.Lock()
++	defer t.mtx.Unlock()
++	t.reasons = map[string]*tallyReasonState{}
++}
++
++// String renders the tally.
++func (t *MuteTally) String() string {
++	if t == nil {
++		return "mute tally <none>"
++	}
++	var sb strings.Builder
++	sb.WriteString("mute tally ")
++	sb.WriteString(t.Totals().String())
++	for _, e := range t.Reasons() {
++		sb.WriteByte('\n')
++		sb.WriteString(e.String())
++	}
++	return sb.String()
++}
++
++// MuteObservation is one telling offered to a mute tally.
++type MuteObservation struct {
++	// RouteID is the route the group belongs to.
++	RouteID string
++
++	// GroupKey names the group.
++	GroupKey string
++
++	// MutedBy are the time interval names that muted it, or none at all if it
++	// was not muted.
++	MutedBy []string
++}
++
++// ObserveAll records a run of tellings and returns how many of them fell to a
++// reason.
++func (t *MuteTally) ObserveAll(observations []MuteObservation) int {
++	var placed int
++	for _, o := range observations {
++		if _, ok := t.Observe(o.RouteID, o.GroupKey, o.MutedBy); ok {
++			placed++
++		}
++	}
++	return placed
++}
++
++// Weight is how many observations an accounted name took part in, whether on
++// its own or alongside others.
++func (t *MuteTally) Weight(name string) uint64 {
++	return CountObservations(t.Responsible(name))
++}
++
++// Names returns the accounted names taking part in at least one reason the
++// tally holds, in order.
++func (t *MuteTally) Names() []string {
++	return t.View().Names()
++}
++
++// Heaviest returns the accounted name taking part in the most observations,
++// the first by name where two weigh the same. It returns false when no
++// accounted name takes part in anything.
++func (t *MuteTally) Heaviest() (string, uint64, bool) {
++	var (
++		best   string
++		weight uint64
++		found  bool
++	)
++	for _, name := range t.Names() {
++		if w := t.Weight(name); !found || w > weight {
++			best, weight, found = name, w, true
++		}
++	}
++	return best, weight, found
++}
+diff --git a/marker/tallyconfig.go b/marker/tallyconfig.go
+new file mode 100755
+index 00000000..8e0e8c51
+--- /dev/null
++++ b/marker/tallyconfig.go
+@@ -0,0 +1,99 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package marker
++
++import (
++	"errors"
++	"fmt"
++	"slices"
++	"strings"
++)
++
++// DefaultTallyLimit is how many reasons a tally holds at once when the
++// configuration does not say.
++const DefaultTallyLimit = 512
++
++var (
++	// ErrTallyName is returned for a list of accounted names that cannot be
++	// used.
++	ErrTallyName = errors.New("marker: accounted interval name cannot be used")
++
++	// ErrTallyLimit is returned for a reason limit that cannot be used.
++	ErrTallyLimit = errors.New("marker: tally reason limit out of range")
++)
++
++// TallyConfig says which time interval names a mute tally accounts for by
++// name, and how many reasons it may hold.
++type TallyConfig struct {
++	// Accounted are the time interval names the tally reports under their own
++	// name. A name that is not here is not reported under any name of its own.
++	Accounted []string
++
++	// Limit is how many reasons the tally may hold at one time. Zero stands
++	// for DefaultTallyLimit.
++	Limit int
++}
++
++// Validate reports whether the configuration can be used. A name that is
++// empty, that carries a comma, or that is listed twice cannot be used, and
++// neither can a limit below zero.
++func (c TallyConfig) Validate() error {
++	seen := make(map[string]struct{}, len(c.Accounted))
++	for _, name := range c.Accounted {
++		if name == "" || strings.Contains(name, tallySep) {
++			return fmt.Errorf("%w: %q", ErrTallyName, name)
++		}
++		if _, dup := seen[name]; dup {
++			return fmt.Errorf("%w: %q listed twice", ErrTallyName, name)
++		}
++		seen[name] = struct{}{}
++	}
++	if c.Limit < 0 {
++		return ErrTallyLimit
++	}
++	return nil
++}
++
++// Normalise returns a copy of the configuration with its accounted names in
++// order and its limit filled in. The receiver is left alone.
++func (c TallyConfig) Normalise() TallyConfig {
++	out := TallyConfig{Limit: c.Limit}
++	if out.Limit == 0 {
++		out.Limit = DefaultTallyLimit
++	}
++	if len(c.Accounted) > 0 {
++		out.Accounted = slices.Clone(c.Accounted)
++		slices.Sort(out.Accounted)
++	}
++	return out
++}
++
++// Accounts reports whether a time interval name is reported under its own
++// name.
++func (c TallyConfig) Accounts(name string) bool {
++	return slices.Contains(c.Accounted, name)
++}
++
++// Same reports whether two configurations account for the same names and hold
++// the same number of reasons, once both have been normalised.
++func (c TallyConfig) Same(other TallyConfig) bool {
++	a, b := c.Normalise(), other.Normalise()
++	return a.Limit == b.Limit && slices.Equal(a.Accounted, b.Accounted)
++}
++
++// String renders the configuration.
++func (c TallyConfig) String() string {
++	return fmt.Sprintf("accounted=[%s] limit=%d",
++		strings.Join(c.Normalise().Accounted, tallySep), c.Limit)
++}
+diff --git a/marker/tallyentry.go b/marker/tallyentry.go
+new file mode 100755
+index 00000000..c356719f
+--- /dev/null
++++ b/marker/tallyentry.go
+@@ -0,0 +1,132 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package marker
++
++import (
++	"fmt"
++	"slices"
++	"strings"
++)
++
++// TallyEntry is one reason a mute tally holds and what fell to it.
++type TallyEntry struct {
++	// Names are the accounted time interval names of the reason, in order.
++	// No names at all is the reason of observations none of whose names are
++	// accounted for.
++	Names []string
++
++	// Observations is how many observations fell to this reason.
++	Observations uint64
++
++	// Groups is how many groups have been seen under this reason.
++	Groups int
++
++	// Entire says that every name of every observation that fell to this
++	// reason is accounted for.
++	Entire bool
++}
++
++// TallyGroup names one group a mute tally has seen.
++type TallyGroup struct {
++	RouteID  string
++	GroupKey string
++}
++
++// Partial reports whether the reason stands for observations with names it
++// does not spell.
++func (e TallyEntry) Partial() bool {
++	return !e.Entire
++}
++
++// Sole reports whether exactly one accounted name is responsible.
++func (e TallyEntry) Sole() bool {
++	return len(e.Names) == 1
++}
++
++// Shared reports whether two or more accounted names are responsible together.
++func (e TallyEntry) Shared() bool {
++	return len(e.Names) > 1
++}
++
++// Nameless reports whether no accounted name is responsible.
++func (e TallyEntry) Nameless() bool {
++	return len(e.Names) == 0
++}
++
++// Names reported as one string, which is empty for a nameless reason.
++func (e TallyEntry) Key() string {
++	return reasonKey(e.Names)
++}
++
++// Responsible reports whether an accounted name is one of the reason's.
++func (e TallyEntry) Responsible(name string) bool {
++	return slices.Contains(e.Names, name)
++}
++
++// String renders the entry.
++func (e TallyEntry) String() string {
++	shape := "partial"
++	if e.Entire {
++		shape = "entire"
++	}
++	return fmt.Sprintf("[%s] observations=%d groups=%d %s",
++		e.Key(), e.Observations, e.Groups, shape)
++}
++
++// SortTallyEntries orders entries by how many names they carry, then by the
++// names themselves.
++func SortTallyEntries(entries []TallyEntry) {
++	slices.SortFunc(entries, func(a, b TallyEntry) int {
++		if d := len(a.Names) - len(b.Names); d != 0 {
++			return d
++		}
++		return strings.Compare(a.Key(), b.Key())
++	})
++}
++
++// TallyEntryKeys renders the keys of a run of entries, in the order given.
++func TallyEntryKeys(entries []TallyEntry) []string {
++	if len(entries) == 0 {
++		return nil
++	}
++	keys := make([]string, 0, len(entries))
++	for _, e := range entries {
++		keys = append(keys, e.Key())
++	}
++	return keys
++}
++
++// CountObservations adds up the observations of a run of entries.
++func CountObservations(entries []TallyEntry) uint64 {
++	var n uint64
++	for _, e := range entries {
++		n += e.Observations
++	}
++	return n
++}
++
++// SortTallyGroups orders groups by route and then by group key.
++func SortTallyGroups(groups []TallyGroup) {
++	slices.SortFunc(groups, func(a, b TallyGroup) int {
++		if d := strings.Compare(a.RouteID, b.RouteID); d != 0 {
++			return d
++		}
++		return strings.Compare(a.GroupKey, b.GroupKey)
++	})
++}
++
++// String renders the group.
++func (g TallyGroup) String() string {
++	return g.RouteID + "/" + g.GroupKey
++}
+diff --git a/marker/tallyreason.go b/marker/tallyreason.go
+new file mode 100755
+index 00000000..cf0d9179
+--- /dev/null
++++ b/marker/tallyreason.go
+@@ -0,0 +1,97 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package marker
++
++import (
++	"slices"
++	"strings"
++)
++
++// tallySep separates the names of a reason. A time interval name carrying it
++// cannot be accounted for.
++const tallySep = ","
++
++// TallyReason is the accounted reason of an observation: the names that muted
++// a group which the configuration accounts for, in order and without repeats.
++func TallyReason(mutedBy []string, cfg TallyConfig) ([]string, bool) {
++	var (
++		names  []string
++		entire = true
++	)
++	for _, name := range mutedBy {
++		if !cfg.Accounts(name) {
++			entire = false
++			continue
++		}
++		if !slices.Contains(names, name) {
++			names = append(names, name)
++		}
++	}
++	slices.Sort(names)
++	return names, entire
++}
++
++// tidyNames returns the given names in order and without repeats.
++func tidyNames(names []string) []string {
++	if len(names) == 0 {
++		return nil
++	}
++	out := make([]string, 0, len(names))
++	for _, name := range names {
++		if !slices.Contains(out, name) {
++			out = append(out, name)
++		}
++	}
++	slices.Sort(out)
++	return out
++}
++
++// reasonKey renders a tidy run of names as the key the tally holds them under.
++// The empty key is the reason of an observation none of whose names are
++// accounted for.
++func reasonKey(names []string) string {
++	return strings.Join(names, tallySep)
++}
++
++// reasonNames reads a key back into its names.
++func reasonNames(key string) []string {
++	if key == "" {
++		return nil
++	}
++	return strings.Split(key, tallySep)
++}
++
++// keepAccounted returns the names of a reason that the given configuration
++// still accounts for, in order, together with whether any were let go of.
++func keepAccounted(names []string, cfg TallyConfig) ([]string, bool) {
++	var kept []string
++	for _, name := range names {
++		if cfg.Accounts(name) {
++			kept = append(kept, name)
++		}
++	}
++	return kept, len(kept) != len(names)
++}
++
++// namesAdded returns the names the second configuration accounts for that the
++// first does not.
++func namesAdded(before, after TallyConfig) []string {
++	var added []string
++	for _, name := range after.Normalise().Accounted {
++		if !before.Accounts(name) {
++			added = append(added, name)
++		}
++	}
++	return added
++}
+diff --git a/marker/tallytotals.go b/marker/tallytotals.go
+new file mode 100755
+index 00000000..d3027ac3
+--- /dev/null
++++ b/marker/tallytotals.go
+@@ -0,0 +1,110 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package marker
++
++import "fmt"
++
++// MuteTotals accounts for what a mute tally holds.
++type MuteTotals struct {
++	// Accounted is how many time interval names the tally reports by name.
++	Accounted int
++
++	// Limit is how many reasons the tally may hold at one time.
++	Limit int
++
++	// Reasons is how many reasons the tally holds.
++	Reasons int
++
++	// Entire is how many of those reasons spell every name behind them.
++	Entire int
++
++	// Partial is how many of those reasons stand for names they do not spell.
++	Partial int
++
++	// Observations is how many observations the reasons held account for.
++	Observations uint64
++
++	// Groups is how many groups the tally has seen muted.
++	Groups int
++
++	// Clear is how many observations found the group muted by nothing at all,
++	// from the moment the tally was made.
++	Clear uint64
++
++	// Unplaced is how many observations found no room for a reason the tally
++	// did not already hold, from the moment the tally was made.
++	Unplaced uint64
++
++	// Seen is how many observations the tally has been offered, from the
++	// moment it was made.
++	Seen uint64
++}
++
++// Full reports whether the tally has no room for a reason it does not already
++// hold.
++func (t MuteTotals) Full() bool {
++	return t.Reasons >= t.Limit
++}
++
++// Room is how many further reasons the tally has room for.
++func (t MuteTotals) Room() int {
++	if t.Reasons >= t.Limit {
++		return 0
++	}
++	return t.Limit - t.Reasons
++}
++
++// Muted is how many observations found the group muted, from the moment the
++// tally was made.
++func (t MuteTotals) Muted() uint64 {
++	return t.Seen - t.Clear
++}
++
++// Settled reports whether every reason the tally holds spells every name
++// behind it.
++func (t MuteTotals) Settled() bool {
++	return t.Partial == 0
++}
++
++// String renders the totals.
++func (t MuteTotals) String() string {
++	return fmt.Sprintf(
++		"accounted=%d limit=%d reasons=%d entire=%d partial=%d observations=%d groups=%d clear=%d unplaced=%d seen=%d",
++		t.Accounted, t.Limit, t.Reasons, t.Entire, t.Partial,
++		t.Observations, t.Groups, t.Clear, t.Unplaced, t.Seen,
++	)
++}
++
++// Plus adds two accounts together, so that what several tallies hold can be
++// reported as one. A number of accounted names or a limit the two agree on is
++// kept, and one they disagree on is reported as zero.
++func (t MuteTotals) Plus(other MuteTotals) MuteTotals {
++	sum := MuteTotals{
++		Reasons:      t.Reasons + other.Reasons,
++		Entire:       t.Entire + other.Entire,
++		Partial:      t.Partial + other.Partial,
++		Observations: t.Observations + other.Observations,
++		Groups:       t.Groups + other.Groups,
++		Clear:        t.Clear + other.Clear,
++		Unplaced:     t.Unplaced + other.Unplaced,
++		Seen:         t.Seen + other.Seen,
++	}
++	if t.Accounted == other.Accounted {
++		sum.Accounted = t.Accounted
++	}
++	if t.Limit == other.Limit {
++		sum.Limit = t.Limit
++	}
++	return sum
++}
+diff --git a/marker/tallyview.go b/marker/tallyview.go
+new file mode 100755
+index 00000000..6e5725c4
+--- /dev/null
++++ b/marker/tallyview.go
+@@ -0,0 +1,122 @@
++// Copyright The Prometheus Authors
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package marker
++
++import (
++	"slices"
++	"strings"
++)
++
++// TallyView is everything a mute tally holds at one moment, taken away from
++// the tally itself.
++type TallyView struct {
++	// Config is the configuration in force, in order and with its limit
++	// filled in.
++	Config TallyConfig
++
++	// Totals accounts for what the tally held when the view was taken.
++	Totals MuteTotals
++
++	// Reasons are the reasons held, the fewest names first.
++	Reasons []TallyEntry
++
++	// Groups are the groups seen muted, by route and then by group key.
++	Groups []TallyGroup
++}
++
++// View takes everything the tally holds away from it. The view does not change
++// when the tally it came from does.
++func (t *MuteTally) View() TallyView {
++	if t == nil {
++		return TallyView{}
++	}
++	return TallyView{
++		Config:  t.Config(),
++		Totals:  t.Totals(),
++		Reasons: t.Reasons(),
++		Groups:  t.GroupsSeen(),
++	}
++}
++
++// Reason returns what one reason of the view holds. The names are taken as a
++// set.
++func (v TallyView) Reason(names ...string) (TallyEntry, bool) {
++	want := reasonKey(tidyNames(names))
++	for _, e := range v.Reasons {
++		if e.Key() == want {
++			return e, true
++		}
++	}
++	return TallyEntry{}, false
++}
++
++// Len returns how many reasons the view holds.
++func (v TallyView) Len() int {
++	return len(v.Reasons)
++}
++
++// Keys returns the keys of the reasons held, in the order the view holds them.
++func (v TallyView) Keys() []string {
++	return TallyEntryKeys(v.Reasons)
++}
++
++// Entire returns the reasons of the view that spell every name behind them.
++func (v TallyView) Entire() []TallyEntry {
++	var out []TallyEntry
++	for _, e := range v.Reasons {
++		if e.Entire {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// Partial returns the reasons of the view that stand for names they do not
++// spell.
++func (v TallyView) Partial() []TallyEntry {
++	var out []TallyEntry
++	for _, e := range v.Reasons {
++		if e.Partial() {
++			out = append(out, e)
++		}
++	}
++	return out
++}
++
++// Names returns the accounted names that take part in at least one reason of
++// the view, in order.
++func (v TallyView) Names() []string {
++	var out []string
++	for _, e := range v.Reasons {
++		for _, name := range e.Names {
++			if !slices.Contains(out, name) {
++				out = append(out, name)
++			}
++		}
++	}
++	slices.Sort(out)
++	return out
++}
++
++// String renders the view.
++func (v TallyView) String() string {
++	var sb strings.Builder
++	sb.WriteString("mute tally ")
++	sb.WriteString(v.Totals.String())
++	for _, e := range v.Reasons {
++		sb.WriteByte('\n')
++		sb.WriteString(e.String())
++	}
++	return sb.String()
++}

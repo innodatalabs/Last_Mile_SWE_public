@@ -1,0 +1,1991 @@
+diff --git a/tests/middlewares/test_retry_credit.py b/tests/middlewares/test_retry_credit.py
+new file mode 100644
+index 0000000..ae6bac9
+--- /dev/null
++++ b/tests/middlewares/test_retry_credit.py
+@@ -0,0 +1,1468 @@
++import asyncio
++import math
++
++import pytest
++
++from taskiq.exceptions import TaskiqError
++from taskiq.middlewares.retry_credit import (
++    DEFAULT_POOL,
++    POOL_LABEL,
++    Admission,
++    CreditLedger,
++    CreditPool,
++    FileCreditStore,
++    InMemoryCreditStore,
++    RetryCreditError,
++    RetryCreditPolicy,
++    RetryCreditStateError,
++    CreditState,
++    compare_policies,
++    read,
++    replay,
++)
++
++
++def one_pool(retries=3, ratio=10, reserve=10, concurrency=0, name="a"):
++    return RetryCreditPolicy([CreditPool(name, retries, ratio, reserve, concurrency)])
++
++
++def two_pools(a=(3, 10, 10, 0), b=(3, 10, 10, 0)):
++    return RetryCreditPolicy([CreditPool("a", *a), CreditPool("b", *b)])
++
++
++def ledger(**kwargs):
++    return CreditLedger(one_pool(**kwargs))
++
++
++def drained(ledger_, pool="a"):
++    # Spend every credit of a pool on throwaway tasks, then forget them.
++    n = 0
++    while ledger_.credit(pool) > 0:
++        task_id = f"drain-{n}"
++        ledger_.fail(task_id, pool, 0)
++        ledger_.release()
++        ledger_.forget(task_id)
++        n += 1
++    return ledger_
++
++
++def retried(ledger_, task_id, times, start=0):
++    # Fail a task and release its retry `times` times; the last retry stays in flight.
++    for n in range(times):
++        assert ledger_.fail(task_id, "a", start + n) == Admission.QUEUED
++        assert ledger_.release() == [task_id]
++    return ledger_
++
++
++def last_retry_in_flight(retries=2):
++    # The retry in flight is the last one the pool allows.
++    led = retried(ledger(retries=retries), "j", retries)
++    assert led.state("j") == CreditState.IN_FLIGHT
++    assert led.used("j") == retries
++    return led
++
++
++def pick_up(ledger_, **kwargs):
++    return read(ledger_.write(), one_pool(**kwargs))
++
++
++# R1 pools and the policy
++
++
++def test_the_default_pool_is_named_default():
++    assert DEFAULT_POOL == "default"
++
++
++def test_the_pool_label_is_retry_pool():
++    assert POOL_LABEL == "retry_pool"
++
++
++def test_a_pool_keeps_its_values():
++    pool = CreditPool("bulk", retries=5, ratio=4, reserve=7, concurrency=2)
++    assert pool.name == "bulk"
++    assert pool.retries == 5
++    assert pool.ratio == 4
++    assert pool.reserve == 7
++    assert pool.concurrency == 2
++
++
++def test_a_pool_has_defaults():
++    pool = CreditPool("x")
++    assert pool.retries == 3
++    assert pool.ratio == 10
++    assert pool.reserve == 10
++    assert pool.concurrency == 0
++
++
++@pytest.mark.parametrize("name", ["", None, 3, b"x"])
++def test_a_pool_name_must_be_a_non_empty_str(name):
++    with pytest.raises(ValueError):
++        CreditPool(name)
++
++
++@pytest.mark.parametrize("value", [0, -1, 1.5, True, "2", None])
++def test_retries_must_be_a_positive_int(value):
++    with pytest.raises(ValueError):
++        CreditPool("x", retries=value)
++
++
++@pytest.mark.parametrize("value", [0, -1, 2.0, False, "3", None])
++def test_ratio_must_be_a_positive_int(value):
++    with pytest.raises(ValueError):
++        CreditPool("x", ratio=value)
++
++
++@pytest.mark.parametrize("value", [0, -2, 1.5, True, "1", None])
++def test_reserve_must_be_a_positive_int(value):
++    with pytest.raises(ValueError):
++        CreditPool("x", reserve=value)
++
++
++@pytest.mark.parametrize("value", [-1, 1.0, False, "1", None])
++def test_concurrency_must_be_a_non_negative_int(value):
++    with pytest.raises(ValueError):
++        CreditPool("x", concurrency=value)
++
++
++def test_a_concurrency_of_zero_is_accepted():
++    assert CreditPool("x", concurrency=0).concurrency == 0
++
++
++def test_pools_with_the_same_values_are_equal():
++    assert CreditPool("x", 2, 3, 4, 1) == CreditPool("x", 2, 3, 4, 1)
++    assert CreditPool("x", 2, 3, 4, 1) != CreditPool("x", 2, 3, 4, 2)
++    assert CreditPool("x", 2, 3, 4, 1) != CreditPool("y", 2, 3, 4, 1)
++    assert CreditPool("x", 2, 3, 4, 1) != CreditPool("x", 3, 3, 4, 1)
++
++
++def test_a_default_policy_has_the_default_pool():
++    p = RetryCreditPolicy()
++    assert p.pool_names() == ["default"]
++    assert p.pool("default") == CreditPool("default")
++
++
++def test_a_policy_lists_its_pools_by_name():
++    p = RetryCreditPolicy([CreditPool("b"), CreditPool("a"), CreditPool("c")])
++    assert p.pool_names() == ["a", "b", "c"]
++    assert [pool.name for pool in p.pools] == ["a", "b", "c"]
++
++
++def test_a_policy_finds_a_pool_by_name():
++    p = two_pools(a=(2, 3, 4, 0))
++    assert p.pool("a") == CreditPool("a", 2, 3, 4, 0)
++    assert p.pool("zzz") is None
++
++
++def test_a_pool_given_twice_is_refused():
++    with pytest.raises(ValueError):
++        RetryCreditPolicy([CreditPool("a"), CreditPool("a", retries=2)])
++
++
++def test_an_empty_set_of_pools_is_refused():
++    with pytest.raises(ValueError):
++        RetryCreditPolicy([])
++
++
++@pytest.mark.parametrize("pools", [["a"], [None], "ab", [CreditPool("a"), 3]])
++def test_pools_must_be_pools(pools):
++    with pytest.raises(ValueError):
++        RetryCreditPolicy(pools)
++
++
++def test_policies_with_the_same_pools_are_equal():
++    assert two_pools() == two_pools()
++    assert two_pools() != two_pools(b=(4, 10, 10, 0))
++    assert one_pool() != two_pools()
++
++
++def test_a_ledger_without_a_policy_uses_the_default_policy():
++    led = CreditLedger()
++    assert led.policy == RetryCreditPolicy()
++
++
++@pytest.mark.parametrize("bad", ["policy", 3, CreditPool("a")])
++def test_a_ledger_needs_a_policy(bad):
++    with pytest.raises(ValueError):
++        CreditLedger(bad)
++
++
++def test_a_ledger_keeps_its_policy():
++    p = two_pools()
++    assert CreditLedger(p).policy == p
++
++
++@pytest.mark.parametrize("now", ["1", None, True, math.nan, math.inf, -math.inf])
++def test_a_bad_instant_is_refused(now):
++    with pytest.raises(ValueError):
++        ledger().fail("j", "a", now)
++
++
++@pytest.mark.parametrize("now", [0, 1.5, 10**9])
++def test_ints_and_floats_are_instants(now):
++    assert ledger().fail("j", "a", now) == Admission.QUEUED
++
++
++# R2 credit
++
++
++def test_a_new_ledger_starts_at_the_full_reserve():
++    led = ledger(reserve=4)
++    assert led.credit("a") == 4
++    assert led.progress("a") == 0
++
++
++def test_every_pool_starts_full():
++    led = CreditLedger(two_pools(a=(3, 10, 2, 0), b=(3, 10, 5, 0)))
++    assert led.credit("a") == 2
++    assert led.credit("b") == 5
++
++
++def test_a_release_spends_one_credit():
++    led = ledger(reserve=4)
++    led.fail("j", "a", 0)
++    led.release()
++    assert led.credit("a") == 3
++
++
++def test_a_release_spends_only_its_own_pools_credit():
++    led = CreditLedger(two_pools(a=(3, 10, 2, 0), b=(3, 10, 2, 0)))
++    led.fail("j", "a", 0)
++    led.release()
++    assert led.credit("a") == 1
++    assert led.credit("b") == 2
++
++
++def test_a_first_attempt_success_is_counted_when_below_the_reserve():
++    led = drained(ledger(ratio=3, reserve=2))
++    led.succeed("ok", "a")
++    assert led.progress("a") == 1
++    assert led.credit("a") == 0
++
++
++def test_ratio_successes_earn_one_credit():
++    led = drained(ledger(ratio=3, reserve=2))
++    for n in range(3):
++        led.succeed(f"ok{n}", "a")
++    assert led.credit("a") == 1
++    assert led.progress("a") == 0
++
++
++def test_a_ratio_of_one_earns_a_credit_per_success():
++    led = drained(ledger(ratio=1, reserve=3))
++    led.succeed("ok1", "a")
++    led.succeed("ok2", "a")
++    assert led.credit("a") == 2
++
++
++def test_credit_never_goes_above_the_reserve():
++    led = drained(ledger(ratio=1, reserve=2))
++    for n in range(5):
++        led.succeed(f"ok{n}", "a")
++    assert led.credit("a") == 2
++
++
++def test_a_success_at_the_reserve_is_not_counted():
++    led = ledger(ratio=3, reserve=2)
++    led.succeed("ok", "a")
++    assert led.progress("a") == 0
++    assert led.credit("a") == 2
++
++
++def test_the_count_stops_once_the_reserve_is_reached():
++    led = drained(ledger(ratio=2, reserve=1))
++    for n in range(3):
++        led.succeed(f"ok{n}", "a")
++    assert led.credit("a") == 1
++    assert led.progress("a") == 0
++
++
++def test_a_success_earns_only_in_the_pool_named():
++    led = drained(CreditLedger(two_pools(a=(3, 1, 2, 0), b=(3, 1, 2, 0))), "a")
++    led = drained(led, "b")
++    led.succeed("ok", "b")
++    assert led.credit("a") == 0
++    assert led.credit("b") == 1
++
++
++def test_credit_of_an_unknown_pool_is_a_key_error():
++    with pytest.raises(KeyError):
++        ledger().credit("zzz")
++
++
++def test_progress_of_an_unknown_pool_is_a_key_error():
++    with pytest.raises(KeyError):
++        ledger().progress("zzz")
++
++
++def test_earned_counts_the_credits_gained():
++    led = drained(ledger(ratio=2, reserve=3))
++    for n in range(5):
++        led.succeed(f"ok{n}", "a")
++    assert led.pool_state("a")["earned"] == 2
++
++
++def test_spent_counts_the_credits_releases_spent():
++    led = ledger(reserve=5)
++    for task_id in ("x", "y"):
++        led.fail(task_id, "a", 0)
++    led.release()
++    assert led.pool_state("a")["spent"] == 2
++
++
++def test_a_new_ledger_has_earned_and_spent_nothing():
++    s = ledger().pool_state("a")
++    assert s["earned"] == 0
++    assert s["spent"] == 0
++
++
++def test_successes_at_the_reserve_earn_nothing_in_the_totals():
++    led = ledger(ratio=1, reserve=2)
++    led.succeed("ok", "a")
++    assert led.pool_state("a")["earned"] == 0
++
++
++# R3 tasks
++
++
++def test_a_ledger_starts_knowing_no_task():
++    led = ledger()
++    assert len(led.known()) == 0
++    assert led.knows("j") is False
++
++
++def test_a_task_is_known_after_its_first_failure():
++    led = ledger()
++    led.fail("j", "a", 0)
++    assert led.known() == ["j"]
++    assert led.knows("j") is True
++    assert led.pool_of("j") == "a"
++
++
++def test_known_tasks_are_sorted():
++    led = ledger()
++    for task_id in ("c", "a", "b"):
++        led.fail(task_id, "a", 0)
++    assert led.known() == ["a", "b", "c"]
++
++
++@pytest.mark.parametrize("task_id", ["", None, 3, b"j"])
++def test_a_task_id_must_be_a_non_empty_str(task_id):
++    with pytest.raises(ValueError):
++        ledger().fail(task_id, "a", 0)
++
++
++@pytest.mark.parametrize("task_id", ["", None, 3])
++def test_a_success_needs_a_task_id(task_id):
++    with pytest.raises(ValueError):
++        ledger().succeed(task_id, "a")
++
++
++@pytest.mark.parametrize(
++    "query",
++    [
++        "pool_of",
++        "state",
++        "used",
++        "retries_left",
++        "failed_at",
++        "payload",
++        "counters",
++        "describe",
++    ],
++)
++def test_an_unknown_task_is_a_key_error(query):
++    with pytest.raises(KeyError):
++        getattr(ledger(), query)("nobody")
++
++
++def test_a_failure_in_an_unknown_pool_is_a_key_error_and_changes_nothing():
++    led = ledger()
++    with pytest.raises(KeyError):
++        led.fail("j", "zzz", 0)
++    assert led.knows("j") is False
++
++
++def test_a_success_in_an_unknown_pool_is_a_key_error_and_changes_nothing():
++    led = retried(ledger(), "j", 1)
++    with pytest.raises(KeyError):
++        led.succeed("j", "zzz")
++    assert led.state("j") == CreditState.IN_FLIGHT
++
++
++@pytest.mark.parametrize("payload", [b"x", 3, ["x"]])
++def test_a_payload_must_be_a_str(payload):
++    with pytest.raises(ValueError):
++        ledger().fail("j", "a", 0, payload)
++
++
++def test_a_payload_is_kept():
++    led = ledger()
++    led.fail("j", "a", 0, '{"x": 1}')
++    assert led.payload("j") == '{"x": 1}'
++
++
++def test_a_failure_without_a_payload_keeps_none():
++    led = ledger()
++    led.fail("j", "a", 0)
++    assert led.payload("j") is None
++
++
++def test_the_payload_is_the_one_of_the_failure_that_last_queued_the_task():
++    led = ledger()
++    led.fail("j", "a", 0, "first")
++    led.release()
++    led.fail("j", "a", 1, "second")
++    assert led.payload("j") == "second"
++
++
++def test_a_failure_instant_is_kept_while_waiting():
++    led = ledger()
++    led.fail("j", "a", 7.5)
++    assert led.failed_at("j") == 7.5
++
++
++def test_a_failure_instant_is_kept_while_in_flight():
++    led = ledger()
++    led.fail("j", "a", 7)
++    led.release()
++    assert led.failed_at("j") == 7
++
++
++def test_an_idle_task_has_no_failure_instant():
++    led = retried(ledger(), "j", 1)
++    led.succeed("j", "a")
++    assert led.failed_at("j") is None
++
++
++def test_counters_start_at_zero_except_the_first_failure():
++    led = ledger()
++    led.fail("j", "a", 0)
++    c = led.counters("j")
++    assert c["failed"] == 1
++    assert c["queued"] == 1
++    assert c["merged"] == 0
++    assert c["refused"] == 0
++    assert c["released"] == 0
++    assert c["succeeded"] == 0
++
++
++def test_counters_have_six_keys():
++    led = ledger()
++    led.fail("j", "a", 0)
++    assert set(led.counters("j")) == {
++        "failed",
++        "queued",
++        "merged",
++        "refused",
++        "released",
++        "succeeded",
++    }
++
++
++def test_counters_follow_a_life():
++    led = ledger(retries=1)
++    led.fail("j", "a", 0)
++    led.fail("j", "a", 1)
++    led.release()
++    led.fail("j", "a", 2)
++    led.fail("j", "a", 3)
++    c = led.counters("j")
++    assert c["failed"] == 4
++    assert c["queued"] == 1
++    assert c["merged"] == 1
++    assert c["refused"] == 1
++    assert c["released"] == 1
++
++
++def test_counters_are_a_copy():
++    led = ledger()
++    led.fail("j", "a", 0)
++    led.counters("j")["failed"] = 99
++    assert led.counters("j")["failed"] == 1
++
++
++# R4 the streak
++
++
++def test_a_new_task_has_used_nothing():
++    led = ledger(retries=3)
++    led.fail("j", "a", 0)
++    assert led.used("j") == 0
++    assert led.retries_left("j") == 3
++
++
++def test_releasing_adds_to_the_streak():
++    led = retried(ledger(retries=3), "j", 2)
++    assert led.used("j") == 2
++    assert led.retries_left("j") == 1
++
++
++def test_a_failure_leaves_the_streak():
++    led = retried(ledger(retries=3), "j", 2)
++    led.fail("j", "a", 10)
++    assert led.used("j") == 2
++
++
++def test_a_success_closes_the_streak():
++    led = retried(ledger(retries=3), "j", 2)
++    led.succeed("j", "a")
++    assert led.used("j") == 0
++    assert led.retries_left("j") == 3
++
++
++def test_a_success_returns_the_full_allowance_for_a_new_streak():
++    led = retried(ledger(retries=2), "j", 2)
++    led.succeed("j", "a")
++    retried(led, "j", 2, start=10)
++    assert led.state("j") == CreditState.IN_FLIGHT
++    assert led.used("j") == 2
++
++
++def test_a_retry_with_the_last_allowance_is_in_flight():
++    led = last_retry_in_flight(2)
++    assert led.retries_left("j") == 0
++
++
++def test_a_failure_with_nothing_left_abandons_the_task():
++    led = last_retry_in_flight(2)
++    assert led.fail("j", "a", 50) == Admission.ABANDONED
++    assert led.state("j") == CreditState.ABANDONED
++
++
++def test_an_abandoned_task_is_never_released():
++    led = last_retry_in_flight(2)
++    led.fail("j", "a", 50)
++    assert len(led.release()) == 0
++
++
++def test_a_success_of_the_last_retry_saves_the_task():
++    led = last_retry_in_flight(2)
++    led.succeed("j", "a")
++    assert led.state("j") == CreditState.IDLE
++    assert led.retries_left("j") == 2
++
++
++def test_retries_left_never_go_below_zero():
++    led = last_retry_in_flight(1)
++    led.fail("j", "a", 5)
++    assert led.retries_left("j") == 0
++
++
++def test_a_streak_is_measured_against_the_pool_named():
++    led = CreditLedger(two_pools(a=(1, 10, 10, 0), b=(3, 10, 10, 0)))
++    led.fail("j", "a", 0)
++    led.release()
++    assert led.fail("j", "b", 1) == Admission.QUEUED
++    assert led.pool_of("j") == "b"
++
++
++# R5 failures
++
++
++def test_a_failure_queues_a_new_task():
++    led = ledger()
++    assert led.fail("j", "a", 0) == Admission.QUEUED
++    assert led.state("j") == CreditState.WAITING
++
++
++def test_a_failure_of_a_waiting_task_is_merged():
++    led = ledger()
++    led.fail("j", "a", 0, "first")
++    assert led.fail("j", "a", 5, "second") == Admission.MERGED
++    assert led.failed_at("j") == 0
++    assert led.payload("j") == "first"
++    assert led.state("j") == CreditState.WAITING
++
++
++def test_a_merged_failure_keeps_the_pool():
++    led = CreditLedger(two_pools())
++    led.fail("j", "a", 0)
++    led.fail("j", "b", 1)
++    assert led.pool_of("j") == "a"
++
++
++def test_a_failure_of_an_abandoned_task_is_refused():
++    led = last_retry_in_flight(1)
++    led.fail("j", "a", 5)
++    assert led.fail("j", "a", 6) == Admission.REFUSED
++    assert led.state("j") == CreditState.ABANDONED
++
++
++def test_a_failure_of_a_retry_in_flight_queues_the_task_again():
++    led = retried(ledger(retries=3), "j", 1)
++    assert led.fail("j", "a", 9) == Admission.QUEUED
++    assert led.state("j") == CreditState.WAITING
++    assert led.failed_at("j") == 9
++
++
++def test_a_failure_of_an_idle_task_queues_it():
++    led = retried(ledger(), "j", 1)
++    led.succeed("j", "a")
++    assert led.fail("j", "a", 20) == Admission.QUEUED
++
++
++def test_the_admission_values():
++    assert Admission.QUEUED == "queued"
++    assert Admission.MERGED == "merged"
++    assert Admission.REFUSED == "refused"
++    assert Admission.ABANDONED == "abandoned"
++
++
++def test_the_state_values():
++    assert CreditState.IDLE == "idle"
++    assert CreditState.WAITING == "waiting"
++    assert CreditState.IN_FLIGHT == "in_flight"
++    assert CreditState.ABANDONED == "abandoned"
++
++
++# R6 releasing retries
++
++
++def test_releasing_nothing_returns_nothing():
++    assert len(ledger().release()) == 0
++
++
++def test_a_release_puts_the_task_in_flight():
++    led = ledger()
++    led.fail("j", "a", 0)
++    assert led.release() == ["j"]
++    assert led.state("j") == CreditState.IN_FLIGHT
++    assert led.counters("j")["released"] == 1
++
++
++def test_a_task_in_flight_is_not_released_twice():
++    led = ledger()
++    led.fail("j", "a", 0)
++    led.release()
++    assert len(led.release()) == 0
++
++
++def test_release_order_is_by_failure_instant():
++    led = ledger()
++    led.fail("late", "a", 5)
++    led.fail("early", "a", 1)
++    assert led.waiting() == ["early", "late"]
++    assert led.release() == ["early", "late"]
++
++
++def test_release_order_breaks_ties_by_task_id():
++    led = ledger()
++    led.fail("b", "a", 1)
++    led.fail("a", "a", 1)
++    assert led.release() == ["a", "b"]
++
++
++def test_no_credit_no_release():
++    led = drained(ledger(reserve=1))
++    led.fail("j", "a", 0)
++    assert len(led.release()) == 0
++    assert led.state("j") == CreditState.WAITING
++
++
++def test_credit_runs_out_part_way():
++    led = ledger(reserve=2)
++    for task_id in ("a1", "a2", "a3"):
++        led.fail(task_id, "a", 0)
++    assert led.release() == ["a1", "a2"]
++    assert led.waiting() == ["a3"]
++    assert led.credit("a") == 0
++
++
++def test_earned_credit_lets_a_waiting_task_go():
++    led = drained(ledger(ratio=2, reserve=1))
++    led.fail("j", "a", 0)
++    led.succeed("ok1", "a")
++    led.succeed("ok2", "a")
++    assert led.release() == ["j"]
++
++
++def test_one_pool_without_credit_does_not_hold_another_back():
++    led = CreditLedger(two_pools(a=(3, 10, 1, 0), b=(3, 10, 1, 0)))
++    led = drained(led, "a")
++    led.fail("first", "a", 0)
++    led.fail("second", "b", 1)
++    assert led.release() == ["second"]
++    assert led.waiting() == ["first"]
++
++
++def test_concurrency_limits_retries_in_flight():
++    led = ledger(concurrency=1)
++    led.fail("x", "a", 0)
++    led.fail("y", "a", 1)
++    assert led.release() == ["x"]
++    assert led.waiting() == ["y"]
++
++
++def test_a_slot_frees_when_the_retry_in_flight_has_an_outcome():
++    led = ledger(concurrency=1)
++    led.fail("x", "a", 0)
++    led.fail("y", "a", 1)
++    led.release()
++    led.succeed("x", "a")
++    assert led.release() == ["y"]
++
++
++def test_a_concurrency_of_zero_is_no_limit():
++    led = ledger(concurrency=0, reserve=5)
++    for n in range(5):
++        led.fail(f"t{n}", "a", n)
++    assert len(led.release()) == 5
++
++
++def test_concurrency_counts_only_its_own_pool():
++    led = CreditLedger(two_pools(a=(3, 10, 10, 1), b=(3, 10, 10, 1)))
++    led.fail("x", "a", 0)
++    led.fail("y", "b", 1)
++    assert led.release() == ["x", "y"]
++
++
++def test_a_task_held_back_by_concurrency_does_not_spend_credit():
++    led = ledger(concurrency=1, reserve=5)
++    led.fail("x", "a", 0)
++    led.fail("y", "a", 1)
++    led.release()
++    assert led.credit("a") == 4
++
++
++def test_in_flight_lists_are_sorted():
++    led = ledger()
++    led.fail("b", "a", 0)
++    led.fail("a", "a", 1)
++    led.release()
++    assert led.in_flight() == ["a", "b"]
++
++
++# R7 successes
++
++
++def test_a_success_of_a_retry_makes_the_task_idle():
++    led = retried(ledger(), "j", 1)
++    led.succeed("j", "a")
++    assert led.state("j") == CreditState.IDLE
++    assert led.counters("j")["succeeded"] == 1
++
++
++def test_a_success_of_a_retry_earns_nothing():
++    led = drained(ledger(ratio=1, reserve=3))
++    led.succeed("seed", "a")
++    led.fail("j", "a", 0)
++    led.release()
++    led.succeed("j", "a")
++    assert led.credit("a") == 0
++    assert led.progress("a") == 0
++
++
++def test_a_success_of_a_waiting_task_drops_its_retry():
++    led = ledger()
++    led.fail("j", "a", 0)
++    led.succeed("j", "a")
++    assert led.state("j") == CreditState.IDLE
++    assert len(led.release()) == 0
++
++
++def test_a_success_of_a_waiting_task_earns_nothing():
++    led = drained(ledger(ratio=1, reserve=2))
++    led.fail("j", "a", 0)
++    led.succeed("j", "a")
++    assert led.credit("a") == 0
++
++
++def test_a_success_of_an_abandoned_task_makes_it_idle():
++    led = last_retry_in_flight(1)
++    led.fail("j", "a", 5)
++    led.succeed("j", "a")
++    assert led.state("j") == CreditState.IDLE
++    assert led.retries_left("j") == 1
++
++
++def test_a_success_of_an_unknown_task_does_not_make_it_known():
++    led = ledger()
++    led.succeed("j", "a")
++    assert led.knows("j") is False
++
++
++def test_a_success_of_an_idle_task_is_a_first_attempt_success():
++    led = drained(ledger(ratio=1, reserve=2))
++    led.fail("j", "a", 0)
++    led.succeed("j", "a")
++    led.succeed("j", "a")
++    assert led.credit("a") == 1
++    assert led.counters("j")["succeeded"] == 2
++
++
++# R8 forgetting
++
++
++def test_forgetting_a_task_drops_it():
++    led = ledger()
++    led.fail("j", "a", 0)
++    assert led.forget("j") is True
++    assert led.knows("j") is False
++    assert len(led.release()) == 0
++
++
++def test_forgetting_an_unknown_task_reports_false():
++    assert ledger().forget("j") is False
++
++
++def test_forgetting_gives_no_credit_back():
++    led = ledger(reserve=3)
++    led.fail("j", "a", 0)
++    led.release()
++    led.forget("j")
++    assert led.credit("a") == 2
++
++
++def test_forgetting_frees_a_concurrency_slot():
++    led = ledger(concurrency=1)
++    led.fail("x", "a", 0)
++    led.fail("y", "a", 1)
++    led.release()
++    led.forget("x")
++    assert led.release() == ["y"]
++
++
++def test_pruning_forgets_idle_tasks():
++    led = ledger()
++    retried(led, "idle2", 1)
++    led.succeed("idle2", "a")
++    retried(led, "idle1", 1, start=5)
++    led.succeed("idle1", "a")
++    led.fail("waiting", "a", 9)
++    assert led.prune() == ["idle1", "idle2"]
++    assert led.known() == ["waiting"]
++
++
++def test_pruning_keeps_tasks_in_flight_and_abandoned():
++    led = ledger(retries=1)
++    retried(led, "flying", 1)
++    retried(led, "gone", 1, start=3)
++    led.fail("gone", "a", 9)
++    assert len(led.prune()) == 0
++    assert led.known() == ["flying", "gone"]
++
++
++def test_pruning_an_empty_ledger_forgets_nothing():
++    assert len(ledger().prune()) == 0
++
++
++# Views
++
++
++def test_describe_a_waiting_task():
++    led = ledger(retries=4)
++    led.fail("j", "a", 3, "p")
++    d = led.describe("j")
++    assert d["task_id"] == "j"
++    assert d["pool"] == "a"
++    assert d["state"] == "waiting"
++    assert d["used"] == 0
++    assert d["retries"] == 4
++    assert d["retries_left"] == 4
++    assert d["failed_at"] == 3
++    assert d["failed"] == 1
++    assert d["queued"] == 1
++
++
++def test_describe_an_abandoned_task():
++    led = last_retry_in_flight(1)
++    led.fail("j", "a", 5)
++    d = led.describe("j")
++    assert d["state"] == "abandoned"
++    assert d["used"] == 1
++    assert d["retries_left"] == 0
++    assert d["failed_at"] is None
++
++
++def test_pool_state_counts_tasks():
++    led = ledger(retries=1, reserve=5, ratio=2, concurrency=3)
++    led.fail("w", "a", 0)
++    led.fail("f", "a", 0)
++    led.fail("x", "a", 0)
++    led.release()
++    led.fail("x", "a", 1)
++    led.fail("w2", "a", 2)
++    s = led.pool_state("a")
++    assert s["pool"] == "a"
++    assert s["retries"] == 1
++    assert s["ratio"] == 2
++    assert s["reserve"] == 5
++    assert s["concurrency"] == 3
++    assert s["credit"] == 2
++    assert s["progress"] == 0
++    assert s["earned"] == 0
++    assert s["spent"] == 3
++    assert s["waiting"] == 1
++    assert s["in_flight"] == 2
++    assert s["abandoned"] == 1
++
++
++def test_pool_state_of_an_unknown_pool_is_a_key_error():
++    with pytest.raises(KeyError):
++        ledger().pool_state("zzz")
++
++
++def test_abandoned_lists_are_sorted():
++    led = ledger(retries=1)
++    for task_id in ("b", "a"):
++        led.fail(task_id, "a", 0)
++    led.release()
++    led.fail("b", "a", 1)
++    led.fail("a", "a", 1)
++    assert led.abandoned() == ["a", "b"]
++
++
++# R9 writing down and picking up
++
++
++def test_an_empty_ledger_picks_up_empty():
++    back = read(ledger().write(), one_pool())
++    assert len(back.known()) == 0
++    assert back.credit("a") == 10
++
++
++def test_write_gives_bytes():
++    assert isinstance(ledger().write(), bytes)
++
++
++def test_the_class_reads_too():
++    led = ledger()
++    led.fail("j", "a", 0)
++    assert CreditLedger.read(led.write(), one_pool()).knows("j") is True
++
++
++def test_reading_without_a_policy_uses_the_default_policy():
++    led = CreditLedger()
++    led.fail("j", "default", 0)
++    back = read(led.write())
++    assert back.policy == RetryCreditPolicy()
++    assert back.knows("j") is True
++
++
++def test_picking_up_works_under_the_new_policy():
++    back = read(ledger().write(), two_pools())
++    assert back.policy == two_pools()
++
++
++def test_a_waiting_task_is_still_waiting():
++    led = ledger()
++    led.fail("j", "a", 4, "p")
++    back = pick_up(led)
++    assert back.state("j") == CreditState.WAITING
++    assert back.failed_at("j") == 4
++    assert back.payload("j") == "p"
++
++
++def test_picking_up_keeps_the_pool():
++    led = CreditLedger(two_pools())
++    led.fail("j", "b", 0)
++    back = read(led.write(), two_pools())
++    assert back.pool_of("j") == "b"
++
++
++def test_picking_up_keeps_the_counters():
++    led = ledger()
++    led.fail("j", "a", 0)
++    led.fail("j", "a", 1)
++    back = pick_up(led)
++    assert back.counters("j")["failed"] == 2
++    assert back.counters("j")["merged"] == 1
++
++
++def test_picking_up_keeps_the_credit():
++    led = ledger(reserve=5)
++    for task_id in ("x", "y"):
++        led.fail(task_id, "a", 0)
++    led.release()
++    assert pick_up(led, reserve=5).credit("a") == 3
++
++
++def test_credit_above_a_cut_reserve_is_lost():
++    led = ledger(reserve=8)
++    assert pick_up(led, reserve=3).credit("a") == 3
++
++
++def test_a_raised_reserve_does_not_add_credit():
++    led = ledger(reserve=4)
++    led.fail("x", "a", 0)
++    led.release()
++    assert pick_up(led, reserve=9).credit("a") == 3
++
++
++def test_picking_up_keeps_the_earned_and_spent_totals():
++    led = drained(ledger(ratio=1, reserve=2))
++    led.succeed("ok", "a")
++    back = pick_up(led, ratio=1, reserve=2)
++    assert back.pool_state("a")["earned"] == 1
++    assert back.pool_state("a")["spent"] == 2
++
++
++def test_a_new_pool_starts_its_totals_at_zero():
++    back = read(ledger().write(), two_pools())
++    assert back.pool_state("b")["earned"] == 0
++    assert back.pool_state("b")["spent"] == 0
++
++
++def test_a_new_pool_starts_full():
++    led = ledger()
++    back = read(led.write(), two_pools(b=(3, 10, 6, 0)))
++    assert back.credit("b") == 6
++
++
++def test_the_count_towards_the_next_credit_is_not_carried():
++    led = drained(ledger(ratio=3, reserve=2))
++    led.succeed("ok1", "a")
++    led.succeed("ok2", "a")
++    back = pick_up(led, ratio=3, reserve=2)
++    assert back.progress("a") == 0
++    assert back.credit("a") == 0
++
++
++def test_an_idle_task_is_still_idle():
++    led = retried(ledger(), "j", 1)
++    led.succeed("j", "a")
++    back = pick_up(led)
++    assert back.state("j") == CreditState.IDLE
++
++
++def test_an_abandoned_task_is_still_abandoned():
++    led = last_retry_in_flight(1)
++    led.fail("j", "a", 5)
++    back = pick_up(led, retries=5)
++    assert back.state("j") == CreditState.ABANDONED
++
++
++def test_a_task_whose_pool_is_gone_is_dropped():
++    led = ledger()
++    led.fail("j", "a", 0)
++    back = read(led.write(), one_pool(name="other"))
++    assert back.knows("j") is False
++
++
++def test_a_task_whose_pool_is_gone_is_not_released():
++    led = ledger()
++    led.fail("j", "a", 0)
++    back = read(led.write(), one_pool(name="other"))
++    assert len(back.release()) == 0
++
++
++def test_nothing_is_in_flight_after_picking_up():
++    led = retried(ledger(retries=3), "j", 1)
++    back = pick_up(led, retries=3)
++    assert len(back.in_flight()) == 0
++
++
++def test_an_interrupted_retry_with_retries_left_is_released_again():
++    led = retried(ledger(retries=3), "j", 1)
++    back = pick_up(led, retries=3)
++    assert back.state("j") == CreditState.WAITING
++    assert back.release() == ["j"]
++    assert back.used("j") == 2
++
++
++def test_the_credit_of_an_interrupted_retry_stays_spent():
++    led = retried(ledger(retries=3, reserve=4), "j", 1)
++    back = pick_up(led, retries=3, reserve=4)
++    assert back.credit("a") == 3
++
++
++def test_an_interrupted_retry_keeps_its_failure_instant():
++    led = retried(ledger(retries=3), "j", 1, start=6)
++    back = pick_up(led, retries=3)
++    assert back.failed_at("j") == 6
++
++
++def test_written_bytes_do_not_change_the_ledger():
++    led = retried(ledger(), "j", 1)
++    led.write()
++    assert led.state("j") == CreditState.IN_FLIGHT
++
++
++def test_a_written_ledger_can_be_picked_up_twice():
++    led = ledger()
++    led.fail("j", "a", 0)
++    data = led.write()
++    assert read(data, one_pool()).knows("j") is True
++    assert read(data, one_pool()).knows("j") is True
++
++
++# R9.9 damaged copies
++
++
++@pytest.mark.parametrize(
++    "data", [b"junk", b"\x00" * 40, "text", None, 3, bytearray(b"x")]
++)
++def test_junk_is_refused(data):
++    with pytest.raises(RetryCreditStateError):
++        read(data, one_pool())
++
++
++def written():
++    led = ledger()
++    led.fail("j", "a", 0, "payload")
++    led.fail("k", "a", 1)
++    led.release()
++    return led.write()
++
++
++def test_a_truncated_copy_is_refused():
++    data = written()
++    for cut in (1, len(data) // 2, len(data) - 1):
++        with pytest.raises(RetryCreditStateError):
++            read(data[:cut], one_pool())
++
++
++def test_a_copy_with_a_byte_changed_is_refused():
++    data = written()
++    for at in (0, len(data) // 2, len(data) - 1):
++        flipped = bytearray(data)
++        flipped[at] ^= 0x01
++        with pytest.raises(RetryCreditStateError):
++            read(bytes(flipped), one_pool())
++
++
++def test_a_copy_with_bytes_added_is_refused():
++    data = written()
++    for extra in (b"x", b"\n", b" ", b"{}"):
++        with pytest.raises(RetryCreditStateError):
++            read(data + extra, one_pool())
++
++
++def test_the_state_error_is_a_value_error_and_a_taskiq_error():
++    with pytest.raises(RetryCreditStateError) as caught:
++        read(b"junk", one_pool())
++    assert isinstance(caught.value, ValueError)
++    assert isinstance(caught.value, TaskiqError)
++    assert isinstance(caught.value, RetryCreditError)
++
++
++def test_the_retry_credit_error_is_a_taskiq_error():
++    assert issubclass(RetryCreditError, TaskiqError)
++
++
++# R9 the streak across the restart
++
++
++def test_a_streak_with_nothing_left_is_abandoned_on_pick_up():
++    # The retry in flight was the last one the pool allows, and the pool is the
++    # same on both sides of the restart.
++    back = pick_up(last_retry_in_flight(2), retries=2)
++    assert back.state("j") == CreditState.ABANDONED
++
++
++def test_a_streak_with_nothing_left_is_not_released_after_pick_up():
++    back = pick_up(last_retry_in_flight(2), retries=2)
++    assert len(back.release()) == 0
++
++
++def test_a_streak_with_nothing_left_spends_no_credit_after_pick_up():
++    back = pick_up(last_retry_in_flight(2), retries=2, reserve=10)
++    back.release()
++    assert back.credit("a") == 8
++
++
++def test_a_single_retry_pool_does_not_retry_twice_across_a_restart():
++    back = pick_up(last_retry_in_flight(1), retries=1)
++    assert len(back.release()) == 0
++    assert back.state("j") == CreditState.ABANDONED
++
++
++def test_picking_up_when_the_retry_allowance_has_been_cut():
++    # Two tasks have each used two of the three retries their pool allowed; one
++    # was caught in flight, the other was waiting for its next retry. The pool
++    # now allows two.
++    led = ledger(retries=3)
++    retried(led, "caught", 2)
++    retried(led, "waiting", 2)
++    led.fail("waiting", "a", 10)
++    assert led.state("caught") == CreditState.IN_FLIGHT
++    assert led.state("waiting") == CreditState.WAITING
++    back = pick_up(led, retries=2)
++    assert back.state("caught") == CreditState.ABANDONED
++    assert back.state("waiting") == CreditState.ABANDONED
++
++
++def test_a_cut_allowance_releases_nothing():
++    led = ledger(retries=3)
++    retried(led, "caught", 2)
++    retried(led, "waiting", 2)
++    led.fail("waiting", "a", 10)
++    back = pick_up(led, retries=2)
++    assert len(back.release()) == 0
++
++
++def test_a_waiting_task_cut_below_its_streak_is_abandoned():
++    led = ledger(retries=4)
++    retried(led, "j", 3)
++    led.fail("j", "a", 10)
++    back = pick_up(led, retries=1)
++    assert back.state("j") == CreditState.ABANDONED
++    assert len(back.release()) == 0
++
++
++def test_retries_left_and_releasing_agree_after_pick_up():
++    # The invariant the wrong answer breaks: a task the ledger would still retry
++    # has retries left.
++    back = pick_up(last_retry_in_flight(2), retries=2)
++    waiting = back.state("j") == CreditState.WAITING
++    left = back.retries_left("j")
++    released = back.release()
++    if waiting:
++        assert left > 0
++    else:
++        assert "j" not in released
++
++
++def test_pool_state_after_picking_up_a_spent_streak():
++    back = pick_up(last_retry_in_flight(2), retries=2)
++    s = back.pool_state("a")
++    assert s["abandoned"] == 1
++    assert s["waiting"] == 0
++
++
++def test_a_spent_streak_is_listed_as_abandoned_after_pick_up():
++    back = pick_up(last_retry_in_flight(2), retries=2)
++    assert back.abandoned() == ["j"]
++    assert len(back.waiting()) == 0
++
++
++def test_a_spent_streak_refuses_its_next_failure_after_pick_up():
++    back = pick_up(last_retry_in_flight(2), retries=2)
++    assert back.fail("j", "a", 100) == Admission.REFUSED
++
++
++def test_a_grown_allowance_leaves_a_streak_waiting():
++    back = pick_up(last_retry_in_flight(2), retries=4)
++    assert back.state("j") == CreditState.WAITING
++
++
++def test_a_grown_allowance_keeps_the_retries_already_used():
++    back = pick_up(last_retry_in_flight(2), retries=4)
++    assert back.used("j") == 2
++    assert back.retries_left("j") == 2
++
++
++def test_a_grown_allowance_releases_the_streak_again():
++    back = pick_up(last_retry_in_flight(2), retries=4)
++    assert back.release() == ["j"]
++    assert back.used("j") == 3
++
++
++def test_a_success_after_a_restart_clears_the_streak():
++    led = retried(ledger(retries=4), "j", 1)
++    back = pick_up(led, retries=4)
++    back.release()
++    back.succeed("j", "a")
++    assert back.retries_left("j") == 4
++
++
++def test_an_unchanged_allowance_with_retries_left_keeps_the_task_waiting():
++    led = ledger(retries=3)
++    retried(led, "j", 2)
++    led.fail("j", "a", 10)
++    back = pick_up(led, retries=3)
++    assert back.state("j") == CreditState.WAITING
++    assert back.release() == ["j"]
++
++
++# R10.8 stores
++
++
++def test_an_in_memory_store_starts_empty():
++    assert asyncio.run(InMemoryCreditStore().load()) is None
++
++
++def test_an_in_memory_store_keeps_what_was_saved():
++    store = InMemoryCreditStore()
++    asyncio.run(store.save(b"abc"))
++    assert asyncio.run(store.load()) == b"abc"
++    assert store.data == b"abc"
++
++
++def test_an_in_memory_store_can_start_with_data():
++    assert asyncio.run(InMemoryCreditStore(b"x").load()) == b"x"
++
++
++@pytest.mark.parametrize("data", ["x", 3, bytearray(b"x")])
++def test_an_in_memory_store_saves_only_bytes(data):
++    with pytest.raises(ValueError):
++        asyncio.run(InMemoryCreditStore().save(data))
++
++
++def test_a_file_store_loads_nothing_when_there_is_no_file(tmp_path):
++    store = FileCreditStore(tmp_path / "credit.bin")
++    assert asyncio.run(store.load()) is None
++    assert not (tmp_path / "credit.bin").exists()
++
++
++def test_a_file_store_keeps_its_path(tmp_path):
++    store = FileCreditStore(str(tmp_path / "c.bin"))
++    assert store.path == tmp_path / "c.bin"
++
++
++def test_a_file_store_round_trips(tmp_path):
++    store = FileCreditStore(tmp_path / "c.bin")
++    asyncio.run(store.save(b"one"))
++    asyncio.run(store.save(b"two"))
++    assert asyncio.run(store.load()) == b"two"
++    assert FileCreditStore(tmp_path / "c.bin").path.read_bytes() == b"two"
++
++
++def test_a_file_store_creates_missing_directories(tmp_path):
++    store = FileCreditStore(tmp_path / "x" / "y" / "c.bin")
++    asyncio.run(store.save(b"data"))
++    assert asyncio.run(store.load()) == b"data"
++
++
++def test_a_file_store_leaves_no_temporary_file(tmp_path):
++    store = FileCreditStore(tmp_path / "c.bin")
++    asyncio.run(store.save(b"data"))
++    assert [p.name for p in tmp_path.iterdir()] == ["c.bin"]
++
++
++def test_a_file_store_refuses_what_is_not_bytes_and_keeps_the_file(tmp_path):
++    store = FileCreditStore(tmp_path / "c.bin")
++    asyncio.run(store.save(b"kept"))
++    with pytest.raises(ValueError):
++        asyncio.run(store.save("text"))
++    assert asyncio.run(store.load()) == b"kept"
++
++
++@pytest.mark.parametrize("path", ["", None, 3, b"path"])
++def test_a_file_store_needs_a_path(path):
++    with pytest.raises(ValueError):
++        FileCreditStore(path)
++
++
++def test_a_ledger_survives_a_file_store(tmp_path):
++    led = ledger()
++    led.fail("j", "a", 0)
++    asyncio.run(FileCreditStore(tmp_path / "c.bin").save(led.write()))
++    data = asyncio.run(FileCreditStore(tmp_path / "c.bin").load())
++    assert read(data, one_pool()).state("j") == CreditState.WAITING
++
++
++# R11 replay
++
++
++def test_replay_counts_admissions():
++    summary = replay(
++        [
++            ("fail", "j", "a", 0),
++            ("fail", "j", "a", 1),
++            ("release",),
++            ("fail", "j", "a", 2),
++            ("release",),
++            ("fail", "j", "a", 3),
++            ("fail", "j", "a", 4),
++        ],
++        one_pool(retries=2),
++    )
++    assert summary["admissions"] == {
++        "queued": 2,
++        "merged": 1,
++        "refused": 1,
++        "abandoned": 1,
++    }
++
++
++def test_replay_lists_releases_in_order():
++    summary = replay(
++        [("fail", "b", "a", 0), ("fail", "a", "a", 1), ("release",)],
++        one_pool(),
++    )
++    assert summary["released"] == ["b", "a"]
++
++
++def test_replay_counts_successes_and_reports_credit():
++    summary = replay(
++        [
++            ("succeed", "x", "a"),
++            ("succeed", "y", "a"),
++            ("fail", "j", "a", 0),
++            ("release",),
++        ],
++        one_pool(reserve=3),
++    )
++    assert summary["successes"] == 2
++    assert summary["credit"] == {"a": 2}
++    assert summary["earned"] == {"a": 0}
++    assert summary["spent"] == {"a": 1}
++
++
++def test_replay_reports_what_each_pool_earned():
++    summary = replay(
++        [("fail", "j", "a", 0), ("release",), ("succeed", "x", "a")],
++        two_pools(a=(3, 1, 2, 0)),
++    )
++    assert summary["earned"] == {"a": 1, "b": 0}
++    assert summary["spent"] == {"a": 1, "b": 0}
++
++
++def test_replay_reports_the_abandoned_tasks():
++    summary = replay(
++        [("fail", "j", "a", 0), ("release",), ("fail", "j", "a", 1)],
++        one_pool(retries=1),
++    )
++    assert summary["abandoned"] == ["j"]
++    assert summary["ledger"].state("j") == CreditState.ABANDONED
++
++
++def test_replay_continues_a_ledger():
++    led = ledger()
++    led.fail("j", "a", 0)
++    summary = replay([("release",)], ledger=led)
++    assert summary["released"] == ["j"]
++    assert summary["ledger"] is led
++
++
++def test_replay_of_nothing_is_empty():
++    summary = replay([], one_pool())
++    assert len(summary["released"]) == 0
++    assert summary["successes"] == 0
++    assert len(summary["abandoned"]) == 0
++
++
++@pytest.mark.parametrize(
++    "event",
++    [
++        ("fail", "j", "a"),
++        ("release", 1),
++        ("succeed", "j"),
++        ("bogus",),
++        [],
++        "release",
++        (),
++    ],
++)
++def test_replay_refuses_malformed_events(event):
++    with pytest.raises(ValueError):
++        replay([event], one_pool())
++
++
++def test_replay_refuses_failure_instants_going_back():
++    with pytest.raises(ValueError):
++        replay([("fail", "j", "a", 5), ("fail", "k", "a", 4)], one_pool())
++
++
++def test_replay_continuing_a_picked_up_spent_streak_releases_nothing():
++    back = pick_up(last_retry_in_flight(2), retries=2)
++    summary = replay([("release",)], ledger=back)
++    assert len(summary["released"]) == 0
++    assert summary["abandoned"] == ["j"]
++
++
++def test_compare_policies_gives_one_summary_per_policy():
++    events = [("fail", "j", "a", 0), ("release",), ("fail", "j", "a", 1), ("release",)]
++    summaries = compare_policies(events, [one_pool(retries=1), one_pool(retries=3)])
++    assert len(summaries) == 2
++    assert summaries[0]["abandoned"] == ["j"]
++    assert len(summaries[1]["abandoned"]) == 0
++    assert summaries[1]["released"] == ["j", "j"]
++
++
++def test_compare_policies_accepts_a_generator():
++    events = (e for e in [("fail", "j", "a", 0), ("release",)])
++    summaries = compare_policies(events, [one_pool(), one_pool(reserve=1)])
++    assert summaries[0]["released"] == ["j"]
++    assert summaries[1]["released"] == ["j"]
+diff --git a/tests/middlewares/test_retry_credit_middleware.py b/tests/middlewares/test_retry_credit_middleware.py
+new file mode 100644
+index 0000000..f14a4c1
+--- /dev/null
++++ b/tests/middlewares/test_retry_credit_middleware.py
+@@ -0,0 +1,511 @@
++import logging
++from typing import Any
++
++import pytest
++
++from taskiq import InMemoryBroker, SmartRetryMiddleware
++from taskiq.cli.worker.args import WorkerArgs
++from taskiq.cli.worker.run import use_retry_credit_file
++from taskiq.exceptions import NoResultError
++from taskiq.message import BrokerMessage, TaskiqMessage
++from taskiq.middlewares.retry_credit import (
++    CreditLedger,
++    CreditPool,
++    FileCreditStore,
++    InMemoryCreditStore,
++    RetryCreditPolicy,
++    CreditState,
++)
++from taskiq.result import TaskiqResult
++
++
++class RecordingBroker(InMemoryBroker):
++    def __init__(self) -> None:
++        super().__init__()
++        self.sent: list[BrokerMessage] = []
++
++    async def kick(self, message: BrokerMessage) -> None:
++        self.sent.append(message)
++
++
++def credit(retries=2, ratio=10, reserve=10, concurrency=0, name="default"):
++    return RetryCreditPolicy([CreditPool(name, retries, ratio, reserve, concurrency)])
++
++
++def worker(policy=None, store=None, now=100.0, **kwargs):
++    broker = RecordingBroker()
++    middleware = SmartRetryMiddleware(
++        default_retry_label=True,
++        default_delay=0,
++        credit=policy,
++        credit_store=store,
++        clock=lambda: now,
++        **kwargs,
++    )
++    broker.add_middlewares(middleware)
++    return broker, middleware
++
++
++def message(task_id="t1", **labels: Any) -> TaskiqMessage:
++    return TaskiqMessage(
++        task_id=task_id,
++        task_name="tests:job",
++        labels=labels,
++        labels_types=None,
++        args=[1],
++        kwargs={"k": "v"},
++    )
++
++
++def failed_result() -> TaskiqResult[Any]:
++    return TaskiqResult(
++        is_err=True,
++        return_value=None,
++        execution_time=0.1,
++        error=ValueError("boom"),
++    )
++
++
++def ok_result() -> TaskiqResult[Any]:
++    return TaskiqResult(is_err=False, return_value=1, execution_time=0.1)
++
++
++async def fail(middleware, msg) -> TaskiqResult[Any]:
++    result = failed_result()
++    await middleware.on_error(msg, result, ValueError("boom"))
++    return result
++
++
++async def succeed(middleware, msg) -> None:
++    await middleware.post_execute(msg, ok_result())
++
++
++def sent_ids(broker) -> list[str]:
++    return [m.task_id for m in broker.sent]
++
++
++# R10.1 and R10.2 construction
++
++
++def test_a_middleware_without_a_policy_has_no_ledger():
++    middleware = SmartRetryMiddleware()
++    assert middleware.credit is None
++    assert middleware.credit_ledger is None
++    assert middleware.credit_store is None
++
++
++def test_a_middleware_with_a_policy_has_a_ledger_under_it():
++    policy = credit()
++    middleware = SmartRetryMiddleware(credit=policy)
++    assert isinstance(middleware.credit_ledger, CreditLedger)
++    assert middleware.credit_ledger.policy == policy
++    assert middleware.credit is policy
++
++
++def test_the_store_is_kept():
++    store = InMemoryCreditStore()
++    middleware = SmartRetryMiddleware(credit=credit(), credit_store=store)
++    assert middleware.credit_store is store
++
++
++def test_the_clock_defaults_to_time():
++    import time
++
++    assert SmartRetryMiddleware().clock is time.time
++
++
++def test_a_given_clock_is_kept():
++    def clock() -> float:
++        return 5.0
++
++    assert SmartRetryMiddleware(clock=clock).clock is clock
++
++
++@pytest.mark.parametrize("bad", ["policy", 3, CreditPool("default")])
++def test_a_policy_of_the_wrong_type_is_a_type_error(bad):
++    with pytest.raises(TypeError):
++        SmartRetryMiddleware(credit=bad)
++
++
++@pytest.mark.parametrize("bad", ["store", 3, b"data"])
++def test_a_store_of_the_wrong_type_is_a_type_error(bad):
++    with pytest.raises(TypeError):
++        SmartRetryMiddleware(credit=credit(), credit_store=bad)
++
++
++def test_the_pool_is_the_retry_pool_label():
++    _, middleware = worker(
++        RetryCreditPolicy([CreditPool("default"), CreditPool("bulk")]),
++    )
++    assert middleware.credit_pool_of(message(retry_pool="bulk")) == "bulk"
++
++
++def test_the_pool_defaults_to_default():
++    _, middleware = worker(credit())
++    assert middleware.credit_pool_of(message()) == "default"
++
++
++def test_a_pool_the_policy_does_not_have_is_not_credited():
++    _, middleware = worker(credit())
++    assert middleware.credit_pool_of(message(retry_pool="other")) is None
++
++
++def test_no_ledger_means_no_pool():
++    _, middleware = worker(None)
++    assert middleware.credit_pool_of(message()) is None
++
++
++# R10.3 failures
++
++
++async def test_a_failure_is_retried_from_credit():
++    broker, middleware = worker(credit())
++    await fail(middleware, message())
++    assert sent_ids(broker) == ["t1"]
++    assert middleware.credit_ledger.state("t1") == CreditState.IN_FLIGHT
++    assert middleware.credit_ledger.credit("default") == 9
++
++
++async def test_the_retry_keeps_the_message():
++    broker, middleware = worker(credit())
++    await fail(middleware, message(custom="x"))
++    sent = broker.sent[0]
++    assert sent.task_name == "tests:job"
++    assert sent.labels["custom"] == "x"
++    rebuilt = broker.formatter.loads(sent.message)
++    assert rebuilt.args == [1]
++    assert rebuilt.kwargs == {"k": "v"}
++
++
++async def test_the_retry_carries_the_streak_in_the_retries_label():
++    broker, middleware = worker(credit(retries=3))
++    msg = message()
++    await fail(middleware, msg)
++    await fail(middleware, msg)
++    assert [int(m.labels["_retries"]) for m in broker.sent] == [1, 2]
++
++
++async def test_the_payload_is_the_message_as_json():
++    _, middleware = worker(credit(reserve=1, ratio=10))
++    await fail(middleware, message("t0"))
++    msg = message()
++    await fail(middleware, msg)
++    assert middleware.credit_ledger.payload("t1") == msg.model_dump_json()
++
++
++async def test_the_failure_instant_comes_from_the_clock():
++    _, middleware = worker(credit(reserve=1), now=42.5)
++    await fail(middleware, message("t0"))
++    await fail(middleware, message())
++    assert middleware.credit_ledger.failed_at("t1") == 42.5
++
++
++async def test_a_queued_failure_has_no_result():
++    _, middleware = worker(credit())
++    result = await fail(middleware, message())
++    assert isinstance(result.error, NoResultError)
++
++
++async def test_a_queued_failure_keeps_its_error_without_no_result_on_retry():
++    _, middleware = worker(credit(), no_result_on_retry=False)
++    result = await fail(middleware, message())
++    assert isinstance(result.error, ValueError)
++
++
++async def test_an_abandoned_failure_keeps_its_error():
++    broker, middleware = worker(credit(retries=1))
++    msg = message()
++    await fail(middleware, msg)
++    result = await fail(middleware, msg)
++    assert isinstance(result.error, ValueError)
++    assert sent_ids(broker) == ["t1"]
++    assert middleware.credit_ledger.state("t1") == CreditState.ABANDONED
++
++
++async def test_the_pool_retries_replace_max_retries():
++    broker, middleware = worker(credit(retries=3))
++    msg = message(max_retries=1)
++    await fail(middleware, msg)
++    await fail(middleware, msg)
++    await fail(middleware, msg)
++    assert len(broker.sent) == 3
++
++
++async def test_without_credit_a_failure_waits():
++    broker, middleware = worker(credit(reserve=1))
++    await fail(middleware, message("t0"))
++    await fail(middleware, message())
++    assert sent_ids(broker) == ["t0"]
++    assert middleware.credit_ledger.state("t1") == CreditState.WAITING
++
++
++async def test_a_task_without_retries_on_is_not_reported():
++    broker = RecordingBroker()
++    middleware = SmartRetryMiddleware(credit=credit(), default_delay=0)
++    broker.add_middlewares(middleware)
++    await fail(middleware, message())
++    assert middleware.credit_ledger.knows("t1") is False
++    assert len(broker.sent) == 0
++
++
++async def test_an_error_of_another_type_is_not_reported():
++    _, middleware = worker(credit(), types_of_exceptions=[KeyError])
++    await fail(middleware, message())
++    assert middleware.credit_ledger.knows("t1") is False
++
++
++async def test_a_task_outside_the_pools_is_retried_as_before():
++    broker, middleware = worker(credit())
++    msg = message(retry_pool="other", max_retries=2)
++    await fail(middleware, msg)
++    assert sent_ids(broker) == ["t1"]
++    assert middleware.credit_ledger.knows("t1") is False
++
++
++async def test_without_a_policy_retries_are_as_before():
++    broker, middleware = worker(None)
++    await fail(middleware, message(max_retries=3))
++    assert sent_ids(broker) == ["t1"]
++    assert int(broker.sent[0].labels["_retries"]) == 1
++
++
++# R10.4 successes
++
++
++async def test_first_attempt_successes_earn_credit():
++    broker, middleware = worker(credit(ratio=2, reserve=1))
++    await fail(middleware, message("t0"))
++    await fail(middleware, message())
++    await succeed(middleware, message("ok1"))
++    assert sent_ids(broker) == ["t0"]
++    await succeed(middleware, message("ok2"))
++    assert sent_ids(broker) == ["t0", "t1"]
++
++
++async def test_a_successful_retry_closes_the_streak():
++    _, middleware = worker(credit(retries=3))
++    msg = message()
++    await fail(middleware, msg)
++    await succeed(middleware, msg)
++    assert middleware.credit_ledger.state("t1") == CreditState.IDLE
++    assert middleware.credit_ledger.retries_left("t1") == 3
++
++
++async def test_an_error_result_is_not_a_success():
++    _, middleware = worker(credit())
++    msg = message()
++    await fail(middleware, msg)
++    await middleware.post_execute(msg, failed_result())
++    assert middleware.credit_ledger.state("t1") == CreditState.IN_FLIGHT
++
++
++async def test_a_success_outside_the_pools_is_ignored():
++    _, middleware = worker(credit(ratio=1, reserve=2))
++    await fail(middleware, message("t0"))
++    await succeed(middleware, message("ok", retry_pool="other"))
++    assert middleware.credit_ledger.credit("default") == 1
++
++
++# R10.5 release_credit
++
++
++async def test_release_credit_returns_the_ids_sent():
++    broker, middleware = worker(credit(reserve=1, ratio=1))
++    await fail(middleware, message("t0"))
++    await fail(middleware, message("t1"))
++    await fail(middleware, message("t2"))
++    middleware.credit_ledger.succeed("other", "default")
++    assert await middleware.release_credit() == ["t1"]
++    assert sent_ids(broker) == ["t0", "t1"]
++
++
++async def test_release_credit_without_a_ledger_is_empty():
++    _, middleware = worker(None)
++    assert len(await middleware.release_credit()) == 0
++
++
++async def test_a_task_released_without_a_payload_is_not_sent():
++    broker, middleware = worker(credit())
++    middleware.credit_ledger.fail("bare", "default", 0)
++    assert len(await middleware.release_credit()) == 0
++    assert len(broker.sent) == 0
++
++
++# R10.6 and R10.7 startup and shutdown
++
++
++async def test_shutdown_writes_the_ledger_into_the_store():
++    store = InMemoryCreditStore()
++    _, middleware = worker(credit(), store)
++    await fail(middleware, message())
++    await middleware.shutdown()
++    assert store.data is not None
++    assert CreditLedger.read(store.data, credit()).knows("t1") is True
++
++
++async def test_shutdown_prunes_idle_tasks():
++    store = InMemoryCreditStore()
++    _, middleware = worker(credit(), store)
++    done, flying = message("done"), message("flying")
++    await fail(middleware, done)
++    await succeed(middleware, done)
++    await fail(middleware, flying)
++    await middleware.shutdown()
++    assert middleware.credit_ledger.known() == ["flying"]
++    assert CreditLedger.read(store.data, credit()).known() == ["flying"]
++
++
++async def test_shutdown_without_a_store_does_nothing():
++    _, middleware = worker(credit())
++    await middleware.shutdown()
++
++
++async def test_startup_picks_the_ledger_up():
++    store = InMemoryCreditStore()
++    broker, middleware = worker(credit(reserve=1), store)
++    await fail(middleware, message("t0"))
++    await fail(middleware, message())
++    await middleware.shutdown()
++    broker2, middleware2 = worker(credit(reserve=1), store)
++    await middleware2.startup()
++    assert middleware2.credit_ledger.state("t1") == CreditState.WAITING
++
++
++async def test_startup_sends_what_the_ledger_releases():
++    # One retry may be in flight at a time. At shutdown t0's retry was in flight
++    # and t1 was held back; after the restart nothing is in flight.
++    store = InMemoryCreditStore()
++    _, middleware = worker(credit(concurrency=1), store)
++    await fail(middleware, message("t0"))
++    await fail(middleware, message())
++    await middleware.shutdown()
++    broker2, middleware2 = worker(credit(concurrency=1), store)
++    await middleware2.startup()
++    assert sent_ids(broker2) == ["t0"]
++
++
++async def test_startup_with_an_empty_store_keeps_a_fresh_ledger(caplog):
++    caplog.set_level(logging.WARNING)
++    broker, middleware = worker(credit(), InMemoryCreditStore())
++    await middleware.startup()
++    assert len(middleware.credit_ledger.known()) == 0
++    assert len(broker.sent) == 0
++    assert any(r.levelno == logging.WARNING for r in caplog.records)
++
++
++async def test_startup_with_junk_keeps_a_fresh_ledger(caplog):
++    caplog.set_level(logging.WARNING)
++    _, middleware = worker(credit(), InMemoryCreditStore(b"junk"))
++    await middleware.startup()
++    assert len(middleware.credit_ledger.known()) == 0
++    assert any(r.levelno == logging.WARNING for r in caplog.records)
++
++
++async def test_startup_without_a_store_keeps_the_ledger():
++    _, middleware = worker(credit())
++    ledger_before = middleware.credit_ledger
++    await middleware.startup()
++    assert middleware.credit_ledger is ledger_before
++
++
++async def test_broker_startup_and_shutdown_go_through_the_store():
++    store = InMemoryCreditStore()
++    broker, middleware = worker(credit(), store)
++    await broker.startup()
++    await fail(middleware, message())
++    await broker.shutdown()
++    assert CreditLedger.read(store.data, credit()).knows("t1") is True
++
++
++async def test_a_worker_restart_with_a_file_store(tmp_path):
++    store = FileCreditStore(tmp_path / "credit.bin")
++    _, middleware = worker(credit(reserve=1), store)
++    await fail(middleware, message("t0"))
++    await fail(middleware, message())
++    await middleware.shutdown()
++    _, middleware2 = worker(credit(reserve=1), FileCreditStore(tmp_path / "credit.bin"))
++    await middleware2.startup()
++    assert middleware2.credit_ledger.state("t1") == CreditState.WAITING
++
++
++async def test_an_interrupted_retry_with_retries_left_is_sent_again_on_startup():
++    store = InMemoryCreditStore()
++    _, middleware = worker(credit(retries=3), store)
++    await fail(middleware, message())
++    await middleware.shutdown()
++    broker2, middleware2 = worker(credit(retries=3), store)
++    await middleware2.startup()
++    assert sent_ids(broker2) == ["t1"]
++    assert int(broker2.sent[0].labels["_retries"]) == 2
++
++
++async def test_a_spent_streak_is_not_sent_again_after_a_restart():
++    # The retry in flight at shutdown was the last one the pool allows; the
++    # policy is the same before and after the restart.
++    store = InMemoryCreditStore()
++    broker, middleware = worker(credit(retries=1), store)
++    await fail(middleware, message())
++    assert sent_ids(broker) == ["t1"]
++    await middleware.shutdown()
++    broker2, middleware2 = worker(credit(retries=1), store)
++    await middleware2.startup()
++    assert len(broker2.sent) == 0
++
++
++async def test_a_spent_streak_is_abandoned_after_a_restart():
++    store = InMemoryCreditStore()
++    _, middleware = worker(credit(retries=2), store)
++    msg = message()
++    await fail(middleware, msg)
++    await fail(middleware, msg)
++    await middleware.shutdown()
++    _, middleware2 = worker(credit(retries=2), store)
++    await middleware2.startup()
++    assert middleware2.credit_ledger.state("t1") == CreditState.ABANDONED
++
++
++async def test_a_cut_allowance_sends_nothing_after_a_restart():
++    store = InMemoryCreditStore()
++    _, middleware = worker(credit(retries=3), store)
++    msg = message()
++    await fail(middleware, msg)
++    await fail(middleware, msg)
++    await middleware.shutdown()
++    broker2, middleware2 = worker(credit(retries=2), store)
++    await middleware2.startup()
++    assert len(broker2.sent) == 0
++
++
++# R10.9 the worker command
++
++
++def test_the_worker_takes_a_retry_credit_file():
++    args = WorkerArgs.from_cli(["example:broker", "--retry-credit-file", "/tmp/c.bin"])
++    assert args.retry_credit_file == "/tmp/c.bin"
++
++
++def test_the_retry_credit_file_defaults_to_none():
++    assert WorkerArgs.from_cli(["example:broker"]).retry_credit_file is None
++
++
++def test_a_credit_file_gives_every_credit_middleware_a_file_store(tmp_path):
++    broker = RecordingBroker()
++    first = SmartRetryMiddleware(credit=credit(), credit_store=InMemoryCreditStore())
++    second = SmartRetryMiddleware(credit=credit())
++    plain = SmartRetryMiddleware()
++    broker.add_middlewares(first, second, plain)
++    path = str(tmp_path / "c.bin")
++    assert use_retry_credit_file(broker, path) == 2
++    assert isinstance(first.credit_store, FileCreditStore)
++    assert isinstance(second.credit_store, FileCreditStore)
++    assert str(first.credit_store.path) == path
++    assert plain.credit_store is None
++
++
++def test_a_credit_file_without_a_credit_middleware_warns(tmp_path, caplog):
++    caplog.set_level(logging.WARNING)
++    broker = RecordingBroker()
++    broker.add_middlewares(SmartRetryMiddleware())
++    assert use_retry_credit_file(broker, str(tmp_path / "c.bin")) == 0
++    assert any(r.levelno == logging.WARNING for r in caplog.records)
++    assert not (tmp_path / "c.bin").exists()

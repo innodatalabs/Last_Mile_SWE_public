@@ -1,0 +1,1524 @@
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/FuzzyRekeyJob.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/FuzzyRekeyJob.java
+new file mode 100644
+index 000000000..f539f2fc9
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/FuzzyRekeyJob.java
+@@ -0,0 +1,493 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.TreeMap;
++import java.util.TreeSet;
++import java.util.function.Predicate;
++import java.util.stream.Collectors;
++
++/**
++ * Recomputes the stored fuzzy keys of person names after an archive has switched to another
++ * phonetic algorithm. Every stored name is a record that belongs to a shard; workers claim
++ * records, compute {@link FuzzyStr#toFuzzyKey(String)} with the new algorithm and report the key
++ * back, which the job checks against its own computation. A record that runs out of attempts
++ * quarantines its shard. The job survives a restart through {@link #snapshot()} and
++ * {@link #restore(byte[], RekeySettings, FuzzyStr)}.
++ * <p>
++ * The job touches no database and reads no clock: callers do the work and pass the time.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++public final class FuzzyRekeyJob {
++
++    private static final Comparator<RekeyRecord> CLAIM_ORDER =
++            Comparator.comparing((RekeyRecord r) -> r.readyAt).thenComparing(r -> r.id);
++
++    private final RekeySettings settings;
++    private final FuzzyStr fuzzy;
++    private final String algorithm;
++    private final TreeMap<String, RekeyRecord> records = new TreeMap<>();
++    private final TreeSet<String> quarantined = new TreeSet<>();
++    private final TreeSet<String> frozen = new TreeSet<>();
++
++    public FuzzyRekeyJob(RekeySettings settings, FuzzyStr fuzzy) {
++        this.settings = RekeySettings.validated(settings);
++        if (fuzzy == null)
++            throw new IllegalArgumentException("no fuzzy algorithm");
++        this.fuzzy = fuzzy;
++        this.algorithm = fuzzy.getClass().getName();
++    }
++
++    // ------------------------------------------------------------------- one record
++
++    public RecordView view(String id) {
++        RekeyRecord r = lookup(id);
++        return new RecordView(r, remaining(r));
++    }
++
++    public RecordState state(String id) {
++        return lookup(id).state;
++    }
++
++    public String shardOf(String id) {
++        return lookup(id).shard;
++    }
++
++    public String nameOf(String id) {
++        return lookup(id).name;
++    }
++
++    public String expectedKey(String id) {
++        return fuzzy.toFuzzyKey(lookup(id).name);
++    }
++
++    public Optional<String> keyOf(String id) {
++        return Optional.ofNullable(lookup(id).key);
++    }
++
++    public int attemptsUsed(String id) {
++        return lookup(id).attemptsUsed;
++    }
++
++    public int attemptsLeft(String id) {
++        return remaining(lookup(id));
++    }
++
++    public int failures(String id) {
++        return lookup(id).failures;
++    }
++
++    public Instant readyAt(String id) {
++        return lookup(id).readyAt;
++    }
++
++    public Instant addedAt(String id) {
++        return lookup(id).addedAt;
++    }
++
++    public Optional<Instant> rekeyedAt(String id) {
++        return Optional.ofNullable(lookup(id).rekeyedAt);
++    }
++
++    public Optional<Instant> lastFailureAt(String id) {
++        return Optional.ofNullable(lookup(id).lastFailureAt);
++    }
++
++    private int remaining(RekeyRecord r) {
++        return Math.max(0, settings.attempts() - r.attemptsUsed);
++    }
++
++    // ------------------------------------------------------------------- the whole job
++
++    public List<String> records() {
++        return new ArrayList<>(records.keySet());
++    }
++
++    public List<String> inState(RecordState state) {
++        return idsWhere(r -> r.state == state);
++    }
++
++    public List<String> inShard(String shard) {
++        return idsWhere(r -> r.shard.equals(shard));
++    }
++
++    public List<String> claimed() {
++        return inState(RecordState.CLAIMED);
++    }
++
++    public List<String> shards() {
++        TreeSet<String> names = new TreeSet<>();
++        for (RekeyRecord r : records.values())
++            names.add(r.shard);
++        return new ArrayList<>(names);
++    }
++
++    public List<String> quarantinedShards() {
++        return new ArrayList<>(quarantined);
++    }
++
++    public List<String> frozenShards() {
++        return new ArrayList<>(frozen);
++    }
++
++    public boolean isQuarantined(String shard) {
++        return quarantined.contains(shard);
++    }
++
++    public boolean isFrozen(String shard) {
++        return frozen.contains(shard);
++    }
++
++    public Optional<Instant> nextReady() {
++        Instant earliest = null;
++        for (RekeyRecord r : records.values())
++            if (r.state == RecordState.PENDING && !held(r.shard)
++                    && (earliest == null || r.readyAt.isBefore(earliest)))
++                earliest = r.readyAt;
++        return Optional.ofNullable(earliest);
++    }
++
++    private boolean held(String shard) {
++        return frozen.contains(shard) || quarantined.contains(shard);
++    }
++
++    /** Ids of rekeyed records whose stored key equals the key of {@code personName}. */
++    public List<String> matches(String personName) {
++        String key = fuzzy.toFuzzyKey(personName);
++        return idsWhere(r -> r.state == RecordState.REKEYED && key.equals(r.key));
++    }
++
++    /** Stored keys of rekeyed records, each mapped to the ids carrying it. */
++    public Map<String, List<String>> keyIndex() {
++        Map<String, List<String>> index = new TreeMap<>();
++        for (RekeyRecord r : records.values())
++            if (r.state == RecordState.REKEYED)
++                index.computeIfAbsent(r.key, k -> new ArrayList<>()).add(r.id);
++        return index;
++    }
++
++    public RekeyProgress progress() {
++        return new RekeyProgress(records.values());
++    }
++
++    public List<ShardReport> shardReports() {
++        List<ShardReport> reports = new ArrayList<>();
++        for (String shard : shards())
++            reports.add(new ShardReport(shard,
++                    tally(shard, RecordState.REKEYED),
++                    tally(shard, RecordState.GIVEN_UP),
++                    tally(shard, RecordState.EXCLUDED),
++                    idsWhere(r -> r.shard.equals(shard) && r.state.isOpen()).size(),
++                    isFrozen(shard), isQuarantined(shard)));
++        return reports;
++    }
++
++    public String render() {
++        StringBuilder sb = new StringBuilder();
++        for (RekeyRecord r : records.values()) {
++            if (sb.length() > 0)
++                sb.append('\n');
++            sb.append(new RecordView(r, remaining(r)));
++        }
++        return sb.toString();
++    }
++
++    // ------------------------------------------------------------------- records and claims
++
++    public void addRecord(String id, String name, String shard, Instant now) {
++        requireId(id);
++        requireName(name);
++        requireShard(shard);
++        if (now == null)
++            throw new IllegalArgumentException("no time");
++        if (records.containsKey(id))
++            throw new RekeyException(RekeyException.Kind.DUPLICATE_RECORD, id);
++        records.put(id, new RekeyRecord(id, name, shard, now));
++    }
++
++    public List<String> claim(Instant now) {
++        return hand(r -> true, now, true);
++    }
++
++    public List<String> claimFrom(String shard, Instant now) {
++        return hand(r -> r.shard.equals(shard), now, true);
++    }
++
++    public int claimable(Instant now) {
++        return hand(r -> true, now, false).size();
++    }
++
++    private List<String> hand(Predicate<RekeyRecord> scope, Instant now, boolean commit) {
++        int inFlight = 0;
++        Map<String, Integer> perShard = new HashMap<>();
++        for (RekeyRecord r : records.values())
++            if (r.state == RecordState.CLAIMED) {
++                inFlight++;
++                perShard.merge(r.shard, 1, Integer::sum);
++            }
++        List<RekeyRecord> candidates = records.values().stream()
++                .filter(scope)
++                .filter(r -> r.state == RecordState.PENDING)
++                .filter(r -> !r.readyAt.isAfter(now))
++                .filter(r -> !held(r.shard))
++                .sorted(CLAIM_ORDER)
++                .collect(Collectors.toList());
++        List<String> handed = new ArrayList<>();
++        for (RekeyRecord r : candidates) {
++            if (handed.size() >= settings.batchSize() || inFlight >= settings.inFlightLimit())
++                break;
++            int shardCount = perShard.getOrDefault(r.shard, 0);
++            if (shardCount >= settings.perShardLimit())
++                continue;
++            perShard.put(r.shard, shardCount + 1);
++            inFlight++;
++            handed.add(r.id);
++            if (commit) {
++                r.state = RecordState.CLAIMED;
++                r.attemptsUsed++;
++            }
++        }
++        return handed;
++    }
++
++    // ------------------------------------------------------------------- worker answers
++
++    public RecordState rekeyed(String id, String key, Instant now) {
++        RekeyRecord r = claimedRecord(id);
++        if (key == null || !key.equals(fuzzy.toFuzzyKey(r.name)))
++            return countFailure(r, now);
++        r.state = RecordState.REKEYED;
++        r.key = key;
++        r.rekeyedAt = now;
++        return r.state;
++    }
++
++    public RecordState failed(String id, Instant now) {
++        return countFailure(claimedRecord(id), now);
++    }
++
++    private RecordState countFailure(RekeyRecord r, Instant now) {
++        r.failures++;
++        r.lastFailureAt = now;
++        if (r.attemptsUsed >= settings.attempts()) {
++            abandon(r);
++        } else {
++            r.state = RecordState.PENDING;
++            r.readyAt = now.plus(settings.retryDelay());
++        }
++        return r.state;
++    }
++
++    public void rejected(String id) {
++        claimedRecord(id).state = RecordState.GIVEN_UP;
++    }
++
++    public void returned(String id) {
++        RekeyRecord r = claimedRecord(id);
++        r.state = RecordState.PENDING;
++        r.attemptsUsed--;
++    }
++
++    private void abandon(RekeyRecord r) {
++        r.state = RecordState.GIVEN_UP;
++        quarantined.add(r.shard);
++    }
++
++    private RekeyRecord claimedRecord(String id) {
++        RekeyRecord r = lookup(id);
++        if (r.state != RecordState.CLAIMED)
++            throw new RekeyException(RekeyException.Kind.NOT_CLAIMED, id + " is " + r.state.label());
++        return r;
++    }
++
++    // ------------------------------------------------------------------- operator actions
++
++    public boolean freeze(String shard) {
++        return frozen.add(requireShard(shard));
++    }
++
++    public boolean thaw(String shard) {
++        return frozen.remove(shard);
++    }
++
++    public boolean lift(String shard) {
++        return quarantined.remove(shard);
++    }
++
++    public void exclude(String id) {
++        pendingRecord(id).state = RecordState.EXCLUDED;
++    }
++
++    public int excludeShard(String shard) {
++        int n = 0;
++        for (RekeyRecord r : records.values())
++            if (r.shard.equals(shard) && r.state == RecordState.PENDING) {
++                r.state = RecordState.EXCLUDED;
++                n++;
++            }
++        return n;
++    }
++
++    public void rename(String id, String name) {
++        requireName(name);
++        pendingRecord(id).name = name;
++    }
++
++    public void moveToShard(String id, String shard) {
++        requireShard(shard);
++        pendingRecord(id).shard = shard;
++    }
++
++    public void expedite(String id, Instant now) {
++        pendingRecord(id).readyAt = now;
++    }
++
++    public int expediteShard(String shard, Instant now) {
++        int n = 0;
++        for (RekeyRecord r : records.values())
++            if (r.shard.equals(shard) && r.state == RecordState.PENDING) {
++                r.readyAt = now;
++                n++;
++            }
++        return n;
++    }
++
++    public void forget(String id) {
++        if (lookup(id).state.isOpen())
++            throw new RekeyException(RekeyException.Kind.UNFINISHED, id);
++        records.remove(id);
++    }
++
++    private RekeyRecord pendingRecord(String id) {
++        RekeyRecord r = lookup(id);
++        if (r.state == RecordState.CLAIMED)
++            throw new RekeyException(RekeyException.Kind.CLAIMED, id);
++        if (r.state.isFinished())
++            throw new RekeyException(RekeyException.Kind.FINISHED, id + " is " + r.state.label());
++        return r;
++    }
++
++    // ------------------------------------------------------------------- restart
++
++    public static FuzzyRekeyJob restore(byte[] snapshot, RekeySettings settings, FuzzyStr fuzzy) {
++        FuzzyRekeyJob job = new FuzzyRekeyJob(settings, fuzzy);
++        RekeyCodec.Image image = RekeyCodec.decode(snapshot);
++        if (!image.algorithm.equals(job.algorithm))
++            throw new RekeyException(RekeyException.Kind.ALGORITHM_MISMATCH,
++                    image.algorithm + " expected, got " + job.algorithm);
++        job.quarantined.addAll(image.quarantined);
++        job.frozen.addAll(image.frozen);
++        for (RekeyRecord r : image.records) {
++            job.records.put(r.id, r);
++            job.adopt(r);
++        }
++        return job;
++    }
++
++    /** Brings a record read from a snapshot in line with this process and its settings. */
++    private void adopt(RekeyRecord r) {
++        if (r.state == RecordState.CLAIMED)
++            r.state = RecordState.PENDING;
++        if (r.state == RecordState.PENDING && r.attemptsUsed >= settings.attempts())
++            abandon(r);
++    }
++
++    public byte[] snapshot() {
++        return RekeyCodec.encode(algorithm, quarantined, frozen, records.values());
++    }
++
++    public RekeySettings settings() {
++        return settings;
++    }
++
++    public FuzzyStr fuzzy() {
++        return fuzzy;
++    }
++
++    public String algorithm() {
++        return algorithm;
++    }
++
++    // ------------------------------------------------------------------- helpers
++
++    private RekeyRecord lookup(String id) {
++        RekeyRecord r = id == null ? null : records.get(id);
++        if (r == null)
++            throw new RekeyException(RekeyException.Kind.UNKNOWN_RECORD, id);
++        return r;
++    }
++
++    private int tally(String shard, RecordState state) {
++        return idsWhere(r -> r.shard.equals(shard) && r.state == state).size();
++    }
++
++    private List<String> idsWhere(Predicate<RekeyRecord> p) {
++        List<String> ids = new ArrayList<>();
++        for (RekeyRecord r : records.values())
++            if (p.test(r))
++                ids.add(r.id);
++        return ids;
++    }
++
++    private static void requireId(String id) {
++        if (id == null || id.trim().isEmpty())
++            throw new IllegalArgumentException("blank record id");
++    }
++
++    private static void requireName(String name) {
++        if (name == null)
++            throw new IllegalArgumentException("no person name");
++    }
++
++    private static String requireShard(String shard) {
++        if (shard == null || shard.trim().isEmpty())
++            throw new IllegalArgumentException("blank shard");
++        return shard;
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/FuzzyStr.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/FuzzyStr.java
+index cfaa98305..5c49e0730 100644
+--- a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/FuzzyStr.java
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/FuzzyStr.java
+@@ -44,4 +44,39 @@ package org.dcm4che3.soundex;
+ public interface FuzzyStr {
+ 
+     String toFuzzy(String in);
++
++    /**
++     * Returns the fuzzy key of a person name: the part before the first {@code '='} (the
++     * alphabetic representation of a DICOM PN value) is cut into maximal runs of letters,
++     * each run is passed to {@link #toFuzzy(String)}, empty results are dropped and the rest
++     * are joined, in order, with single spaces.
++     *
++     * @param personName the person name, may be {@code null}
++     * @return the fuzzy key, {@code ""} if no run yields a non-empty result
++     */
++    default String toFuzzyKey(String personName) {
++        if (personName == null)
++            return "";
++        int end = personName.indexOf('=');
++        if (end < 0)
++            end = personName.length();
++        StringBuilder key = new StringBuilder();
++        int i = 0;
++        while (i < end) {
++            while (i < end && !Character.isLetter(personName.charAt(i)))
++                i++;
++            int start = i;
++            while (i < end && Character.isLetter(personName.charAt(i)))
++                i++;
++            if (start < i) {
++                String part = toFuzzy(personName.substring(start, i));
++                if (part != null && !part.isEmpty()) {
++                    if (key.length() > 0)
++                        key.append(' ');
++                    key.append(part);
++                }
++            }
++        }
++        return key.toString();
++    }
+ }
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RecordState.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RecordState.java
+new file mode 100644
+index 000000000..e377ffe19
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RecordState.java
+@@ -0,0 +1,66 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++import java.util.Locale;
++
++/**
++ * Where a record of a {@link FuzzyRekeyJob} stands. {@link #PENDING} and {@link #CLAIMED} are
++ * open; {@link #REKEYED}, {@link #GIVEN_UP} and {@link #EXCLUDED} are finished and never change.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++public enum RecordState {
++    PENDING, CLAIMED, REKEYED, GIVEN_UP, EXCLUDED;
++
++    public boolean isOpen() {
++        return this == PENDING || this == CLAIMED;
++    }
++
++    public boolean isFinished() {
++        return !isOpen();
++    }
++
++    /** The constant name in lower case, with {@code _} written as {@code -}. */
++    public String label() {
++        return name().toLowerCase(Locale.ROOT).replace('_', '-');
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RecordView.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RecordView.java
+new file mode 100644
+index 000000000..1624d70f5
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RecordView.java
+@@ -0,0 +1,135 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++import java.time.Instant;
++import java.util.Objects;
++import java.util.Optional;
++
++/**
++ * An immutable picture of one record of a {@link FuzzyRekeyJob}.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++public final class RecordView {
++
++    private final String id;
++    private final String shard;
++    private final RecordState state;
++    private final int attemptsUsed;
++    private final int attemptsLeft;
++    private final int failures;
++    private final Instant readyAt;
++    private final String key;
++
++    RecordView(RekeyRecord r, int attemptsLeft) {
++        this.id = r.id;
++        this.shard = r.shard;
++        this.state = r.state;
++        this.attemptsUsed = r.attemptsUsed;
++        this.attemptsLeft = attemptsLeft;
++        this.failures = r.failures;
++        this.readyAt = r.readyAt;
++        this.key = r.key;
++    }
++
++    public String id() {
++        return id;
++    }
++
++    public String shard() {
++        return shard;
++    }
++
++    public RecordState state() {
++        return state;
++    }
++
++    public int attemptsUsed() {
++        return attemptsUsed;
++    }
++
++    public int attemptsLeft() {
++        return attemptsLeft;
++    }
++
++    public int failures() {
++        return failures;
++    }
++
++    public Instant readyAt() {
++        return readyAt;
++    }
++
++    public Optional<String> key() {
++        return Optional.ofNullable(key);
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o)
++            return true;
++        if (!(o instanceof RecordView))
++            return false;
++        RecordView v = (RecordView) o;
++        return attemptsUsed == v.attemptsUsed && attemptsLeft == v.attemptsLeft
++                && failures == v.failures && state == v.state && id.equals(v.id)
++                && shard.equals(v.shard) && readyAt.equals(v.readyAt) && Objects.equals(key, v.key);
++    }
++
++    @Override
++    public int hashCode() {
++        return Objects.hash(id, shard, state, attemptsUsed, attemptsLeft, failures, readyAt, key);
++    }
++
++    /** e.g. {@code rec-7 in shard-a: claimed, tries 1 of 3, failures 0, next 2026-08-07T08:00:00Z} */
++    @Override
++    public String toString() {
++        StringBuilder sb = new StringBuilder(80)
++                .append(id).append(" in ").append(shard).append(": ").append(state.label())
++                .append(", tries ").append(attemptsUsed).append(" of ").append(attemptsUsed + attemptsLeft)
++                .append(", failures ").append(failures)
++                .append(", next ").append(readyAt);
++        if (key != null)
++            sb.append(", key ").append(key);
++        return sb.toString();
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyCodec.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyCodec.java
+new file mode 100644
+index 000000000..c589d2fd0
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyCodec.java
+@@ -0,0 +1,206 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.IOException;
++import java.time.DateTimeException;
++import java.time.Instant;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++import java.util.zip.CRC32;
++
++/**
++ * Byte form of a {@link FuzzyRekeyJob}: the job's fields written with {@link DataOutputStream},
++ * followed by the CRC-32 of those bytes as a four-byte big-endian value.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++final class RekeyCodec {
++
++    private static final int MAGIC = 0x46524b31; // "FRK1"
++    private static final int TRAILER = 4;
++
++    private RekeyCodec() {
++    }
++
++    static final class Image {
++        String algorithm;
++        final List<String> quarantined = new ArrayList<>();
++        final List<String> frozen = new ArrayList<>();
++        final List<RekeyRecord> records = new ArrayList<>();
++    }
++
++    static byte[] encode(String algorithm, Collection<String> quarantined, Collection<String> frozen,
++            Collection<RekeyRecord> records) {
++        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++        try (DataOutputStream out = new DataOutputStream(bytes)) {
++            out.writeInt(MAGIC);
++            out.writeUTF(algorithm);
++            writeNames(out, quarantined);
++            writeNames(out, frozen);
++            out.writeInt(records.size());
++            for (RekeyRecord r : records) {
++                out.writeUTF(r.id);
++                out.writeUTF(r.name);
++                out.writeUTF(r.shard);
++                writeInstant(out, r.addedAt);
++                out.writeByte(r.state.ordinal());
++                out.writeInt(r.attemptsUsed);
++                out.writeInt(r.failures);
++                writeInstant(out, r.readyAt);
++                writeOptionalInstant(out, r.rekeyedAt);
++                writeOptionalInstant(out, r.lastFailureAt);
++                out.writeBoolean(r.key != null);
++                if (r.key != null)
++                    out.writeUTF(r.key);
++            }
++            CRC32 crc = new CRC32();
++            crc.update(bytes.toByteArray());
++            out.writeInt((int) crc.getValue());
++        } catch (IOException e) {
++            throw new IllegalStateException(e);
++        }
++        return bytes.toByteArray();
++    }
++
++    static Image decode(byte[] data) {
++        if (data == null || data.length < TRAILER + 4)
++            throw corrupt("too short");
++        int bodyLength = data.length - TRAILER;
++        CRC32 crc = new CRC32();
++        crc.update(data, 0, bodyLength);
++        int stored = ((data[bodyLength] & 0xff) << 24) | ((data[bodyLength + 1] & 0xff) << 16)
++                | ((data[bodyLength + 2] & 0xff) << 8) | (data[bodyLength + 3] & 0xff);
++        if (stored != (int) crc.getValue())
++            throw corrupt("checksum mismatch");
++        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(data, 0, bodyLength))) {
++            if (in.readInt() != MAGIC)
++                throw corrupt("not a rekey snapshot");
++            Image image = new Image();
++            image.algorithm = in.readUTF();
++            readNames(in, image.quarantined);
++            readNames(in, image.frozen);
++            RecordState[] states = RecordState.values();
++            Set<String> ids = new HashSet<>();
++            for (int n = count(in); n > 0; n--) {
++                String id = in.readUTF();
++                String name = in.readUTF();
++                String shard = in.readUTF();
++                RekeyRecord r = new RekeyRecord(id, name, shard, readInstant(in));
++                int ordinal = in.readUnsignedByte();
++                if (ordinal >= states.length)
++                    throw corrupt("state " + ordinal);
++                r.state = states[ordinal];
++                r.attemptsUsed = nonNegative(in.readInt());
++                r.failures = nonNegative(in.readInt());
++                r.readyAt = readInstant(in);
++                r.rekeyedAt = readOptionalInstant(in);
++                r.lastFailureAt = readOptionalInstant(in);
++                r.key = in.readBoolean() ? in.readUTF() : null;
++                if (id.trim().isEmpty() || shard.trim().isEmpty() || !ids.add(id))
++                    throw corrupt("bad record " + id);
++                image.records.add(r);
++            }
++            if (in.available() != 0)
++                throw corrupt("trailing bytes");
++            if (image.algorithm.isEmpty())
++                throw corrupt("no algorithm");
++            return image;
++        } catch (IOException | DateTimeException | ArithmeticException e) {
++            throw corrupt(e.toString());
++        }
++    }
++
++    private static void writeNames(DataOutputStream out, Collection<String> names) throws IOException {
++        out.writeInt(names.size());
++        for (String s : names)
++            out.writeUTF(s);
++    }
++
++    private static void readNames(DataInputStream in, List<String> into) throws IOException {
++        for (int n = count(in); n > 0; n--)
++            into.add(in.readUTF());
++    }
++
++    private static void writeInstant(DataOutputStream out, Instant t) throws IOException {
++        out.writeLong(t.getEpochSecond());
++        out.writeInt(t.getNano());
++    }
++
++    private static Instant readInstant(DataInputStream in) throws IOException {
++        long seconds = in.readLong();
++        int nanos = in.readInt();
++        if (nanos < 0 || nanos > 999999999)
++            throw corrupt("nanos " + nanos);
++        return Instant.ofEpochSecond(seconds, nanos);
++    }
++
++    private static void writeOptionalInstant(DataOutputStream out, Instant t) throws IOException {
++        out.writeBoolean(t != null);
++        if (t != null)
++            writeInstant(out, t);
++    }
++
++    private static Instant readOptionalInstant(DataInputStream in) throws IOException {
++        return in.readBoolean() ? readInstant(in) : null;
++    }
++
++    private static int count(DataInputStream in) throws IOException {
++        return nonNegative(in.readInt());
++    }
++
++    private static int nonNegative(int n) {
++        if (n < 0)
++            throw corrupt("negative " + n);
++        return n;
++    }
++
++    private static RekeyException corrupt(String detail) {
++        return new RekeyException(RekeyException.Kind.CORRUPT, detail);
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyException.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyException.java
+new file mode 100644
+index 000000000..3ad92a055
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyException.java
+@@ -0,0 +1,67 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++/**
++ * Raised by {@link FuzzyRekeyJob} and {@link RekeySettings}; {@link #kind()} tells the cases apart.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++public class RekeyException extends IllegalStateException {
++
++    private static final long serialVersionUID = 6150953387170261148L;
++
++    public enum Kind {
++        ALGORITHM_MISMATCH, CLAIMED, CORRUPT, DUPLICATE_RECORD, FINISHED, INVALID_SETTINGS,
++        NOT_CLAIMED, UNFINISHED, UNKNOWN_RECORD
++    }
++
++    private final Kind kind;
++
++    public RekeyException(Kind kind, String detail) {
++        super(detail == null ? kind.name() : kind.name() + ": " + detail);
++        this.kind = kind;
++    }
++
++    public Kind kind() {
++        return kind;
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyProgress.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyProgress.java
+new file mode 100644
+index 000000000..48a623a1d
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyProgress.java
+@@ -0,0 +1,119 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++import java.util.Collection;
++import java.util.EnumMap;
++import java.util.Map;
++
++/**
++ * How many records of a {@link FuzzyRekeyJob} are in each state.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++public final class RekeyProgress {
++
++    private final Map<RecordState, Integer> counts = new EnumMap<>(RecordState.class);
++    private final int records;
++
++    RekeyProgress(Collection<RekeyRecord> all) {
++        for (RecordState s : RecordState.values())
++            counts.put(s, 0);
++        for (RekeyRecord r : all)
++            counts.merge(r.state, 1, Integer::sum);
++        this.records = all.size();
++    }
++
++    public int records() {
++        return records;
++    }
++
++    public int count(RecordState state) {
++        return counts.get(state);
++    }
++
++    public int pending() {
++        return count(RecordState.PENDING);
++    }
++
++    public int claimed() {
++        return count(RecordState.CLAIMED);
++    }
++
++    public int rekeyed() {
++        return count(RecordState.REKEYED);
++    }
++
++    public int givenUp() {
++        return count(RecordState.GIVEN_UP);
++    }
++
++    public int excluded() {
++        return count(RecordState.EXCLUDED);
++    }
++
++    public int open() {
++        return pending() + claimed();
++    }
++
++    public int finished() {
++        return records - open();
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        return o instanceof RekeyProgress && counts.equals(((RekeyProgress) o).counts);
++    }
++
++    @Override
++    public int hashCode() {
++        return counts.hashCode();
++    }
++
++    /** e.g. {@code records=6 pending=1 claimed=2 rekeyed=2 given-up=1 excluded=0} */
++    @Override
++    public String toString() {
++        StringBuilder sb = new StringBuilder("records=").append(records);
++        for (RecordState s : RecordState.values())
++            sb.append(' ').append(s.label()).append('=').append(count(s));
++        return sb.toString();
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyRecord.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyRecord.java
+new file mode 100644
+index 000000000..d4dbf8b07
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeyRecord.java
+@@ -0,0 +1,71 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++import java.time.Instant;
++
++/**
++ * Mutable bookkeeping for one stored person name inside a {@link FuzzyRekeyJob}.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++final class RekeyRecord {
++
++    final String id;
++    final Instant addedAt;
++    String name;
++    String shard;
++    RecordState state = RecordState.PENDING;
++    int attemptsUsed;
++    int failures;
++    Instant readyAt;
++    Instant rekeyedAt;
++    Instant lastFailureAt;
++    String key;
++
++    RekeyRecord(String id, String name, String shard, Instant addedAt) {
++        this.id = id;
++        this.name = name;
++        this.shard = shard;
++        this.addedAt = addedAt;
++        this.readyAt = addedAt;
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeySettings.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeySettings.java
+new file mode 100644
+index 000000000..43e7d6d3c
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/RekeySettings.java
+@@ -0,0 +1,165 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++import java.time.Duration;
++import java.util.Objects;
++
++/**
++ * The limits a {@link FuzzyRekeyJob} works within.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++public final class RekeySettings {
++
++    private final int attempts;
++    private final Duration retryDelay;
++    private final int batchSize;
++    private final int inFlightLimit;
++    private final int perShardLimit;
++
++    /**
++     * @param attempts      claims one record may receive in total
++     * @param retryDelay    how long a record waits after a failed claim
++     * @param batchSize     most records one call to {@code claim} hands out
++     * @param inFlightLimit most records claimed at the same time, over all shards
++     * @param perShardLimit most records of one shard claimed at the same time
++     */
++    public RekeySettings(int attempts, Duration retryDelay, int batchSize, int inFlightLimit,
++            int perShardLimit) {
++        this.attempts = attempts;
++        this.retryDelay = retryDelay;
++        this.batchSize = batchSize;
++        this.inFlightLimit = inFlightLimit;
++        this.perShardLimit = perShardLimit;
++    }
++
++    public int attempts() {
++        return attempts;
++    }
++
++    public Duration retryDelay() {
++        return retryDelay;
++    }
++
++    public int batchSize() {
++        return batchSize;
++    }
++
++    public int inFlightLimit() {
++        return inFlightLimit;
++    }
++
++    public int perShardLimit() {
++        return perShardLimit;
++    }
++
++    public RekeySettings withAttempts(int value) {
++        return new RekeySettings(value, retryDelay, batchSize, inFlightLimit, perShardLimit);
++    }
++
++    public RekeySettings withRetryDelay(Duration value) {
++        return new RekeySettings(attempts, value, batchSize, inFlightLimit, perShardLimit);
++    }
++
++    public RekeySettings withBatchSize(int value) {
++        return new RekeySettings(attempts, retryDelay, value, inFlightLimit, perShardLimit);
++    }
++
++    public RekeySettings withInFlightLimit(int value) {
++        return new RekeySettings(attempts, retryDelay, batchSize, value, perShardLimit);
++    }
++
++    public RekeySettings withPerShardLimit(int value) {
++        return new RekeySettings(attempts, retryDelay, batchSize, inFlightLimit, value);
++    }
++
++    /** @throws RekeyException of kind {@code INVALID_SETTINGS} unless every limit is usable */
++    public void validate() {
++        if (attempts < 1)
++            throw invalid("attempts below 1");
++        if (retryDelay == null)
++            throw invalid("no retry delay");
++        if (retryDelay.isNegative())
++            throw invalid("negative retry delay");
++        if (batchSize < 1)
++            throw invalid("batch size below 1");
++        if (inFlightLimit < 1)
++            throw invalid("in-flight limit below 1");
++        if (perShardLimit < 1)
++            throw invalid("per-shard limit below 1");
++    }
++
++    static RekeySettings validated(RekeySettings settings) {
++        if (settings == null)
++            throw invalid("no settings");
++        settings.validate();
++        return settings;
++    }
++
++    private static RekeyException invalid(String detail) {
++        return new RekeyException(RekeyException.Kind.INVALID_SETTINGS, detail);
++    }
++
++    @Override
++    public boolean equals(Object o) {
++        if (this == o)
++            return true;
++        if (!(o instanceof RekeySettings))
++            return false;
++        RekeySettings other = (RekeySettings) o;
++        return attempts == other.attempts && batchSize == other.batchSize
++                && inFlightLimit == other.inFlightLimit && perShardLimit == other.perShardLimit
++                && Objects.equals(retryDelay, other.retryDelay);
++    }
++
++    @Override
++    public int hashCode() {
++        return Objects.hash(attempts, retryDelay, batchSize, inFlightLimit, perShardLimit);
++    }
++
++    @Override
++    public String toString() {
++        return "RekeySettings{attempts=" + attempts + ", retryDelay=" + retryDelay
++                + ", batchSize=" + batchSize + ", inFlightLimit=" + inFlightLimit
++                + ", perShardLimit=" + perShardLimit + '}';
++    }
++}
+diff --git a/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/ShardReport.java b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/ShardReport.java
+new file mode 100644
+index 000000000..a899fb472
+--- /dev/null
++++ b/dcm4che-soundex/src/main/java/org/dcm4che3/soundex/ShardReport.java
+@@ -0,0 +1,104 @@
++/* ***** BEGIN LICENSE BLOCK *****
++ * Version: MPL 1.1/GPL 2.0/LGPL 2.1
++ *
++ * The contents of this file are subject to the Mozilla Public License Version
++ * 1.1 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ * http://www.mozilla.org/MPL/
++ *
++ * Software distributed under the License is distributed on an "AS IS" basis,
++ * WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
++ * for the specific language governing rights and limitations under the
++ * License.
++ *
++ * The Original Code is part of dcm4che, an implementation of DICOM(TM) in
++ * Java(TM), hosted at https://github.com/dcm4che.
++ *
++ * The Initial Developer of the Original Code is
++ * Agfa Healthcare.
++ * Portions created by the Initial Developer are Copyright (C) 2025
++ * the Initial Developer. All Rights Reserved.
++ *
++ * Contributor(s):
++ * See @authors listed below
++ *
++ * Alternatively, the contents of this file may be used under the terms of
++ * either the GNU General Public License Version 2 or later (the "GPL"), or
++ * the GNU Lesser General Public License Version 2.1 or later (the "LGPL"),
++ * in which case the provisions of the GPL or the LGPL are applicable instead
++ * of those above. If you wish to allow use of your version of this file only
++ * under the terms of either the GPL or the LGPL, and not to allow others to
++ * use your version of this file under the terms of the MPL, indicate your
++ * decision by deleting the provisions above and replace them with the notice
++ * and other provisions required by the GPL or the LGPL. If you do not delete
++ * the provisions above, a recipient may use your version of this file under
++ * the terms of any one of the MPL, the GPL or the LGPL.
++ *
++ * ***** END LICENSE BLOCK ***** */
++
++
++package org.dcm4che3.soundex;
++
++/**
++ * Per-shard summary of a {@link FuzzyRekeyJob}.
++ *
++ * @author dcm4che contributors
++ * @since 5.35
++ */
++public final class ShardReport {
++
++    private final String shard;
++    private final int rekeyed;
++    private final int givenUp;
++    private final int excluded;
++    private final int open;
++    private final boolean frozen;
++    private final boolean quarantined;
++
++    ShardReport(String shard, int rekeyed, int givenUp, int excluded, int open, boolean frozen,
++            boolean quarantined) {
++        this.shard = shard;
++        this.rekeyed = rekeyed;
++        this.givenUp = givenUp;
++        this.excluded = excluded;
++        this.open = open;
++        this.frozen = frozen;
++        this.quarantined = quarantined;
++    }
++
++    public String shard() {
++        return shard;
++    }
++
++    public int rekeyed() {
++        return rekeyed;
++    }
++
++    public int givenUp() {
++        return givenUp;
++    }
++
++    public int excluded() {
++        return excluded;
++    }
++
++    public int open() {
++        return open;
++    }
++
++    public boolean frozen() {
++        return frozen;
++    }
++
++    public boolean quarantined() {
++        return quarantined;
++    }
++
++    /** e.g. {@code shard-a: 3 rekeyed, 1 given up, 0 excluded, 2 open, quarantined} */
++    @Override
++    public String toString() {
++        return shard + ": " + rekeyed + " rekeyed, " + givenUp + " given up, " + excluded
++                + " excluded, " + open + " open" + (frozen ? ", frozen" : "")
++                + (quarantined ? ", quarantined" : "");
++    }
++}

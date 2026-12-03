@@ -1,0 +1,1027 @@
+diff --git a/libs/remote_storage/src/apportion/conduit.rs b/libs/remote_storage/src/apportion/conduit.rs
+new file mode 100644
+index 0000000..adad43f
+--- /dev/null
++++ b/libs/remote_storage/src/apportion/conduit.rs
+@@ -0,0 +1,127 @@
++//! The conduit: one storage connection, and the budgets it hands out.
++
++use std::collections::BTreeSet;
++use std::fmt;
++
++/// A conduit could not be described.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum ConduitError {
++    /// The window length was zero, so no instant belongs to a window.
++    WindowLenZero,
++    /// The same tenant was registered twice.
++    DuplicateTenant(String),
++}
++
++impl fmt::Display for ConduitError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            ConduitError::WindowLenZero => write!(f, "window length is zero"),
++            ConduitError::DuplicateTenant(tenant) => {
++                write!(f, "tenant {tenant} is registered twice")
++            }
++        }
++    }
++}
++
++impl std::error::Error for ConduitError {}
++
++/// One storage connection shared by several tenants.
++///
++/// A conduit carries at most `window_bytes` of payload and begins at most `max_parcels`
++/// parcels in each window of `window_len` instants. The byte budget is split into one
++/// share for each registered tenant and one share that belongs to nobody: a tenant's
++/// floor is `window_bytes / (tenants + 1)`, and everything the floors do not reserve is
++/// a free pool that any tenant may draw on once its own floor is gone.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Conduit {
++    window_len: u64,
++    window_bytes: u64,
++    max_parcels: u32,
++    max_attempts: u32,
++    cooloff: u64,
++    tenants: Vec<String>,
++}
++
++impl Conduit {
++    /// Describe a conduit.
++    pub fn new(
++        window_len: u64,
++        window_bytes: u64,
++        max_parcels: u32,
++        max_attempts: u32,
++        cooloff: u64,
++        tenants: Vec<String>,
++    ) -> Result<Conduit, ConduitError> {
++        if window_len == 0 {
++            return Err(ConduitError::WindowLenZero);
++        }
++        let mut seen: BTreeSet<&str> = BTreeSet::new();
++        for tenant in &tenants {
++            if !seen.insert(tenant.as_str()) {
++                return Err(ConduitError::DuplicateTenant(tenant.clone()));
++            }
++        }
++        Ok(Conduit {
++            window_len,
++            window_bytes,
++            max_parcels,
++            max_attempts,
++            cooloff,
++            tenants,
++        })
++    }
++
++    /// Length of one window, in instants.
++    pub fn window_len(&self) -> u64 {
++        self.window_len
++    }
++
++    /// Payload bytes the conduit carries in one window.
++    pub fn window_bytes(&self) -> u64 {
++        self.window_bytes
++    }
++
++    /// Parcels the conduit begins in one window.
++    pub fn max_parcels(&self) -> u32 {
++        self.max_parcels
++    }
++
++    /// Attempts a stint may use.
++    pub fn max_attempts(&self) -> u32 {
++        self.max_attempts
++    }
++
++    /// Instants between an unproductive outturn and the next attempt.
++    pub fn cooloff(&self) -> u64 {
++        self.cooloff
++    }
++
++    /// The registered tenants, in registration order.
++    pub fn tenants(&self) -> Vec<String> {
++        self.tenants.clone()
++    }
++
++    /// Whether a tenant is registered on this conduit.
++    pub fn has_tenant(&self, tenant: &str) -> bool {
++        self.tenants.iter().any(|known| known == tenant)
++    }
++
++    /// Bytes reserved for each registered tenant in every window.
++    pub fn floor_bytes(&self) -> u64 {
++        if self.tenants.is_empty() {
++            return 0;
++        }
++        self.window_bytes / (self.tenants.len() as u64 + 1)
++    }
++
++    /// Bytes in every window that no tenant has a reservation on.
++    pub fn free_bytes(&self) -> u64 {
++        let reserved = self.floor_bytes().saturating_mul(self.tenants.len() as u64);
++        self.window_bytes.saturating_sub(reserved)
++    }
++
++    /// The window an instant falls in.
++    pub fn window_of(&self, now: u64) -> u64 {
++        now / self.window_len
++    }
++}
+diff --git a/libs/remote_storage/src/apportion/mod.rs b/libs/remote_storage/src/apportion/mod.rs
+new file mode 100644
+index 0000000..64707ea
+--- /dev/null
++++ b/libs/remote_storage/src/apportion/mod.rs
+@@ -0,0 +1,361 @@
++//! A transfer ledger for one storage connection.
++//!
++//! Several tenants share one connection to the object store. The ledger decides which of
++//! the transfers waiting on that connection may begin at a given instant, divides the
++//! connection's budget for the window so that no tenant can take the whole of it, keeps
++//! count of the attempts a transfer has had, and can be written down and picked back up
++//! so that a restart does not lose that count.
++//!
++//! The ledger makes no requests itself and reads no clock: the caller hands it the
++//! current instant, begins the transfers it hands back, and reports how each one turned
++//! out.
++
++mod conduit;
++mod parcel;
++mod snapshot;
++
++use std::collections::BTreeMap;
++use std::fmt;
++
++pub use conduit::{Conduit, ConduitError};
++pub use parcel::{Outturn, Parcel, ParcelView, Stage};
++
++use snapshot::{EntryRecord, LedgerRecord, SpendRecord};
++
++/// The ledger refused a call.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum LedgerError {
++    /// The parcel names a tenant the conduit does not carry.
++    UnknownTenant(String),
++    /// A parcel with this identifier is already open.
++    DuplicateParcel(String),
++    /// The ledger holds no parcel with this identifier.
++    UnknownParcel(String),
++    /// The parcel has no attempt in progress to settle.
++    NotInFlight(String),
++    /// The record was not one this ledger wrote.
++    Damaged,
++}
++
++impl fmt::Display for LedgerError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            LedgerError::UnknownTenant(tenant) => write!(f, "tenant {tenant} is not registered"),
++            LedgerError::DuplicateParcel(id) => write!(f, "parcel {id} is already open"),
++            LedgerError::UnknownParcel(id) => write!(f, "no parcel {id}"),
++            LedgerError::NotInFlight(id) => write!(f, "parcel {id} has no attempt in progress"),
++            LedgerError::Damaged => write!(f, "the record is damaged"),
++        }
++    }
++}
++
++impl std::error::Error for LedgerError {}
++
++/// One parcel as the ledger holds it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Entry {
++    parcel: Parcel,
++    stage: Stage,
++    attempts_used: u32,
++    eligible_from: u64,
++}
++
++/// What a window has been spent on so far.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Spend {
++    window: u64,
++    begun: u32,
++    free_spent: u64,
++    floor_spent: BTreeMap<String, u64>,
++}
++
++impl Spend {
++    fn fresh(window: u64) -> Spend {
++        Spend {
++            window,
++            begun: 0,
++            free_spent: 0,
++            floor_spent: BTreeMap::new(),
++        }
++    }
++}
++
++/// The transfers waiting on one conduit, and what the conduit has spent.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Ledger {
++    conduit: Conduit,
++    order: Vec<String>,
++    entries: BTreeMap<String, Entry>,
++    spend: Spend,
++}
++
++impl Ledger {
++    /// Start an empty ledger on a conduit.
++    pub fn open(conduit: Conduit) -> Ledger {
++        Ledger {
++            conduit,
++            order: Vec::new(),
++            entries: BTreeMap::new(),
++            spend: Spend::fresh(0),
++        }
++    }
++
++    /// The conduit this ledger runs on.
++    pub fn conduit(&self) -> &Conduit {
++        &self.conduit
++    }
++
++    /// Take a parcel on.
++    ///
++    /// A parcel whose identifier the ledger has finished with is taken on again, with a
++    /// full stint and the payload named here.
++    pub fn enrol(&mut self, parcel: Parcel, now: u64) -> Result<(), LedgerError> {
++        if !self.conduit.has_tenant(parcel.tenant()) {
++            return Err(LedgerError::UnknownTenant(parcel.tenant().to_string()));
++        }
++        let id = parcel.id().to_string();
++        if let Some(existing) = self.entries.get(&id) {
++            if existing.stage.is_open() {
++                return Err(LedgerError::DuplicateParcel(id));
++            }
++        } else {
++            self.order.push(id.clone());
++        }
++        self.entries.insert(
++            id,
++            Entry {
++                parcel,
++                stage: Stage::Pending,
++                attempts_used: 0,
++                eligible_from: now,
++            },
++        );
++        Ok(())
++    }
++
++    /// Begin every parcel that may be begun as at this instant, in the order the parcels
++    /// were first taken on, and hand back their identifiers.
++    pub fn due(&mut self, now: u64) -> Vec<String> {
++        self.roll(now);
++        let mut begun = Vec::new();
++        for id in self.order.clone() {
++            let Some(entry) = self.entries.get(&id) else {
++                continue;
++            };
++            if entry.stage != Stage::Pending {
++                continue;
++            }
++            if entry.eligible_from > now {
++                continue;
++            }
++            let tenant = entry.parcel.tenant().to_string();
++            let needed = entry.parcel.bytes();
++            let floor_left = self.floor_left(&tenant, now);
++            let free_left = self.free_left(now);
++            if floor_left.saturating_add(free_left) < needed {
++                continue;
++            }
++            if self.spend.begun >= self.conduit.max_parcels() {
++                continue;
++            }
++
++            let from_floor = floor_left.min(needed);
++            if from_floor > 0 {
++                *self.spend.floor_spent.entry(tenant).or_insert(0) += from_floor;
++            }
++            self.spend.free_spent += needed - from_floor;
++            self.spend.begun += 1;
++
++            if let Some(entry) = self.entries.get_mut(&id) {
++                entry.stage = Stage::InFlight;
++                entry.attempts_used += 1;
++            }
++            begun.push(id);
++        }
++        begun
++    }
++
++    /// Report how the attempt in progress on a parcel turned out.
++    pub fn settle(&mut self, id: &str, outturn: Outturn, now: u64) -> Result<(), LedgerError> {
++        let max_attempts = self.conduit.max_attempts();
++        let cooloff = self.conduit.cooloff();
++        let entry = self
++            .entries
++            .get_mut(id)
++            .ok_or_else(|| LedgerError::UnknownParcel(id.to_string()))?;
++        if entry.stage != Stage::InFlight {
++            return Err(LedgerError::NotInFlight(id.to_string()));
++        }
++        match outturn {
++            Outturn::Carried => {
++                entry.stage = Stage::Carried;
++                entry.attempts_used = 0;
++            }
++            Outturn::Absorbed => {
++                entry.stage = Stage::Absorbed;
++                entry.attempts_used = 0;
++            }
++            Outturn::Balked => {
++                if entry.attempts_used >= max_attempts {
++                    entry.stage = Stage::Abandoned;
++                } else {
++                    entry.stage = Stage::Pending;
++                    entry.eligible_from = now.saturating_add(cooloff);
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// What the ledger holds about one parcel.
++    pub fn view(&self, id: &str) -> Option<ParcelView> {
++        self.entries.get(id).map(|entry| ParcelView {
++            id: entry.parcel.id().to_string(),
++            tenant: entry.parcel.tenant().to_string(),
++            key: entry.parcel.key().clone(),
++            bytes: entry.parcel.bytes(),
++            stage: entry.stage,
++            attempts_used: entry.attempts_used,
++            eligible_from: entry.eligible_from,
++        })
++    }
++
++    /// The identifiers the ledger holds, in the order the parcels were first taken on.
++    pub fn ids(&self) -> Vec<String> {
++        self.order.clone()
++    }
++
++    /// Attempts the parcel's stint still has.
++    pub fn attempts_left(&self, id: &str) -> u32 {
++        match self.entries.get(id) {
++            Some(entry) => self
++                .conduit
++                .max_attempts()
++                .saturating_sub(entry.attempts_used),
++            None => 0,
++        }
++    }
++
++    /// Bytes of a tenant's floor that the window of this instant has left.
++    pub fn floor_left(&self, tenant: &str, now: u64) -> u64 {
++        if !self.conduit.has_tenant(tenant) {
++            return 0;
++        }
++        let floor = self.conduit.floor_bytes();
++        if self.conduit.window_of(now) != self.spend.window {
++            return floor;
++        }
++        let spent = self.spend.floor_spent.get(tenant).copied().unwrap_or(0);
++        floor.saturating_sub(spent)
++    }
++
++    /// Bytes of the free pool that the window of this instant has left.
++    pub fn free_left(&self, now: u64) -> u64 {
++        let free = self.conduit.free_bytes();
++        if self.conduit.window_of(now) != self.spend.window {
++            return free;
++        }
++        free.saturating_sub(self.spend.free_spent)
++    }
++
++    /// Parcels begun in the window of this instant.
++    pub fn begun_in_window(&self, now: u64) -> u32 {
++        if self.conduit.window_of(now) != self.spend.window {
++            return 0;
++        }
++        self.spend.begun
++    }
++
++    /// Write the ledger down.
++    pub fn write(&self) -> Vec<u8> {
++        let entries = self
++            .order
++            .iter()
++            .filter_map(|id| self.entries.get(id))
++            .map(|entry| EntryRecord {
++                id: entry.parcel.id().to_string(),
++                tenant: entry.parcel.tenant().to_string(),
++                key: entry.parcel.key().clone(),
++                bytes: entry.parcel.bytes(),
++                stage: entry.stage,
++                attempts_used: entry.attempts_used,
++                eligible_from: entry.eligible_from,
++            })
++            .collect();
++        snapshot::write_record(&LedgerRecord {
++            spend: SpendRecord {
++                window: self.spend.window,
++                begun: self.spend.begun,
++                free_spent: self.spend.free_spent,
++                floor_spent: self.spend.floor_spent.clone(),
++            },
++            entries,
++        })
++    }
++
++    /// Pick a written-down ledger back up on a conduit, as at this instant.
++    pub fn read(bytes: &[u8], conduit: &Conduit, now: u64) -> Result<Ledger, LedgerError> {
++        let record = snapshot::read_record(bytes).map_err(|_| LedgerError::Damaged)?;
++
++        let mut order = Vec::with_capacity(record.entries.len());
++        let mut entries = BTreeMap::new();
++        for held in record.entries {
++            let mut stage = held.stage;
++            let mut eligible_from = held.eligible_from;
++
++            if stage == Stage::InFlight {
++                stage = Stage::Pending;
++                eligible_from = now;
++            }
++
++            if stage.is_open() && !conduit.has_tenant(&held.tenant) {
++                stage = Stage::Abandoned;
++            }
++
++            if stage.is_open() && held.attempts_used >= conduit.max_attempts() {
++                stage = Stage::Abandoned;
++            }
++
++            let id = held.id.clone();
++            if entries.contains_key(&id) {
++                return Err(LedgerError::Damaged);
++            }
++            order.push(id.clone());
++            entries.insert(
++                id,
++                Entry {
++                    parcel: Parcel::new(&held.id, &held.tenant, held.key, held.bytes),
++                    stage,
++                    attempts_used: held.attempts_used,
++                    eligible_from,
++                },
++            );
++        }
++
++        let spend = if conduit.window_of(now) == record.spend.window {
++            Spend {
++                window: record.spend.window,
++                begun: record.spend.begun,
++                free_spent: record.spend.free_spent,
++                floor_spent: record.spend.floor_spent,
++            }
++        } else {
++            Spend::fresh(conduit.window_of(now))
++        };
++
++        Ok(Ledger {
++            conduit: conduit.clone(),
++            order,
++            entries,
++            spend,
++        })
++    }
++
++    /// Move the accounting on when the instant falls in a later window.
++    fn roll(&mut self, now: u64) {
++        let window = self.conduit.window_of(now);
++        if window != self.spend.window {
++            self.spend = Spend::fresh(window);
++        }
++    }
++}
+diff --git a/libs/remote_storage/src/apportion/parcel.rs b/libs/remote_storage/src/apportion/parcel.rs
+new file mode 100644
+index 0000000..f3d4f7b
+--- /dev/null
++++ b/libs/remote_storage/src/apportion/parcel.rs
+@@ -0,0 +1,183 @@
++//! Parcels, the stages they pass through and the outturn of an attempt.
++
++use std::fmt;
++
++use crate::RemotePath;
++
++/// Where a parcel stands.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Stage {
++    /// Waiting for an attempt.
++    Pending,
++    /// An attempt is in progress.
++    InFlight,
++    /// The payload reached the storage.
++    Carried,
++    /// The storage already held the payload.
++    Absorbed,
++    /// The ledger stopped trying.
++    Abandoned,
++}
++
++impl Stage {
++    /// The wire name of this stage.
++    pub fn as_str(&self) -> &'static str {
++        match self {
++            Stage::Pending => "pending",
++            Stage::InFlight => "in-flight",
++            Stage::Carried => "carried",
++            Stage::Absorbed => "absorbed",
++            Stage::Abandoned => "abandoned",
++        }
++    }
++
++    /// Whether the parcel still awaits, or is having, an attempt.
++    pub fn is_open(&self) -> bool {
++        matches!(self, Stage::Pending | Stage::InFlight)
++    }
++
++    /// Whether the ledger has finished with the parcel.
++    pub fn is_closed(&self) -> bool {
++        !self.is_open()
++    }
++}
++
++impl fmt::Display for Stage {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(self.as_str())
++    }
++}
++
++/// How an attempt turned out.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum Outturn {
++    /// The payload was written to the storage.
++    Carried,
++    /// The storage already held the payload and the attempt was not needed.
++    Absorbed,
++    /// The attempt did not deliver the payload.
++    Balked,
++}
++
++impl Outturn {
++    /// The wire name of this outturn.
++    pub fn as_str(&self) -> &'static str {
++        match self {
++            Outturn::Carried => "carried",
++            Outturn::Absorbed => "absorbed",
++            Outturn::Balked => "balked",
++        }
++    }
++
++    /// Whether the outturn finished the work the parcel was enrolled for.
++    pub fn is_productive(&self) -> bool {
++        matches!(self, Outturn::Carried | Outturn::Absorbed)
++    }
++}
++
++impl fmt::Display for Outturn {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(self.as_str())
++    }
++}
++
++/// One transfer waiting to be made: a payload of a known size, bound for a known key,
++/// on behalf of a known tenant.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Parcel {
++    id: String,
++    tenant: String,
++    key: RemotePath,
++    bytes: u64,
++}
++
++impl Parcel {
++    /// Describe a parcel.
++    pub fn new(id: &str, tenant: &str, key: RemotePath, bytes: u64) -> Parcel {
++        Parcel {
++            id: id.to_string(),
++            tenant: tenant.to_string(),
++            key,
++            bytes,
++        }
++    }
++
++    /// The identifier the ledger knows this parcel by.
++    pub fn id(&self) -> &str {
++        &self.id
++    }
++
++    /// The tenant the parcel is carried for.
++    pub fn tenant(&self) -> &str {
++        &self.tenant
++    }
++
++    /// The key the payload is bound for.
++    pub fn key(&self) -> &RemotePath {
++        &self.key
++    }
++
++    /// The size of the payload.
++    pub fn bytes(&self) -> u64 {
++        self.bytes
++    }
++}
++
++/// What the ledger holds about one parcel.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ParcelView {
++    pub(super) id: String,
++    pub(super) tenant: String,
++    pub(super) key: RemotePath,
++    pub(super) bytes: u64,
++    pub(super) stage: Stage,
++    pub(super) attempts_used: u32,
++    pub(super) eligible_from: u64,
++}
++
++impl ParcelView {
++    /// The identifier the ledger knows this parcel by.
++    pub fn id(&self) -> &str {
++        &self.id
++    }
++
++    /// The tenant the parcel is carried for.
++    pub fn tenant(&self) -> &str {
++        &self.tenant
++    }
++
++    /// The key the payload is bound for.
++    pub fn key(&self) -> &RemotePath {
++        &self.key
++    }
++
++    /// The size of the payload.
++    pub fn bytes(&self) -> u64 {
++        self.bytes
++    }
++
++    /// Where the parcel stands.
++    pub fn stage(&self) -> Stage {
++        self.stage
++    }
++
++    /// Whether the parcel still awaits, or is having, an attempt.
++    pub fn is_open(&self) -> bool {
++        self.stage.is_open()
++    }
++
++    /// Whether the ledger has finished with the parcel.
++    pub fn is_closed(&self) -> bool {
++        self.stage.is_closed()
++    }
++
++    /// Attempts the stint in progress has used.
++    pub fn attempts_used(&self) -> u32 {
++        self.attempts_used
++    }
++
++    /// The first instant at which the parcel may be begun.
++    pub fn eligible_from(&self) -> u64 {
++        self.eligible_from
++    }
++}
+diff --git a/libs/remote_storage/src/apportion/snapshot.rs b/libs/remote_storage/src/apportion/snapshot.rs
+new file mode 100644
+index 0000000..67a40b9
+--- /dev/null
++++ b/libs/remote_storage/src/apportion/snapshot.rs
+@@ -0,0 +1,250 @@
++//! Writing a ledger down, and picking it back up.
++//!
++//! The record is an opaque byte string: nothing outside this module may depend on its
++//! shape, and a record that this module did not write is refused rather than guessed at.
++
++use std::collections::BTreeMap;
++
++use crate::RemotePath;
++
++use super::parcel::Stage;
++
++/// Leading bytes every record carries.
++const MARK: &[u8] = b"NEON-ALLOTMENT";
++
++/// The shape of the record this module writes.
++const REVISION: u8 = 1;
++
++/// A ledger could not be picked up from a record.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct DamagedRecord;
++
++/// The accounting of one window, as written down.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(super) struct SpendRecord {
++    pub(super) window: u64,
++    pub(super) begun: u32,
++    pub(super) free_spent: u64,
++    pub(super) floor_spent: BTreeMap<String, u64>,
++}
++
++/// One parcel, as written down.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct EntryRecord {
++    pub(super) id: String,
++    pub(super) tenant: String,
++    pub(super) key: RemotePath,
++    pub(super) bytes: u64,
++    pub(super) stage: Stage,
++    pub(super) attempts_used: u32,
++    pub(super) eligible_from: u64,
++}
++
++/// A whole ledger, as written down.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct LedgerRecord {
++    pub(super) spend: SpendRecord,
++    pub(super) entries: Vec<EntryRecord>,
++}
++
++fn stage_code(stage: Stage) -> u8 {
++    match stage {
++        Stage::Pending => 0,
++        Stage::InFlight => 1,
++        Stage::Carried => 2,
++        Stage::Absorbed => 3,
++        Stage::Abandoned => 4,
++    }
++}
++
++fn stage_of(code: u8) -> Option<Stage> {
++    match code {
++        0 => Some(Stage::Pending),
++        1 => Some(Stage::InFlight),
++        2 => Some(Stage::Carried),
++        3 => Some(Stage::Absorbed),
++        4 => Some(Stage::Abandoned),
++        _ => None,
++    }
++}
++
++/// A plain CRC-32 (the IEEE polynomial, reflected), computed without a lookup table so
++/// that a record written by one build is read back by another.
++fn checksum(bytes: &[u8]) -> u32 {
++    let mut crc: u32 = 0xFFFF_FFFF;
++    for byte in bytes {
++        crc ^= *byte as u32;
++        for _ in 0..8 {
++            let carry = crc & 1;
++            crc >>= 1;
++            if carry != 0 {
++                crc ^= 0xEDB8_8320;
++            }
++        }
++    }
++    !crc
++}
++
++fn put_u32(out: &mut Vec<u8>, value: u32) {
++    out.extend_from_slice(&value.to_le_bytes());
++}
++
++fn put_u64(out: &mut Vec<u8>, value: u64) {
++    out.extend_from_slice(&value.to_le_bytes());
++}
++
++fn put_text(out: &mut Vec<u8>, text: &str) {
++    put_u32(out, text.len() as u32);
++    out.extend_from_slice(text.as_bytes());
++}
++
++/// Reads a record from front to back, refusing anything it does not recognise.
++struct Reader<'a> {
++    bytes: &'a [u8],
++    at: usize,
++}
++
++impl<'a> Reader<'a> {
++    fn new(bytes: &'a [u8]) -> Reader<'a> {
++        Reader { bytes, at: 0 }
++    }
++
++    fn take(&mut self, count: usize) -> Result<&'a [u8], DamagedRecord> {
++        let end = self.at.checked_add(count).ok_or(DamagedRecord)?;
++        if end > self.bytes.len() {
++            return Err(DamagedRecord);
++        }
++        let slice = &self.bytes[self.at..end];
++        self.at = end;
++        Ok(slice)
++    }
++
++    fn byte(&mut self) -> Result<u8, DamagedRecord> {
++        Ok(self.take(1)?[0])
++    }
++
++    fn u32(&mut self) -> Result<u32, DamagedRecord> {
++        let slice = self.take(4)?;
++        let mut buf = [0u8; 4];
++        buf.copy_from_slice(slice);
++        Ok(u32::from_le_bytes(buf))
++    }
++
++    fn u64(&mut self) -> Result<u64, DamagedRecord> {
++        let slice = self.take(8)?;
++        let mut buf = [0u8; 8];
++        buf.copy_from_slice(slice);
++        Ok(u64::from_le_bytes(buf))
++    }
++
++    fn text(&mut self) -> Result<String, DamagedRecord> {
++        let len = self.u32()? as usize;
++        let slice = self.take(len)?;
++        String::from_utf8(slice.to_vec()).map_err(|_| DamagedRecord)
++    }
++
++    fn done(&self) -> bool {
++        self.at == self.bytes.len()
++    }
++}
++
++/// Write a ledger down.
++pub(super) fn write_record(record: &LedgerRecord) -> Vec<u8> {
++    let mut out = Vec::new();
++    out.extend_from_slice(MARK);
++    out.push(REVISION);
++
++    put_u64(&mut out, record.spend.window);
++    put_u32(&mut out, record.spend.begun);
++    put_u64(&mut out, record.spend.free_spent);
++    put_u32(&mut out, record.spend.floor_spent.len() as u32);
++    for (tenant, spent) in &record.spend.floor_spent {
++        put_text(&mut out, tenant);
++        put_u64(&mut out, *spent);
++    }
++
++    put_u32(&mut out, record.entries.len() as u32);
++    for entry in &record.entries {
++        put_text(&mut out, &entry.id);
++        put_text(&mut out, &entry.tenant);
++        put_text(&mut out, entry.key.get_path().as_str());
++        put_u64(&mut out, entry.bytes);
++        out.push(stage_code(entry.stage));
++        put_u32(&mut out, entry.attempts_used);
++        put_u64(&mut out, entry.eligible_from);
++    }
++
++    let sum = checksum(&out);
++    put_u32(&mut out, sum);
++    out
++}
++
++/// Pick a ledger back up, or refuse the record.
++pub(super) fn read_record(bytes: &[u8]) -> Result<LedgerRecord, DamagedRecord> {
++    if bytes.len() < MARK.len() + 1 + 4 {
++        return Err(DamagedRecord);
++    }
++    let split = bytes.len() - 4;
++    let (body, tail) = bytes.split_at(split);
++    let mut sum_buf = [0u8; 4];
++    sum_buf.copy_from_slice(tail);
++    if u32::from_le_bytes(sum_buf) != checksum(body) {
++        return Err(DamagedRecord);
++    }
++
++    let mut reader = Reader::new(body);
++    if reader.take(MARK.len())? != MARK {
++        return Err(DamagedRecord);
++    }
++    if reader.byte()? != REVISION {
++        return Err(DamagedRecord);
++    }
++
++    let window = reader.u64()?;
++    let begun = reader.u32()?;
++    let free_spent = reader.u64()?;
++    let floors = reader.u32()? as usize;
++    let mut floor_spent = BTreeMap::new();
++    for _ in 0..floors {
++        let tenant = reader.text()?;
++        let spent = reader.u64()?;
++        if floor_spent.insert(tenant, spent).is_some() {
++            return Err(DamagedRecord);
++        }
++    }
++
++    let count = reader.u32()? as usize;
++    let mut entries = Vec::with_capacity(count.min(1024));
++    for _ in 0..count {
++        let id = reader.text()?;
++        let tenant = reader.text()?;
++        let key = RemotePath::from_string(&reader.text()?).map_err(|_| DamagedRecord)?;
++        let bytes = reader.u64()?;
++        let stage = stage_of(reader.byte()?).ok_or(DamagedRecord)?;
++        let attempts_used = reader.u32()?;
++        let eligible_from = reader.u64()?;
++        entries.push(EntryRecord {
++            id,
++            tenant,
++            key,
++            bytes,
++            stage,
++            attempts_used,
++            eligible_from,
++        });
++    }
++
++    if !reader.done() {
++        return Err(DamagedRecord);
++    }
++
++    Ok(LedgerRecord {
++        spend: SpendRecord {
++            window,
++            begun,
++            free_spent,
++            floor_spent,
++        },
++        entries,
++    })
++}
+diff --git a/libs/remote_storage/src/config.rs b/libs/remote_storage/src/config.rs
+index 973a45f..da45ed7 100644
+--- a/libs/remote_storage/src/config.rs
++++ b/libs/remote_storage/src/config.rs
+@@ -7,8 +7,10 @@
+ use camino::Utf8PathBuf;
+ use serde::{Deserialize, Serialize};
+ 
++use crate::apportion::{Conduit, ConduitError};
+ use crate::{
+-    DEFAULT_MAX_KEYS_PER_LIST_RESPONSE, DEFAULT_REMOTE_STORAGE_AZURE_CONCURRENCY_LIMIT,
++    DEFAULT_CONDUIT_ATTEMPTS, DEFAULT_MAX_KEYS_PER_LIST_RESPONSE,
++    DEFAULT_REMOTE_STORAGE_AZURE_CONCURRENCY_LIMIT,
+     DEFAULT_REMOTE_STORAGE_LOCALFS_CONCURRENCY_LIMIT, DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT,
+ };
+ 
+@@ -56,6 +58,30 @@ pub fn concurrency_limit(&self) -> usize {
+             RemoteStorageKind::AzureContainer(c) => c.concurrency_limit.into(),
+         }
+     }
++
++    /// Describe a transfer conduit for this connection.
++    ///
++    /// The caller chooses the window and the payload budget in it; the parcels a window
++    /// may begin follow the connection's concurrency limit, the stint follows
++    /// [`DEFAULT_CONDUIT_ATTEMPTS`], and the cooloff follows the connection's small
++    /// request timeout, in milliseconds.
++    pub fn conduit(
++        &self,
++        window_len: u64,
++        window_bytes: u64,
++        tenants: Vec<String>,
++    ) -> Result<Conduit, ConduitError> {
++        let max_parcels = u32::try_from(self.concurrency_limit()).unwrap_or(u32::MAX);
++        let cooloff = u64::try_from(self.small_timeout.as_millis()).unwrap_or(u64::MAX);
++        Conduit::new(
++            window_len,
++            window_bytes,
++            max_parcels,
++            DEFAULT_CONDUIT_ATTEMPTS,
++            cooloff,
++            tenants,
++        )
++    }
+ }
+ 
+ fn default_timeout() -> Duration {
+diff --git a/libs/remote_storage/src/lib.rs b/libs/remote_storage/src/lib.rs
+index 1424552..842b01b 100644
+--- a/libs/remote_storage/src/lib.rs
++++ b/libs/remote_storage/src/lib.rs
+@@ -9,6 +9,7 @@
+ #![deny(unsafe_code)]
+ #![deny(clippy::undocumented_unsafe_blocks)]
+ 
++mod apportion;
+ mod azure_blob;
+ mod config;
+ mod error;
+@@ -48,6 +49,9 @@
+ pub use self::local_fs::LocalFs;
+ pub use self::s3_bucket::S3Bucket;
+ pub use self::simulate_failures::UnreliableWrapper;
++pub use crate::apportion::{
++    Conduit, ConduitError, Ledger, LedgerError, Outturn, Parcel, ParcelView, Stage,
++};
+ pub use crate::config::{AzureConfig, GCSConfig, RemoteStorageConfig, RemoteStorageKind, S3Config};
+ 
+ /// Default concurrency limit for S3 operations
+@@ -73,6 +77,12 @@
+ /// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html#API_ListObjectsV2_RequestSyntax>
+ pub const DEFAULT_MAX_KEYS_PER_LIST_RESPONSE: Option<i32> = None;
+ 
++/// Attempts a transfer ledger allows one stint by default.
++///
++/// A transfer that balks this many times in a row is given up on rather than retried for
++/// ever; a productive outturn starts the count again.
++pub const DEFAULT_CONDUIT_ATTEMPTS: u32 = 3;
++
+ /// As defined in S3 docs
+ ///
+ /// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html>

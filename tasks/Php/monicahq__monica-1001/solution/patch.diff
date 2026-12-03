@@ -1,0 +1,1559 @@
+diff --git a/app/Domains/Contact/ManageContact/Consolidation/Handover.php b/app/Domains/Contact/ManageContact/Consolidation/Handover.php
+new file mode 100644
+index 00000000..4eec1fa5
+--- /dev/null
++++ b/app/Domains/Contact/ManageContact/Consolidation/Handover.php
+@@ -0,0 +1,602 @@
++<?php
++
++namespace App\Domains\Contact\ManageContact\Consolidation;
++
++use App\Models\Contact;
++use App\Models\ContactImportantDate;
++use Carbon\Carbon;
++use Illuminate\Database\Query\Builder;
++use Illuminate\Support\Collection;
++use Illuminate\Support\Facades\DB;
++
++/**
++ * Hands everything a duplicate contact owns or takes part in over to the
++ * surviving contact, then deletes the duplicate. Every write goes through the
++ * journal so the merge can be reverted.
++ */
++class Handover
++{
++    /**
++     * Fields of the survivor that are filled from the duplicate when empty.
++     */
++    private const FILLABLE_FIELDS = [
++        'first_name',
++        'middle_name',
++        'last_name',
++        'nickname',
++        'maiden_name',
++        'prefix',
++        'suffix',
++        'gender_id',
++        'pronoun_id',
++        'religion_id',
++        'template_id',
++        'file_id',
++    ];
++
++    /**
++     * Tables whose rows simply belong to one contact.
++     */
++    private const OWNED_TABLES = [
++        'notes',
++        'calls',
++        'pets',
++        'goals',
++        'quick_facts',
++        'mood_tracking_events',
++        'contact_feed_items',
++        'gifts',
++    ];
++
++    /**
++     * Pivot tables where a contact takes part in something, and the column
++     * that identifies that something.
++     */
++    private const MEMBERSHIP_TABLES = [
++        'contact_label' => 'label_id',
++        'contact_group' => 'group_id',
++        'contact_post' => 'post_id',
++        'life_event_participants' => 'life_event_id',
++        'timeline_event_participants' => 'timeline_event_id',
++    ];
++
++    /**
++     * Types of important dates a contact can only have once.
++     */
++    private const SINGLE_DATE_TYPES = [
++        ContactImportantDate::TYPE_BIRTHDATE,
++        ContactImportantDate::TYPE_DECEASED_DATE,
++    ];
++
++    /**
++     * Columns that make two addresses the same place.
++     */
++    private const ADDRESS_FIELDS = [
++        'address_type_id',
++        'line_1',
++        'line_2',
++        'city',
++        'province',
++        'postal_code',
++        'country',
++    ];
++
++    /**
++     * Columns that make two reminders the same reminder.
++     */
++    private const REMINDER_FIELDS = [
++        'day',
++        'month',
++        'year',
++        'type',
++        'frequency_number',
++    ];
++
++    private string $now;
++
++    /** @var array<int,int> */
++    private array $touchedGroupIds = [];
++
++    public function __construct(
++        private Contact $survivor,
++        private Contact $duplicate,
++        private MergeJournal $journal,
++    ) {
++        $this->now = Carbon::now()->format('Y-m-d H:i:s');
++    }
++
++    public function run(): void
++    {
++        $this->fillFields();
++        $this->mergeVaultUsers();
++        $this->mergeRelationships();
++        $this->mergeMemberships();
++        $this->mergeAddresses();
++        $this->mergeReminders();
++        $this->mergeLoans('contact_loan');
++        $this->mergeLoans('contact_gift');
++        $this->mergeOwnedRecords();
++        $this->mergeContactInformation();
++        $this->mergeImportantDates();
++        $this->mergeTasks();
++        $this->mergeLifeMetrics();
++        $this->mergeFiles();
++        $this->mergeLifeEventPayments();
++        (new StoredCardMerge($this->survivor->refresh(), $this->duplicate))->run();
++        $this->deleteDuplicate();
++    }
++
++    /**
++     * @return array<int,int>
++     */
++    public function touchedGroupIds(): array
++    {
++        return array_values(array_unique($this->touchedGroupIds));
++    }
++
++    private function fillFields(): void
++    {
++        $this->survivor->refresh();
++        $changes = [];
++
++        foreach (self::FILLABLE_FIELDS as $field) {
++            if ($this->isBlank($this->survivor->{$field}) && ! $this->isBlank($this->duplicate->{$field})) {
++                $changes[$field] = $this->duplicate->{$field};
++            }
++        }
++
++        // where someone works only makes sense together with what they do there
++        if ($this->isBlank($this->survivor->company_id) && $this->isBlank($this->survivor->job_position)
++            && (! $this->isBlank($this->duplicate->company_id) || ! $this->isBlank($this->duplicate->job_position))) {
++            $changes['company_id'] = $this->duplicate->company_id;
++            $changes['job_position'] = $this->duplicate->job_position;
++        }
++
++        if (! $this->survivor->listed && $this->duplicate->listed) {
++            $changes['listed'] = true;
++        }
++
++        if ($changes !== []) {
++            $this->journal->update('contacts', $this->is('id', $this->survivor->id), $changes);
++        }
++    }
++
++    private function isBlank(mixed $value): bool
++    {
++        return $value === null || (is_string($value) && trim($value) === '');
++    }
++
++    /**
++     * @return \Closure(Builder):void
++     */
++    private function is(string $column, mixed $value): \Closure
++    {
++        return fn (Builder $query) => $query->where($column, $value);
++    }
++
++    /**
++     * Per-user state about a contact (views, favorite) and the contact a
++     * member is represented by in the vault.
++     */
++    private function mergeVaultUsers(): void
++    {
++        $rows = DB::table('contact_vault_user')
++            ->where('contact_id', $this->duplicate->id)
++            ->get();
++
++        foreach ($rows as $row) {
++            $sameUser = fn (string $contactId) => fn (Builder $query) => $query
++                ->where('contact_id', $contactId)
++                ->where('vault_id', $row->vault_id)
++                ->where('user_id', $row->user_id);
++
++            $existing = DB::table('contact_vault_user')->where($sameUser($this->survivor->id))->first();
++
++            if ($existing === null) {
++                $this->journal->update('contact_vault_user', $sameUser($this->duplicate->id), [
++                    'contact_id' => $this->survivor->id,
++                ]);
++
++                continue;
++            }
++
++            $this->journal->update('contact_vault_user', $sameUser($this->survivor->id), [
++                'number_of_views' => $existing->number_of_views + $row->number_of_views,
++                'is_favorite' => $existing->is_favorite || $row->is_favorite,
++            ]);
++            $this->journal->delete('contact_vault_user', $sameUser($this->duplicate->id));
++        }
++
++        $changed = $this->journal->update('user_vault', $this->is('contact_id', $this->duplicate->id), [
++            'contact_id' => $this->survivor->id,
++        ]);
++
++        if ($changed > 0) {
++            $this->journal->update('contacts', $this->is('id', $this->survivor->id), ['can_be_deleted' => false]);
++        }
++    }
++
++    /**
++     * A relationship is stored once, from one contact to the other. Both ends
++     * may point at the duplicate.
++     */
++    private function mergeRelationships(): void
++    {
++        $rows = DB::table('relationships')
++            ->where('contact_id', $this->duplicate->id)
++            ->orWhere('related_contact_id', $this->duplicate->id)
++            ->orderBy('id')
++            ->get();
++
++        foreach ($rows as $row) {
++            $from = $row->contact_id === $this->duplicate->id ? $this->survivor->id : $row->contact_id;
++            $to = $row->related_contact_id === $this->duplicate->id ? $this->survivor->id : $row->related_contact_id;
++
++            $alreadyThere = DB::table('relationships')
++                ->where('id', '!=', $row->id)
++                ->where('contact_id', $from)
++                ->where('related_contact_id', $to)
++                ->where('relationship_type_id', $row->relationship_type_id)
++                ->exists();
++
++            if ($from === $to || $alreadyThere) {
++                $this->journal->delete('relationships', $this->is('id', $row->id));
++
++                continue;
++            }
++
++            $this->journal->update('relationships', $this->is('id', $row->id), [
++                'contact_id' => $from,
++                'related_contact_id' => $to,
++                'updated_at' => $this->now,
++            ]);
++        }
++    }
++
++    /**
++     * The survivor takes part in everything the duplicate took part in, once.
++     */
++    private function mergeMemberships(): void
++    {
++        foreach (self::MEMBERSHIP_TABLES as $table => $key) {
++            $rows = DB::table($table)
++                ->where('contact_id', $this->duplicate->id)
++                ->get();
++
++            foreach ($rows as $row) {
++                if ($table === 'contact_group') {
++                    $this->touchedGroupIds[] = (int) $row->group_id;
++                }
++
++                $survivorIsThere = DB::table($table)
++                    ->where('contact_id', $this->survivor->id)
++                    ->where($key, $row->{$key})
++                    ->exists();
++
++                $link = fn (Builder $query) => $query
++                    ->where('contact_id', $this->duplicate->id)
++                    ->where($key, $row->{$key});
++
++                if ($survivorIsThere) {
++                    $this->journal->delete($table, $link);
++                } else {
++                    $this->journal->update($table, $link, ['contact_id' => $this->survivor->id, 'updated_at' => $this->now]);
++                }
++            }
++        }
++    }
++
++    /**
++     * Addresses are shared between contacts. The duplicate's link to a place
++     * the survivor already has is dropped, and a place nobody is linked to
++     * any more is removed.
++     */
++    private function mergeAddresses(): void
++    {
++        $mine = DB::table('addresses')
++            ->join('contact_address', 'contact_address.address_id', '=', 'addresses.id')
++            ->where('contact_address.contact_id', $this->survivor->id)
++            ->select('addresses.*')
++            ->get();
++
++        $rows = DB::table('contact_address')
++            ->where('contact_id', $this->duplicate->id)
++            ->get();
++
++        foreach ($rows as $row) {
++            $address = DB::table('addresses')->where('id', $row->address_id)->first();
++
++            $same = $mine->first(fn ($candidate) => $candidate->id === $row->address_id
++                || ($address !== null && $this->samePlace($candidate, $address)));
++
++            $link = fn (Builder $query) => $query
++                ->where('contact_id', $this->duplicate->id)
++                ->where('address_id', $row->address_id);
++
++            if ($same === null) {
++                $this->journal->update('contact_address', $link, ['contact_id' => $this->survivor->id, 'updated_at' => $this->now]);
++                $mine->push($address);
++
++                continue;
++            }
++
++            $this->journal->delete('contact_address', $link);
++
++            if ($same->id !== $row->address_id && ! DB::table('contact_address')->where('address_id', $row->address_id)->exists()) {
++                $this->journal->delete('addresses', $this->is('id', $row->address_id));
++            }
++        }
++    }
++
++    private function samePlace(object $one, object $other): bool
++    {
++        foreach (self::ADDRESS_FIELDS as $field) {
++            if ($this->normalise($one->{$field}) !== $this->normalise($other->{$field})) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    private function normalise(mixed $value): string
++    {
++        return mb_strtolower(trim((string) $value));
++    }
++
++    /**
++     * A reminder the survivor already has is not kept twice; dropping the
++     * duplicate's copy also drops the notifications scheduled for it.
++     */
++    private function mergeReminders(): void
++    {
++        $mine = DB::table('contact_reminders')
++            ->where('contact_id', $this->survivor->id)
++            ->get();
++
++        $rows = DB::table('contact_reminders')
++            ->where('contact_id', $this->duplicate->id)
++            ->orderBy('id')
++            ->get();
++
++        foreach ($rows as $row) {
++            $same = $mine->first(fn ($candidate) => $this->sameReminder($candidate, $row));
++
++            if ($same !== null) {
++                $this->journal->delete('contact_reminder_scheduled', $this->is('contact_reminder_id', $row->id));
++                $this->journal->delete('contact_reminders', $this->is('id', $row->id));
++
++                continue;
++            }
++
++            $this->journal->update('contact_reminders', $this->is('id', $row->id), [
++                'contact_id' => $this->survivor->id,
++                'updated_at' => $this->now,
++            ]);
++
++            $mine->push($row);
++        }
++    }
++
++    private function sameReminder(object $one, object $other): bool
++    {
++        if ($this->normalise($one->label) !== $this->normalise($other->label)) {
++            return false;
++        }
++
++        foreach (self::REMINDER_FIELDS as $field) {
++            if ((string) $one->{$field} !== (string) $other->{$field}) {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    /**
++     * Loans (and gifts) link a lender and a borrower; the duplicate may be
++     * either or both.
++     */
++    private function mergeLoans(string $table): void
++    {
++        $rows = DB::table($table)
++            ->where('loaner_id', $this->duplicate->id)
++            ->orWhere('loanee_id', $this->duplicate->id)
++            ->get();
++
++        foreach ($rows as $row) {
++            $loaner = $row->loaner_id === $this->duplicate->id ? $this->survivor->id : $row->loaner_id;
++            $loanee = $row->loanee_id === $this->duplicate->id ? $this->survivor->id : $row->loanee_id;
++
++            $link = fn (Builder $query) => $query
++                ->where('loan_id', $row->loan_id)
++                ->where('loaner_id', $row->loaner_id)
++                ->where('loanee_id', $row->loanee_id);
++
++            $alreadyThere = DB::table($table)
++                ->where('loan_id', $row->loan_id)
++                ->where('loaner_id', $loaner)
++                ->where('loanee_id', $loanee)
++                ->exists();
++
++            if ($alreadyThere) {
++                $this->journal->delete($table, $link);
++            } else {
++                $this->journal->update($table, $link, [
++                    'loaner_id' => $loaner,
++                    'loanee_id' => $loanee,
++                    'updated_at' => $this->now,
++                ]);
++            }
++        }
++    }
++
++    private function mergeOwnedRecords(): void
++    {
++        foreach (self::OWNED_TABLES as $table) {
++            $this->journal->update($table, $this->is('contact_id', $this->duplicate->id), [
++                'contact_id' => $this->survivor->id,
++            ]);
++        }
++    }
++
++    /**
++     * The same piece of contact information is kept once.
++     */
++    private function mergeContactInformation(): void
++    {
++        $known = DB::table('contact_information')
++            ->where('contact_id', $this->survivor->id)
++            ->get()
++            ->map(fn ($row) => $this->informationKey($row->type_id, $row->data))
++            ->all();
++
++        $rows = DB::table('contact_information')
++            ->where('contact_id', $this->duplicate->id)
++            ->orderBy('id')
++            ->get();
++
++        foreach ($rows as $row) {
++            $key = $this->informationKey($row->type_id, $row->data);
++
++            if (in_array($key, $known, true)) {
++                $this->journal->delete('contact_information', $this->is('id', $row->id));
++
++                continue;
++            }
++
++            $known[] = $key;
++
++            $this->journal->update('contact_information', $this->is('id', $row->id), [
++                'contact_id' => $this->survivor->id,
++                'updated_at' => $this->now,
++            ]);
++        }
++    }
++
++    private function informationKey(int|string|null $typeId, ?string $data): string
++    {
++        return $typeId.'|'.mb_strtolower(trim((string) $data));
++    }
++
++    /**
++     * Dates are published to calendar clients, which learn about changes from
++     * the dates of the contacts that still exist. The duplicate's dates,
++     * deleted ones included, therefore move to the survivor before anything
++     * else happens to them.
++     */
++    private function mergeImportantDates(): void
++    {
++        $occupiedTypes = $this->singleDateTypesOf($this->survivor);
++
++        $dates = ContactImportantDate::withTrashed()
++            ->with('contactImportantDateType')
++            ->where('contact_id', $this->duplicate->id)
++            ->orderBy('id')
++            ->get();
++
++        foreach ($dates as $date) {
++            $this->journal->update('contact_important_dates', $this->is('id', $date->id), [
++                'contact_id' => $this->survivor->id,
++                'updated_at' => $this->now,
++            ]);
++
++            if ($date->trashed()) {
++                continue;
++            }
++
++            $type = optional($date->contactImportantDateType)->internal_type;
++
++            if (in_array($type, self::SINGLE_DATE_TYPES, true)) {
++                $drop = $occupiedTypes->contains($type);
++                $occupiedTypes->push($type);
++            } else {
++                $drop = $this->survivorHasSameDate($date);
++            }
++
++            if ($drop) {
++                $this->journal->update('contact_important_dates', $this->is('id', $date->id), [
++                    'deleted_at' => $this->now,
++                ]);
++            }
++        }
++    }
++
++    private function survivorHasSameDate(ContactImportantDate $date): bool
++    {
++        return ContactImportantDate::where('contact_id', $this->survivor->id)
++            ->where('id', '!=', $date->id)
++            ->where('contact_important_date_type_id', $date->contact_important_date_type_id)
++            ->where('day', $date->day)
++            ->where('month', $date->month)
++            ->where('year', $date->year)
++            ->get()
++            ->contains(fn (ContactImportantDate $other) => $this->normalise($other->label) === $this->normalise($date->label));
++    }
++
++    /**
++     * @return Collection<int,string>
++     */
++    private function singleDateTypesOf(Contact $contact): Collection
++    {
++        return ContactImportantDate::where('contact_id', $contact->id)
++            ->with('contactImportantDateType')
++            ->get()
++            ->map(fn (ContactImportantDate $date) => optional($date->contactImportantDateType)->internal_type)
++            ->filter(fn (?string $type) => in_array($type, self::SINGLE_DATE_TYPES, true))
++            ->values();
++    }
++
++    /**
++     * Tasks are published to calendar clients in the same way as dates.
++     */
++    private function mergeTasks(): void
++    {
++        $this->journal->update('contact_tasks', $this->is('contact_id', $this->duplicate->id), [
++            'contact_id' => $this->survivor->id,
++            'updated_at' => $this->now,
++        ]);
++    }
++
++    /**
++     * Every row is one recorded occurrence: they are all kept, with the date
++     * they were recorded at.
++     */
++    private function mergeLifeMetrics(): void
++    {
++        $this->journal->update('contact_life_metric', $this->is('contact_id', $this->duplicate->id), [
++            'contact_id' => $this->survivor->id,
++        ]);
++    }
++
++    /**
++     * Documents and photos of a contact are attached through its uuid.
++     */
++    private function mergeFiles(): void
++    {
++        $this->journal->update('files', fn (Builder $query) => $query
++            ->where('fileable_type', Contact::class)
++            ->where('ufileable_id', $this->duplicate->id), [
++                'ufileable_id' => $this->survivor->id,
++                'updated_at' => $this->now,
++            ]);
++    }
++
++    private function mergeLifeEventPayments(): void
++    {
++        $this->journal->update('life_events', $this->is('paid_by_contact_id', $this->duplicate->id), [
++            'paid_by_contact_id' => $this->survivor->id,
++        ]);
++    }
++
++    private function deleteDuplicate(): void
++    {
++        $this->journal->update('contacts', $this->is('id', $this->duplicate->id), [
++            'file_id' => null,
++            'deleted_at' => $this->now,
++            'updated_at' => $this->now,
++        ]);
++
++        $this->duplicate->refresh();
++    }
++}
+diff --git a/app/Domains/Contact/ManageContact/Consolidation/MergeJournal.php b/app/Domains/Contact/ManageContact/Consolidation/MergeJournal.php
+new file mode 100644
+index 00000000..cd98d9e7
+--- /dev/null
++++ b/app/Domains/Contact/ManageContact/Consolidation/MergeJournal.php
+@@ -0,0 +1,231 @@
++<?php
++
++namespace App\Domains\Contact\ManageContact\Consolidation;
++
++use Closure;
++use Illuminate\Database\Query\Builder;
++use Illuminate\Support\Facades\DB;
++
++/**
++ * Performs the writes of a merge and remembers what each of them replaced,
++ * so that the merge can be reverted later.
++ */
++class MergeJournal
++{
++    /** @var array<int,array<string,mixed>> */
++    private array $entries = [];
++
++    /**
++     * @param  array<int,array<string,mixed>>  $entries
++     */
++    public function __construct(array $entries = [])
++    {
++        $this->entries = $entries;
++    }
++
++    /**
++     * @return array<int,array<string,mixed>>
++     */
++    public function entries(): array
++    {
++        return $this->entries;
++    }
++
++    /**
++     * Change the given columns of every row the condition selects.
++     *
++     * @param  Closure(Builder):void  $where
++     * @return int number of rows changed
++     */
++    public function update(string $table, Closure $where, array $changes): int
++    {
++        $changes = $this->normaliseRow($changes);
++        $query = DB::table($table);
++        $where($query);
++        $rows = $query->get();
++
++        foreach ($rows as $row) {
++            $row = (array) $row;
++            $before = array_intersect_key($row, $changes);
++
++            $this->identify($table, $row)->update($changes);
++
++            $this->entries[] = [
++                'op' => 'update',
++                'table' => $table,
++                'key' => $this->key($row, $changes),
++                'before' => $before,
++                'after' => $changes,
++            ];
++        }
++
++        return $rows->count();
++    }
++
++    /**
++     * Remove every row the condition selects.
++     *
++     * @param  Closure(Builder):void  $where
++     */
++    public function delete(string $table, Closure $where): int
++    {
++        $query = DB::table($table);
++        $where($query);
++        $rows = $query->get();
++
++        foreach ($rows as $row) {
++            $row = (array) $row;
++            $this->identify($table, $row)->delete();
++
++            $this->entries[] = [
++                'op' => 'delete',
++                'table' => $table,
++                'row' => $row,
++            ];
++        }
++
++        return $rows->count();
++    }
++
++    /**
++     * Undo the recorded writes, most recent first. A column is only put back
++     * when nothing changed it since the merge; rows that are gone stay gone.
++     *
++     * @return array<string,array<int,mixed>> ids of the rows put back, by table
++     */
++    public function revert(): array
++    {
++        $restored = [];
++
++        foreach (array_reverse($this->entries) as $entry) {
++            if ($entry['op'] === 'delete') {
++                if ($this->reinsert($entry['table'], $entry['row'])) {
++                    $restored[$entry['table']][] = $entry['row']['id'] ?? null;
++                }
++
++                continue;
++            }
++
++            // a row without an id is found by its values after the merge, or - when one of the
++            // values the merge wrote was changed since - by the values the merge left alone
++            $current = $this->find($entry['table'], $entry['key']);
++            if ($current === null && ! array_key_exists('id', $entry['key'])) {
++                $current = $this->find($entry['table'], array_diff_key($entry['key'], $entry['after']));
++            }
++            if ($current === null) {
++                continue;
++            }
++
++            $back = [];
++            foreach ($entry['after'] as $column => $value) {
++                if ($this->same($current[$column] ?? null, $value)) {
++                    $back[$column] = $entry['before'][$column] ?? null;
++                }
++            }
++
++            if ($back === []) {
++                continue;
++            }
++
++            $this->putBack($entry['table'], $current, $back);
++            $restored[$entry['table']][] = $current['id'] ?? null;
++        }
++
++        return $restored;
++    }
++
++    /**
++     * Rows without an id can be exact copies of each other (one row per
++     * recorded occurrence): only one of them is put back.
++     */
++    private function putBack(string $table, array $current, array $back): void
++    {
++        if (array_key_exists('id', $current)) {
++            $this->identify($table, $current)->update($back);
++
++            return;
++        }
++
++        $copies = $this->identify($table, $current)->count();
++        $this->identify($table, $current)->delete();
++
++        $rows = array_fill(0, $copies - 1, $current);
++        $rows[] = array_merge($current, $back);
++        DB::table($table)->insert($rows);
++    }
++
++    private function reinsert(string $table, array $row): bool
++    {
++        if (array_key_exists('id', $row) && DB::table($table)->where('id', $row['id'])->exists()) {
++            return false;
++        }
++
++        DB::table($table)->insert($row);
++
++        return true;
++    }
++
++    private function find(string $table, array $key): ?array
++    {
++        $row = DB::table($table)->where(function (Builder $query) use ($key): void {
++            foreach ($key as $column => $value) {
++                $value === null ? $query->whereNull($column) : $query->where($column, $value);
++            }
++        })->first();
++
++        return $row === null ? null : (array) $row;
++    }
++
++    /**
++     * The query that selects exactly the given row.
++     */
++    private function identify(string $table, array $row): Builder
++    {
++        $query = DB::table($table);
++
++        if (array_key_exists('id', $row)) {
++            return $query->where('id', $row['id']);
++        }
++
++        foreach ($row as $column => $value) {
++            $value === null ? $query->whereNull($column) : $query->where($column, $value);
++        }
++
++        return $query;
++    }
++
++    /**
++     * How to find a row again after it was changed.
++     */
++    private function key(array $row, array $changes): array
++    {
++        if (array_key_exists('id', $row)) {
++            return ['id' => $row['id']];
++        }
++
++        return array_merge($row, $changes);
++    }
++
++    private function normaliseRow(array $row): array
++    {
++        return array_map(function (mixed $value) {
++            if ($value instanceof \DateTimeInterface) {
++                return $value->format('Y-m-d H:i:s');
++            }
++            if (is_bool($value)) {
++                return (int) $value;
++            }
++
++            return $value;
++        }, $row);
++    }
++
++    private function same(mixed $current, mixed $expected): bool
++    {
++        if ($current === null || $expected === null) {
++            return $current === $expected;
++        }
++
++        return (string) $current === (string) $expected;
++    }
++}
+diff --git a/app/Domains/Contact/ManageContact/Consolidation/StoredCardMerge.php b/app/Domains/Contact/ManageContact/Consolidation/StoredCardMerge.php
+new file mode 100644
+index 00000000..f24e0f32
+--- /dev/null
++++ b/app/Domains/Contact/ManageContact/Consolidation/StoredCardMerge.php
+@@ -0,0 +1,114 @@
++<?php
++
++namespace App\Domains\Contact\ManageContact\Consolidation;
++
++use App\Domains\Contact\Dav\Services\ReadVObject;
++use App\Models\Contact;
++use Sabre\VObject\Component\VCard;
++use Sabre\VObject\Property;
++
++/**
++ * A contact keeps the card it was last exported or imported with. Properties
++ * the application does not model only live in that stored card, so the ones
++ * the duplicate carries are added to the survivor's card.
++ */
++class StoredCardMerge
++{
++    /**
++     * Properties the application writes itself on every export, and the
++     * properties that identify or version a card.
++     */
++    private const OWNED_PROPERTIES = [
++        'VERSION',
++        'PRODID',
++        'UID',
++        'SOURCE',
++        'REV',
++        'KIND',
++        'FN',
++        'N',
++        'NICKNAME',
++        'GENDER',
++        'CATEGORIES',
++        'ADR',
++        'ORG',
++        'TITLE',
++        'BDAY',
++        'TEL',
++        'EMAIL',
++        'IMPP',
++        'URL',
++        'X-SOCIAL-PROFILE',
++    ];
++
++    public function __construct(
++        private Contact $survivor,
++        private Contact $duplicate,
++    ) {}
++
++    public function run(): void
++    {
++        $theirs = $this->read($this->duplicate->vcard);
++        if ($theirs === null) {
++            return;
++        }
++
++        $extra = collect($theirs->children())
++            ->filter(fn ($node) => $node instanceof Property)
++            ->reject(fn (Property $property) => in_array(strtoupper($property->name), self::OWNED_PROPERTIES, true));
++
++        if ($extra->isEmpty()) {
++            return;
++        }
++
++        $mine = $this->read($this->survivor->vcard) ?? new VCard([
++            'VERSION' => '4.0',
++            'UID' => $this->survivor->distant_uuid ?? $this->survivor->id,
++        ]);
++
++        $known = collect($mine->children())
++            ->filter(fn ($node) => $node instanceof Property)
++            ->map(fn (Property $property) => $this->fingerprint($property))
++            ->all();
++
++        foreach ($extra as $property) {
++            $fingerprint = $this->fingerprint($property);
++            if (in_array($fingerprint, $known, true)) {
++                continue;
++            }
++
++            $known[] = $fingerprint;
++            $mine->add(clone $property);
++        }
++
++        Contact::withoutTimestamps(function () use ($mine): void {
++            $this->survivor->vcard = $mine->serialize();
++            $this->survivor->save();
++        });
++    }
++
++    private function read(?string $card): ?VCard
++    {
++        if ($card === null || trim($card) === '') {
++            return null;
++        }
++
++        $document = (new ReadVObject)->execute(['entry' => $card]);
++
++        return $document instanceof VCard ? $document : null;
++    }
++
++    /**
++     * Two properties are the same when they serialise the same, ignoring the
++     * group prefix some clients add and the order of parameters.
++     */
++    private function fingerprint(Property $property): string
++    {
++        $parameters = collect($property->parameters())
++            ->map(fn ($parameter) => strtoupper($parameter->name).'='.$parameter->getValue())
++            ->sort()
++            ->implode(';');
++
++        return strtoupper($property->name).';'.$parameters.':'.$property->getValue();
++    }
++}
+diff --git a/app/Domains/Contact/ManageContact/Services/ConsolidateContacts.php b/app/Domains/Contact/ManageContact/Services/ConsolidateContacts.php
+new file mode 100644
+index 00000000..d28c7edb
+--- /dev/null
++++ b/app/Domains/Contact/ManageContact/Services/ConsolidateContacts.php
+@@ -0,0 +1,213 @@
++<?php
++
++namespace App\Domains\Contact\ManageContact\Services;
++
++use App\Domains\Contact\Dav\Services\ExportVCard;
++use App\Domains\Contact\ManageContact\Consolidation\Handover;
++use App\Domains\Contact\ManageContact\Consolidation\MergeJournal;
++use App\Exceptions\CantBeDeletedException;
++use App\Interfaces\ServiceInterface;
++use App\Models\Contact;
++use App\Models\ContactConsolidation;
++use App\Models\ContactImportantDate;
++use App\Models\Group;
++use App\Services\BaseService;
++use Carbon\Carbon;
++use Illuminate\Database\Eloquent\Collection;
++use Illuminate\Database\Eloquent\ModelNotFoundException;
++use Illuminate\Support\Facades\DB;
++
++class ConsolidateContacts extends BaseService implements ServiceInterface
++{
++    private array $data;
++
++    /** @var Collection<int,Contact> */
++    private Collection $duplicates;
++
++    /**
++     * Get the validation rules that apply to the service.
++     */
++    public function rules(): array
++    {
++        return [
++            'account_id' => 'required|uuid|exists:accounts,id',
++            'vault_id' => 'required|uuid|exists:vaults,id',
++            'author_id' => 'required|uuid|exists:users,id',
++            'contact_id' => 'required|uuid|exists:contacts,id',
++            'duplicate_ids' => 'required|array|min:1',
++            'duplicate_ids.*' => 'required|uuid|distinct|different:contact_id',
++        ];
++    }
++
++    /**
++     * Get the permissions that apply to the user calling the service.
++     */
++    public function permissions(): array
++    {
++        return [
++            'author_must_belong_to_account',
++            'vault_must_belong_to_account',
++            'contact_must_belong_to_vault',
++            'author_must_be_vault_editor',
++        ];
++    }
++
++    /**
++     * Merge one or more duplicate contacts into the given contact.
++     * The given contact survives; the duplicates are deleted once everything
++     * they owned or took part in has been handed over to the survivor.
++     */
++    public function execute(array $data): Contact
++    {
++        $this->data = $data;
++        $this->validate();
++
++        DB::transaction(function (): void {
++            // the survivor's stored card receives what only the duplicates'
++            // stored cards know, so it has to exist first
++            if ($this->contact->vcard === null || trim($this->contact->vcard) === '') {
++                $this->exportCard(['contact_id' => $this->contact->id]);
++            }
++            $cardBefore = $this->contact->refresh()->vcard;
++            $nameBefore = $this->nameOf($this->contact);
++
++            $journal = new MergeJournal;
++            $groups = collect();
++
++            foreach ($this->duplicates as $duplicate) {
++                $handover = new Handover($this->contact, $duplicate, $journal);
++                $handover->run();
++
++                $groups = $groups->merge($handover->touchedGroupIds());
++            }
++
++            $groupIds = $groups->unique()->values()->all();
++
++            $this->touchGroups($groupIds);
++            $this->updateSurvivor();
++            if ($this->nameOf($this->contact->refresh()) !== $nameBefore) {
++                $this->touchEventsOf($this->contact);
++            }
++            $this->refreshCards($groupIds);
++
++            ContactConsolidation::create([
++                'vault_id' => $this->vault->id,
++                'contact_id' => $this->contact->id,
++                'author_id' => $this->author->id,
++                'duplicate_ids' => $this->duplicates->pluck('id')->values()->all(),
++                'group_ids' => $groupIds,
++                'journal' => $journal->entries(),
++                'card_before' => $cardBefore,
++                'card_after' => $this->contact->refresh()->vcard,
++            ]);
++        });
++
++        return $this->contact->refresh();
++    }
++
++    private function validate(): void
++    {
++        $this->validateRules($this->data);
++
++        $ids = collect($this->data['duplicate_ids'])->values();
++
++        $found = $this->vault->contacts()
++            ->whereIn('id', $ids->all())
++            ->get()
++            ->keyBy('id');
++
++        if ($found->count() !== $ids->count()) {
++            throw new ModelNotFoundException;
++        }
++
++        // keep the order the duplicates were given in: it decides which
++        // duplicate fills an empty field of the survivor first
++        $this->duplicates = new Collection($ids->map(fn (string $id) => $found->get($id))->all());
++
++        $this->validateMemberContacts();
++    }
++
++    /**
++     * A contact that represents a member of the vault cannot disappear,
++     * unless its role can be handed over to the survivor.
++     */
++    private function validateMemberContacts(): void
++    {
++        $memberContactIds = DB::table('user_vault')
++            ->where('vault_id', $this->vault->id)
++            ->whereIn('contact_id', $this->duplicates->pluck('id')->push($this->contact->id)->all())
++            ->pluck('contact_id')
++            ->unique();
++
++        if ($memberContactIds->count() > 1) {
++            throw new CantBeDeletedException;
++        }
++
++        foreach ($this->duplicates as $duplicate) {
++            if (! $duplicate->can_be_deleted && ! $memberContactIds->contains($duplicate->id)) {
++                throw new CantBeDeletedException;
++            }
++        }
++    }
++
++    /**
++     * The fields the displayed name of a contact is made of.
++     */
++    private function nameOf(Contact $contact): array
++    {
++        return $contact->only(['prefix', 'first_name', 'middle_name', 'last_name', 'nickname', 'maiden_name', 'suffix']);
++    }
++
++    /**
++     * Calendar events of important dates show the contact's name, so they
++     * changed when the survivor's name did.
++     */
++    private function touchEventsOf(Contact $contact): void
++    {
++        ContactImportantDate::where('contact_id', $contact->id)
++            ->update(['updated_at' => Carbon::now()]);
++    }
++
++    private function updateSurvivor(): void
++    {
++        $this->contact->refresh();
++        $this->contact->last_updated_at = Carbon::now();
++        $this->contact->updated_at = Carbon::now();
++        $this->contact->save();
++    }
++
++    /**
++     * Group membership lives in a pivot table, so the groups the duplicates
++     * belonged to must be marked as changed explicitly.
++     */
++    private function touchGroups(array $groupIds): void
++    {
++        if ($groupIds === []) {
++            return;
++        }
++
++        Group::whereIn('id', $groupIds)
++            ->update(['updated_at' => Carbon::now()]);
++    }
++
++    /**
++     * Regenerate the stored cards so they no longer describe the duplicates.
++     */
++    private function refreshCards(array $groupIds): void
++    {
++        $this->exportCard(['contact_id' => $this->contact->id]);
++
++        foreach ($groupIds as $groupId) {
++            $this->exportCard(['group_id' => $groupId]);
++        }
++    }
++
++    private function exportCard(array $target): void
++    {
++        app(ExportVCard::class)->execute([
++            'account_id' => $this->data['account_id'],
++            'author_id' => $this->data['author_id'],
++            'vault_id' => $this->vault->id,
++        ] + $target);
++    }
++}
+diff --git a/app/Domains/Contact/ManageContact/Services/UndoContactConsolidation.php b/app/Domains/Contact/ManageContact/Services/UndoContactConsolidation.php
+new file mode 100644
+index 00000000..512c087f
+--- /dev/null
++++ b/app/Domains/Contact/ManageContact/Services/UndoContactConsolidation.php
+@@ -0,0 +1,175 @@
++<?php
++
++namespace App\Domains\Contact\ManageContact\Services;
++
++use App\Domains\Contact\Dav\Services\ExportVCard;
++use App\Domains\Contact\ManageContact\Consolidation\MergeJournal;
++use App\Exceptions\ConsolidationCannotBeUndoneException;
++use App\Interfaces\ServiceInterface;
++use App\Models\Contact;
++use App\Models\ContactConsolidation;
++use App\Models\ContactImportantDate;
++use App\Models\Group;
++use App\Services\BaseService;
++use Carbon\Carbon;
++use Illuminate\Database\Eloquent\ModelNotFoundException;
++use Illuminate\Support\Facades\DB;
++
++class UndoContactConsolidation extends BaseService implements ServiceInterface
++{
++    /**
++     * Tables published to calendar clients: rows the revert puts back must be
++     * seen as changed by them.
++     */
++    private const CALENDAR_TABLES = [
++        'contact_important_dates',
++        'contact_tasks',
++    ];
++
++    private array $data;
++
++    private ContactConsolidation $merge;
++
++    /**
++     * Get the validation rules that apply to the service.
++     */
++    public function rules(): array
++    {
++        return [
++            'account_id' => 'required|uuid|exists:accounts,id',
++            'vault_id' => 'required|uuid|exists:vaults,id',
++            'author_id' => 'required|uuid|exists:users,id',
++            'contact_id' => 'required|uuid',
++        ];
++    }
++
++    /**
++     * Get the permissions that apply to the user calling the service.
++     */
++    public function permissions(): array
++    {
++        return [
++            'author_must_belong_to_account',
++            'vault_must_belong_to_account',
++            'author_must_be_vault_editor',
++        ];
++    }
++
++    /**
++     * Revert the merge that made the given contact disappear: it comes back,
++     * with every other duplicate of the same merge.
++     */
++    public function execute(array $data): Contact
++    {
++        $this->data = $data;
++        $this->validate();
++
++        DB::transaction(function (): void {
++            $now = Carbon::now();
++            $survivor = Contact::findOrFail($this->merge->contact_id);
++            $nameBefore = $this->nameOf($survivor);
++            $restored = (new MergeJournal($this->merge->journal))->revert();
++
++            // calendar events of important dates show the contact's name
++            if ($this->nameOf($survivor->refresh()) !== $nameBefore) {
++                ContactImportantDate::where('contact_id', $survivor->id)->update(['updated_at' => $now]);
++            }
++
++            foreach (self::CALENDAR_TABLES as $table) {
++                $ids = array_filter($restored[$table] ?? []);
++                if ($ids !== []) {
++                    DB::table($table)->whereIn('id', $ids)->update(['updated_at' => $now]);
++                }
++            }
++
++            $this->restoreSurvivorCard();
++
++            $contactIds = array_merge([$this->merge->contact_id], $this->merge->duplicate_ids);
++            Contact::withTrashed()
++                ->whereIn('id', $contactIds)
++                ->update(['updated_at' => $now, 'last_updated_at' => $now]);
++
++            $groupIds = $this->merge->group_ids;
++            if ($groupIds !== []) {
++                Group::whereIn('id', $groupIds)->update(['updated_at' => $now]);
++            }
++
++            foreach (Contact::whereIn('id', $contactIds)->pluck('id') as $contactId) {
++                $this->exportCard(['contact_id' => $contactId]);
++            }
++            foreach (Group::whereIn('id', $groupIds)->pluck('id') as $groupId) {
++                $this->exportCard(['group_id' => $groupId]);
++            }
++
++            $this->merge->reverted_at = $now;
++            $this->merge->save();
++        });
++
++        return Contact::findOrFail($this->data['contact_id']);
++    }
++
++    private function nameOf(Contact $contact): array
++    {
++        return $contact->only(['prefix', 'first_name', 'middle_name', 'last_name', 'nickname', 'maiden_name', 'suffix']);
++    }
++
++    private function validate(): void
++    {
++        $this->validateRules($this->data);
++
++        $merges = ContactConsolidation::where('vault_id', $this->vault->id)
++            ->whereNull('reverted_at')
++            ->orderBy('id')
++            ->get();
++
++        $merge = $merges
++            ->filter(fn (ContactConsolidation $merge) => in_array($this->data['contact_id'], $merge->duplicate_ids, true))
++            ->last();
++
++        if ($merge === null) {
++            throw new ModelNotFoundException;
++        }
++
++        $this->merge = $merge;
++
++        // a later merge built on this one: it has to be reverted first
++        $involved = array_merge([$merge->contact_id], $merge->duplicate_ids);
++        $later = $merges->first(fn (ContactConsolidation $other) => $other->id > $merge->id
++            && collect($involved)->contains(fn (string $id) => $other->involves($id)));
++
++        if ($later !== null) {
++            throw new ConsolidationCannotBeUndoneException;
++        }
++
++        if (Contact::find($merge->contact_id) === null) {
++            throw new ConsolidationCannotBeUndoneException;
++        }
++    }
++
++    /**
++     * The survivor's stored card goes back to what it was before the merge,
++     * unless a client replaced it since.
++     */
++    private function restoreSurvivorCard(): void
++    {
++        $survivor = Contact::findOrFail($this->merge->contact_id);
++
++        if ($survivor->vcard !== $this->merge->card_after) {
++            return;
++        }
++
++        Contact::withoutTimestamps(function () use ($survivor): void {
++            $survivor->vcard = $this->merge->card_before;
++            $survivor->save();
++        });
++    }
++
++    private function exportCard(array $target): void
++    {
++        app(ExportVCard::class)->execute([
++            'account_id' => $this->data['account_id'],
++            'author_id' => $this->data['author_id'],
++            'vault_id' => $this->vault->id,
++        ] + $target);
++    }
++}
+diff --git a/app/Domains/Contact/ManageContact/Web/Controllers/ContactConsolidateController.php b/app/Domains/Contact/ManageContact/Web/Controllers/ContactConsolidateController.php
+new file mode 100644
+index 00000000..15b129f0
+--- /dev/null
++++ b/app/Domains/Contact/ManageContact/Web/Controllers/ContactConsolidateController.php
+@@ -0,0 +1,30 @@
++<?php
++
++namespace App\Domains\Contact\ManageContact\Web\Controllers;
++
++use App\Domains\Contact\ManageContact\Services\ConsolidateContacts;
++use App\Http\Controllers\Controller;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\Auth;
++use Redirect;
++
++class ContactConsolidateController extends Controller
++{
++    public function store(Request $request, string $vaultId, string $contactId)
++    {
++        $data = [
++            'account_id' => Auth::user()->account_id,
++            'author_id' => Auth::id(),
++            'vault_id' => $vaultId,
++            'contact_id' => $contactId,
++            'duplicate_ids' => (array) $request->input('duplicate_ids', []),
++        ];
++
++        (new ConsolidateContacts)->execute($data);
++
++        return Redirect::route('contact.show', [
++            'vault' => $vaultId,
++            'contact' => $contactId,
++        ]);
++    }
++}
+diff --git a/app/Exceptions/ConsolidationCannotBeUndoneException.php b/app/Exceptions/ConsolidationCannotBeUndoneException.php
+new file mode 100644
+index 00000000..48867fbe
+--- /dev/null
++++ b/app/Exceptions/ConsolidationCannotBeUndoneException.php
+@@ -0,0 +1,7 @@
++<?php
++
++namespace App\Exceptions;
++
++use Exception;
++
++class ConsolidationCannotBeUndoneException extends Exception {}
+diff --git a/app/Models/ContactConsolidation.php b/app/Models/ContactConsolidation.php
+new file mode 100644
+index 00000000..56e628c0
+--- /dev/null
++++ b/app/Models/ContactConsolidation.php
+@@ -0,0 +1,72 @@
++<?php
++
++namespace App\Models;
++
++use Illuminate\Database\Eloquent\Model;
++use Illuminate\Database\Eloquent\Relations\BelongsTo;
++
++/**
++ * A merge of duplicate contacts into a surviving contact, with what is
++ * needed to revert it.
++ */
++class ContactConsolidation extends Model
++{
++    protected $table = 'contact_consolidations';
++
++    /**
++     * The attributes that are mass assignable.
++     *
++     * @var list<string>
++     */
++    protected $fillable = [
++        'vault_id',
++        'contact_id',
++        'author_id',
++        'duplicate_ids',
++        'group_ids',
++        'journal',
++        'card_before',
++        'card_after',
++        'reverted_at',
++    ];
++
++    /**
++     * The attributes that should be cast.
++     *
++     * @var array<string,string>
++     */
++    protected $casts = [
++        'duplicate_ids' => 'array',
++        'group_ids' => 'array',
++        'journal' => 'array',
++        'reverted_at' => 'datetime',
++    ];
++
++    /**
++     * Get the vault associated with the merge.
++     *
++     * @return BelongsTo<Vault, $this>
++     */
++    public function vault(): BelongsTo
++    {
++        return $this->belongsTo(Vault::class);
++    }
++
++    /**
++     * Get the surviving contact of the merge.
++     *
++     * @return BelongsTo<Contact, $this>
++     */
++    public function contact(): BelongsTo
++    {
++        return $this->belongsTo(Contact::class)->withTrashed();
++    }
++
++    /**
++     * Whether the merge involves the given contact, as survivor or duplicate.
++     */
++    public function involves(string $contactId): bool
++    {
++        return $this->contact_id === $contactId || in_array($contactId, $this->duplicate_ids, true);
++    }
++}
+diff --git a/database/migrations/2026_10_22_000000_create_contact_consolidations_table.php b/database/migrations/2026_10_22_000000_create_contact_consolidations_table.php
+new file mode 100644
+index 00000000..afb5d696
+--- /dev/null
++++ b/database/migrations/2026_10_22_000000_create_contact_consolidations_table.php
+@@ -0,0 +1,39 @@
++<?php
++
++use App\Models\Contact;
++use App\Models\User;
++use App\Models\Vault;
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++return new class extends Migration
++{
++    /**
++     * Run the migrations.
++     */
++    public function up(): void
++    {
++        Schema::create('contact_consolidations', function (Blueprint $table) {
++            $table->id();
++            $table->foreignIdFor(Vault::class)->constrained()->cascadeOnDelete();
++            $table->foreignIdFor(Contact::class)->constrained()->cascadeOnDelete();
++            $table->foreignIdFor(User::class, 'author_id')->nullable()->constrained('users')->nullOnDelete();
++            $table->json('duplicate_ids');
++            $table->json('group_ids');
++            $table->longText('journal');
++            $table->mediumText('card_before')->nullable();
++            $table->mediumText('card_after')->nullable();
++            $table->datetime('reverted_at')->nullable();
++            $table->timestamps();
++        });
++    }
++
++    /**
++     * Reverse the migrations.
++     */
++    public function down(): void
++    {
++        Schema::dropIfExists('contact_consolidations');
++    }
++};
+diff --git a/routes/web.php b/routes/web.php
+index c97e97d1..27a93a30 100644
+--- a/routes/web.php
++++ b/routes/web.php
+@@ -6,6 +6,7 @@ use App\Domains\Contact\ManageContact\Web\Controllers\ContactArchiveController;
+ use App\Domains\Contact\ManageContact\Web\Controllers\ContactController;
+ use App\Domains\Contact\ManageContact\Web\Controllers\ContactFavoriteController;
+ use App\Domains\Contact\ManageContact\Web\Controllers\ContactLabelController;
++use App\Domains\Contact\ManageContact\Web\Controllers\ContactConsolidateController;
+ use App\Domains\Contact\ManageContact\Web\Controllers\ContactMoveController;
+ use App\Domains\Contact\ManageContact\Web\Controllers\ContactNoTemplateController;
+ use App\Domains\Contact\ManageContact\Web\Controllers\ContactPageController;
+@@ -271,6 +272,9 @@ Route::middleware([
+                     Route::get('move', [ContactMoveController::class, 'show'])->name('contact.move.show');
+                     Route::post('move', [ContactMoveController::class, 'store'])->name('contact.move.store');
+ 
++                    // merge duplicate contacts into this contact
++                    Route::post('consolidate', [ContactConsolidateController::class, 'store'])->name('contact.consolidate.store');
++
+                     // template
+                     Route::get('update-template', [ContactNoTemplateController::class, 'show'])->name('contact.blank');
+                     Route::put('template', [ContactTemplateController::class, 'update'])->name('contact.template.update');

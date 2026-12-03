@@ -1,0 +1,1050 @@
+diff --git a/tests/clone_tests.rs b/tests/clone_tests.rs
+new file mode 100644
+index 0000000..9f5cc09
+--- /dev/null
++++ b/tests/clone_tests.rs
+@@ -0,0 +1,1044 @@
++//! Behavioural tests for copy-on-write table clones (`WriteTransaction::clone_table` and
++//! `WriteTransaction::clone_multimap_table`). Public API only.
++
++use redb::{
++    Database, MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
++    MultimapTableHandle, ReadableTableMetadata, TableDefinition, TableError, TableHandle,
++};
++use std::collections::{BTreeMap, BTreeSet};
++
++const SRC: TableDefinition<u64, &[u8]> = TableDefinition::new("src");
++const DST: TableDefinition<u64, &[u8]> = TableDefinition::new("dst");
++const DST2: TableDefinition<u64, &[u8]> = TableDefinition::new("dst2");
++const OTHER: TableDefinition<u64, &[u8]> = TableDefinition::new("other");
++const MSRC: MultimapTableDefinition<u64, u64> = MultimapTableDefinition::new("msrc");
++const MDST: MultimapTableDefinition<u64, u64> = MultimapTableDefinition::new("mdst");
++
++// 20,000 entries of ~100 bytes: several hundred leaf pages with the default page size
++const LARGE: u64 = 20000;
++
++fn create_tempfile() -> tempfile::NamedTempFile {
++    tempfile::NamedTempFile::new().unwrap()
++}
++
++fn value(i: u64) -> Vec<u8> {
++    let mut v = vec![(i % 251) as u8; 100];
++    v[..8].copy_from_slice(&i.to_le_bytes());
++    v
++}
++
++fn fill(db: &Database, definition: TableDefinition<u64, &[u8]>, n: u64) {
++    let write = db.begin_write().unwrap();
++    {
++        let mut table = write.open_table(definition).unwrap();
++        for i in 0..n {
++            table.insert(i, value(i).as_slice()).unwrap();
++        }
++    }
++    write.commit().unwrap();
++}
++
++fn contents(db: &Database, definition: TableDefinition<u64, &[u8]>) -> BTreeMap<u64, Vec<u8>> {
++    let read = db.begin_read().unwrap();
++    let table = read.open_table(definition).unwrap();
++    table
++        .iter()
++        .unwrap()
++        .map(|entry| {
++            let (k, v) = entry.unwrap();
++            (k.value(), v.value().to_vec())
++        })
++        .collect()
++}
++
++fn expected_large() -> BTreeMap<u64, Vec<u8>> {
++    (0..LARGE).map(|i| (i, value(i))).collect()
++}
++
++fn multimap_contents(
++    db: &Database,
++    definition: MultimapTableDefinition<u64, u64>,
++) -> BTreeMap<u64, BTreeSet<u64>> {
++    let read = db.begin_read().unwrap();
++    let table = read.open_multimap_table(definition).unwrap();
++    table
++        .iter()
++        .unwrap()
++        .map(|entry| {
++            let (k, values) = entry.unwrap();
++            (k.value(), values.map(|v| v.unwrap().value()).collect())
++        })
++        .collect()
++}
++
++fn allocated_pages(db: &Database) -> u64 {
++    let write = db.begin_write().unwrap();
++    let pages = write.stats().unwrap().allocated_pages();
++    write.abort().unwrap();
++    pages
++}
++
++fn table_exists(db: &Database, name: &str) -> bool {
++    let read = db.begin_read().unwrap();
++    read.list_tables()
++        .unwrap()
++        .any(|handle| handle.name() == name)
++}
++
++// ------------------------------------------------------------------------------------------ C1-C4
++
++#[test]
++fn clone_copies_contents_length_and_types() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 1000);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.commit().unwrap();
++
++    let read = db.begin_read().unwrap();
++    let dst = read.open_table(DST).unwrap();
++    assert_eq!(dst.len().unwrap(), 1000);
++    drop(dst);
++    // The destination has the source's key and value types
++    assert!(matches!(
++        read.open_table(TableDefinition::<u64, u64>::new("dst")),
++        Err(TableError::TableTypeMismatch { .. })
++    ));
++    drop(read);
++    assert_eq!(contents(&db, DST), contents(&db, SRC));
++}
++
++#[test]
++fn clone_includes_uncommitted_writes_of_the_same_transaction() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 100);
++    let write = db.begin_write().unwrap();
++    {
++        let mut src = write.open_table(SRC).unwrap();
++        src.insert(500, b"uncommitted".as_slice()).unwrap();
++        src.remove(3).unwrap();
++    }
++    write.clone_table(SRC, DST).unwrap();
++    {
++        let dst = write.open_table(DST).unwrap();
++        assert_eq!(dst.get(500).unwrap().unwrap().value(), b"uncommitted");
++        assert!(dst.get(3).unwrap().is_none());
++        assert_eq!(dst.len().unwrap(), 100);
++    }
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST), contents(&db, SRC));
++}
++
++#[test]
++fn clone_of_a_table_written_entirely_in_the_same_transaction() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    let write = db.begin_write().unwrap();
++    {
++        let mut src = write.open_table(SRC).unwrap();
++        for i in 0..5000 {
++            src.insert(i, value(i).as_slice()).unwrap();
++        }
++    }
++    write.clone_table(SRC, DST).unwrap();
++    {
++        // Rewrite every entry of the source after the clone, in the same transaction
++        let mut src = write.open_table(SRC).unwrap();
++        for i in 0..5000 {
++            src.insert(i, b"rewritten".as_slice()).unwrap();
++        }
++    }
++    {
++        let dst = write.open_table(DST).unwrap();
++        assert_eq!(dst.get(4999).unwrap().unwrap().value(), value(4999).as_slice());
++    }
++    write.commit().unwrap();
++    let dst = contents(&db, DST);
++    assert_eq!(dst.len(), 5000);
++    assert!(dst.iter().all(|(k, v)| *v == value(*k)));
++    assert!(contents(&db, SRC).values().all(|v| v == b"rewritten"));
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn aborted_clone_never_existed() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 1000);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.abort().unwrap();
++    assert!(!table_exists(&db, "dst"));
++
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    drop(write);
++    assert!(!table_exists(&db, "dst"));
++    assert_eq!(contents(&db, SRC), (0..1000).map(|i| (i, value(i))).collect());
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn read_transactions_see_the_clone_only_after_commit() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 100);
++    let before = db.begin_read().unwrap();
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.commit().unwrap();
++    assert!(matches!(
++        before.open_table(DST),
++        Err(TableError::TableDoesNotExist(_))
++    ));
++    drop(before);
++    let after = db.begin_read().unwrap();
++    assert_eq!(after.open_table(DST).unwrap().len().unwrap(), 100);
++}
++
++#[test]
++fn clone_of_a_clone_and_of_an_empty_table() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 2000);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.clone_table(DST, DST2).unwrap();
++    {
++        let _ = write.open_table(OTHER).unwrap();
++    }
++    write
++        .clone_table(OTHER, TableDefinition::<u64, &[u8]>::new("empty_clone"))
++        .unwrap();
++    write.commit().unwrap();
++    let write = db.begin_write().unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.insert(1, b"dst".as_slice()).unwrap();
++        let mut dst2 = write.open_table(DST2).unwrap();
++        dst2.insert(2, b"dst2".as_slice()).unwrap();
++        let mut empty = write
++            .open_table(TableDefinition::<u64, &[u8]>::new("empty_clone"))
++            .unwrap();
++        assert!(empty.is_empty().unwrap());
++        empty.insert(9, b"x".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++    assert_eq!(contents(&db, SRC)[&1], value(1));
++    assert_eq!(contents(&db, SRC)[&2], value(2));
++    assert_eq!(contents(&db, DST)[&1], b"dst".to_vec());
++    assert_eq!(contents(&db, DST)[&2], value(2));
++    assert_eq!(contents(&db, DST2)[&1], value(1));
++    assert_eq!(contents(&db, DST2)[&2], b"dst2".to_vec());
++    assert!(contents(&db, OTHER).is_empty());
++    assert!(db.check_integrity().unwrap());
++}
++
++// ------------------------------------------------------------------------------------------ I1-I3
++
++#[test]
++fn writes_to_either_table_are_invisible_in_the_other() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.commit().unwrap();
++
++    let write = db.begin_write().unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        for i in (0..LARGE).step_by(7) {
++            dst.insert(i, b"dst".as_slice()).unwrap();
++        }
++        for i in (3..LARGE).step_by(11) {
++            dst.remove(i).unwrap();
++        }
++        dst.insert(LARGE + 1, b"dst-only".as_slice()).unwrap();
++    }
++    {
++        let mut src = write.open_table(SRC).unwrap();
++        for i in (0..LARGE).step_by(13) {
++            src.insert(i, b"src".as_slice()).unwrap();
++        }
++        src.remove(5).unwrap();
++    }
++    write.commit().unwrap();
++
++    let mut expected_src = expected_large();
++    let mut expected_dst = expected_large();
++    for i in (0..LARGE).step_by(7) {
++        expected_dst.insert(i, b"dst".to_vec());
++    }
++    for i in (3..LARGE).step_by(11) {
++        expected_dst.remove(&i);
++    }
++    expected_dst.insert(LARGE + 1, b"dst-only".to_vec());
++    for i in (0..LARGE).step_by(13) {
++        expected_src.insert(i, b"src".to_vec());
++    }
++    expected_src.remove(&5);
++    assert_eq!(contents(&db, SRC), expected_src);
++    assert_eq!(contents(&db, DST), expected_dst);
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn independence_survives_reopening_the_database() {
++    let tmpfile = create_tempfile();
++    {
++        let db = Database::create(tmpfile.path()).unwrap();
++        fill(&db, SRC, LARGE);
++        let write = db.begin_write().unwrap();
++        write.clone_table(SRC, DST).unwrap();
++        write.commit().unwrap();
++    }
++    let mut db = Database::open(tmpfile.path()).unwrap();
++    assert!(db.check_integrity().unwrap());
++    let write = db.begin_write().unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.insert(10, b"after reopen".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++    drop(db);
++    let mut db = Database::open(tmpfile.path()).unwrap();
++    assert_eq!(contents(&db, SRC), expected_large());
++    assert_eq!(contents(&db, DST)[&10], b"after reopen".to_vec());
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn bulk_and_in_place_operations_on_a_clone_are_independent() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.retain(|k, _| k % 3 != 0).unwrap();
++        let extracted: Vec<u64> = dst
++            .extract_if(|k, _| k % 5 == 1)
++            .unwrap()
++            .map(|entry| entry.unwrap().0.value())
++            .collect();
++        assert!(!extracted.is_empty());
++        let (first, _) = dst.pop_first().unwrap().unwrap();
++        // 0 and 1 were removed by retain() and extract_if()
++        assert_eq!(first.value(), 2);
++        drop(first);
++        dst.pop_last().unwrap().unwrap();
++        let mut guard = dst.get_mut(4).unwrap().unwrap();
++        guard.insert(b"in place".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++
++    let mut expected_dst: BTreeMap<u64, Vec<u8>> = expected_large()
++        .into_iter()
++        .filter(|(k, _)| k % 3 != 0 && k % 5 != 1)
++        .collect();
++    expected_dst.pop_first();
++    expected_dst.pop_last();
++    expected_dst.insert(4, b"in place".to_vec());
++    assert_eq!(contents(&db, DST), expected_dst);
++    assert_eq!(contents(&db, SRC), expected_large());
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn deleting_either_table_leaves_the_other_intact() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.clone_table(SRC, DST2).unwrap();
++    write.commit().unwrap();
++
++    let write = db.begin_write().unwrap();
++    assert!(write.delete_table(SRC).unwrap());
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST), expected_large());
++    assert!(db.check_integrity().unwrap());
++
++    let write = db.begin_write().unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.insert(1, b"still writable".as_slice()).unwrap();
++    }
++    assert!(write.delete_table(DST2).unwrap());
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST)[&1], b"still writable".to_vec());
++    assert_eq!(contents(&db, DST).len() as u64, LARGE);
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn renaming_either_table_leaves_the_other_intact() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 3000);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.rename_table(SRC, OTHER).unwrap();
++    {
++        let mut other = write.open_table(OTHER).unwrap();
++        other.insert(1, b"renamed".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST)[&1], value(1));
++    assert_eq!(contents(&db, OTHER)[&1], b"renamed".to_vec());
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn multimap_clone_is_independent() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    let write = db.begin_write().unwrap();
++    {
++        let mut src = write.open_multimap_table(MSRC).unwrap();
++        for k in 0..200 {
++            for v in 0..3 {
++                src.insert(k, k * 10 + v).unwrap();
++            }
++        }
++    }
++    write.commit().unwrap();
++    let write = db.begin_write().unwrap();
++    write.clone_multimap_table(MSRC, MDST).unwrap();
++    {
++        let mut dst = write.open_multimap_table(MDST).unwrap();
++        dst.insert(1, 999).unwrap();
++        dst.remove(2, 20).unwrap();
++        dst.remove_all(3).unwrap();
++        dst.insert(500, 5).unwrap();
++    }
++    write.commit().unwrap();
++    let src = multimap_contents(&db, MSRC);
++    let dst = multimap_contents(&db, MDST);
++    assert_eq!(src[&1], BTreeSet::from([10, 11, 12]));
++    assert_eq!(dst[&1], BTreeSet::from([10, 11, 12, 999]));
++    assert_eq!(src[&2], BTreeSet::from([20, 21, 22]));
++    assert_eq!(dst[&2], BTreeSet::from([21, 22]));
++    assert!(src.contains_key(&3) && !dst.contains_key(&3));
++    assert!(!src.contains_key(&500) && dst.contains_key(&500));
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn multimap_large_value_collections_are_independent() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    let write = db.begin_write().unwrap();
++    {
++        let mut src = write.open_multimap_table(MSRC).unwrap();
++        // Thousands of values per key: stored as nested trees
++        for k in 0..3 {
++            for v in 0..5000 {
++                src.insert(k, v).unwrap();
++            }
++        }
++    }
++    write.commit().unwrap();
++    let write = db.begin_write().unwrap();
++    write.clone_multimap_table(MSRC, MDST).unwrap();
++    write.commit().unwrap();
++
++    let write = db.begin_write().unwrap();
++    {
++        let mut src = write.open_multimap_table(MSRC).unwrap();
++        for v in (0..5000).step_by(2) {
++            src.remove(0, v).unwrap();
++        }
++        src.insert(1, 100000).unwrap();
++        let removed: BTreeSet<u64> =
++            src.remove_all(2).unwrap().map(|v| v.unwrap().value()).collect();
++        assert_eq!(removed.len(), 5000);
++    }
++    write.commit().unwrap();
++    let src = multimap_contents(&db, MSRC);
++    let dst = multimap_contents(&db, MDST);
++    assert_eq!(src[&0].len(), 2500);
++    assert_eq!(dst[&0].len(), 5000);
++    assert!(src[&1].contains(&100000) && !dst[&1].contains(&100000));
++    assert!(!src.contains_key(&2));
++    assert_eq!(dst[&2], (0..5000).collect::<BTreeSet<u64>>());
++    assert!(db.check_integrity().unwrap());
++
++    let write = db.begin_write().unwrap();
++    assert!(write.delete_multimap_table(MSRC).unwrap());
++    write.commit().unwrap();
++    assert_eq!(multimap_contents(&db, MDST)[&1].len(), 5000);
++    assert!(db.check_integrity().unwrap());
++}
++
++// ------------------------------------------------------------------------------------------ P1-P4
++
++#[test]
++fn cloning_does_not_copy_pages() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    let source_pages = write.stats().unwrap().leaf_pages();
++    assert!(source_pages >= 500, "test table too small: {source_pages}");
++    let before = write.stats().unwrap().allocated_pages();
++    write.clone_table(SRC, DST).unwrap();
++    let after = write.stats().unwrap().allocated_pages();
++    assert!(
++        after - before <= 16,
++        "cloning a table of {source_pages} leaf pages allocated {} pages",
++        after - before
++    );
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST), expected_large());
++}
++
++#[test]
++fn a_single_edit_after_a_clone_copies_only_a_path() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.commit().unwrap();
++
++    for (definition, key) in [(DST, 1234), (SRC, 15000)] {
++        let write = db.begin_write().unwrap();
++        {
++            let mut table = write.open_table(definition).unwrap();
++            let before = write.stats().unwrap().allocated_pages();
++            table.insert(key, b"edited".as_slice()).unwrap();
++            let after = write.stats().unwrap().allocated_pages();
++            assert!(
++                after - before <= 64,
++                "one insert into {} allocated {} pages",
++                definition.name(),
++                after - before
++            );
++        }
++        write.commit().unwrap();
++    }
++    assert_eq!(contents(&db, DST)[&1234], b"edited".to_vec());
++    assert_eq!(contents(&db, SRC)[&1234], value(1234));
++    assert_eq!(contents(&db, SRC)[&15000], b"edited".to_vec());
++    assert_eq!(contents(&db, DST)[&15000], value(15000));
++}
++
++#[test]
++fn deleting_every_copy_reclaims_all_pages() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    let write = db.begin_write().unwrap();
++    write.commit().unwrap();
++    let baseline = allocated_pages(&db);
++
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.commit().unwrap();
++    let write = db.begin_write().unwrap();
++    write.clone_table(DST, DST2).unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        for i in (0..LARGE).step_by(3) {
++            dst.insert(i, b"x".as_slice()).unwrap();
++        }
++    }
++    {
++        let mut src = write.open_table(SRC).unwrap();
++        for i in (0..LARGE).step_by(5) {
++            src.remove(i).unwrap();
++        }
++    }
++    write.commit().unwrap();
++
++    let write = db.begin_write().unwrap();
++    assert!(write.delete_table(SRC).unwrap());
++    assert!(write.delete_table(DST2).unwrap());
++    assert!(write.delete_table(DST).unwrap());
++    write.commit().unwrap();
++    // Pages freed by a commit are reclaimed by the commits that follow it (as for any table)
++    for _ in 0..2 {
++        let write = db.begin_write().unwrap();
++        write.commit().unwrap();
++    }
++    let end = allocated_pages(&db);
++    assert!(end <= baseline + 2, "baseline {baseline} pages, after deleting all copies {end}");
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn deleting_every_multimap_copy_reclaims_all_pages() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    let write = db.begin_write().unwrap();
++    write.commit().unwrap();
++    let baseline = allocated_pages(&db);
++
++    let write = db.begin_write().unwrap();
++    {
++        let mut src = write.open_multimap_table(MSRC).unwrap();
++        for k in 0..4 {
++            for v in 0..3000 {
++                src.insert(k, v).unwrap();
++            }
++        }
++    }
++    write.commit().unwrap();
++    let write = db.begin_write().unwrap();
++    write.clone_multimap_table(MSRC, MDST).unwrap();
++    {
++        let mut dst = write.open_multimap_table(MDST).unwrap();
++        for v in 0..1000 {
++            dst.remove(1, v).unwrap();
++        }
++        dst.remove_all(2).unwrap();
++    }
++    write.commit().unwrap();
++    let write = db.begin_write().unwrap();
++    assert!(write.delete_multimap_table(MSRC).unwrap());
++    assert!(write.delete_multimap_table(MDST).unwrap());
++    write.commit().unwrap();
++    // Pages freed by a commit are reclaimed by the commits that follow it (as for any table)
++    for _ in 0..2 {
++        let write = db.begin_write().unwrap();
++        write.commit().unwrap();
++    }
++    let end = allocated_pages(&db);
++    assert!(end <= baseline + 2, "baseline {baseline} pages, after deleting all copies {end}");
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn shared_pages_stay_readable_until_the_last_reference_is_gone() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    write.commit().unwrap();
++
++    // A reader of the original state stays valid while both tables are rewritten and one deleted
++    let reader = db.begin_read().unwrap();
++    let write = db.begin_write().unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        for i in 0..LARGE {
++            dst.insert(i, b"new".as_slice()).unwrap();
++        }
++    }
++    assert!(write.delete_table(SRC).unwrap());
++    write.commit().unwrap();
++    // Further commits must not reuse pages the reader still needs
++    fill(&db, OTHER, LARGE);
++    let old_src: BTreeMap<u64, Vec<u8>> = reader
++        .open_table(SRC)
++        .unwrap()
++        .iter()
++        .unwrap()
++        .map(|e| {
++            let (k, v) = e.unwrap();
++            (k.value(), v.value().to_vec())
++        })
++        .collect();
++    assert_eq!(old_src, expected_large());
++    drop(reader);
++    assert!(contents(&db, DST).values().all(|v| v == b"new"));
++    assert!(db.check_integrity().unwrap());
++}
++
++// ------------------------------------------------------------------------------------------ V1-V3
++
++#[test]
++fn restoring_a_savepoint_from_before_the_clone_removes_it() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let baseline = allocated_pages(&db);
++    let mut write = db.begin_write().unwrap();
++    let savepoint = write.ephemeral_savepoint().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.insert(1, b"dst".as_slice()).unwrap();
++        let mut src = write.open_table(SRC).unwrap();
++        src.insert(2, b"src".as_slice()).unwrap();
++    }
++    write.restore_savepoint(&savepoint).unwrap();
++    write.commit().unwrap();
++    drop(savepoint);
++    assert!(!table_exists(&db, "dst"));
++    assert_eq!(contents(&db, SRC), expected_large());
++    for _ in 0..2 {
++        let write = db.begin_write().unwrap();
++        write.commit().unwrap();
++    }
++    assert!(allocated_pages(&db) <= baseline + 2);
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn restoring_a_savepoint_from_after_the_clone_restores_both_tables() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.insert(1, b"at savepoint".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++
++    let mut write = db.begin_write().unwrap();
++    let savepoint = write.ephemeral_savepoint().unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.insert(1, b"later".as_slice()).unwrap();
++        let mut src = write.open_table(SRC).unwrap();
++        src.remove(2).unwrap();
++    }
++    write.delete_table(SRC).unwrap();
++    write.restore_savepoint(&savepoint).unwrap();
++    {
++        let mut src = write.open_table(SRC).unwrap();
++        src.insert(3, b"after restore".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++    drop(savepoint);
++    let mut expected_src = expected_large();
++    expected_src.insert(3, b"after restore".to_vec());
++    let mut expected_dst = expected_large();
++    expected_dst.insert(1, b"at savepoint".to_vec());
++    assert_eq!(contents(&db, SRC), expected_src);
++    assert_eq!(contents(&db, DST), expected_dst);
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn persistent_savepoint_with_clones_survives_reopening() {
++    let tmpfile = create_tempfile();
++    let id = {
++        let db = Database::create(tmpfile.path()).unwrap();
++        fill(&db, SRC, LARGE);
++        let write = db.begin_write().unwrap();
++        write.clone_table(SRC, DST).unwrap();
++        write.commit().unwrap();
++        let write = db.begin_write().unwrap();
++        let id = write.persistent_savepoint().unwrap();
++        write.commit().unwrap();
++        let write = db.begin_write().unwrap();
++        {
++            let mut dst = write.open_table(DST).unwrap();
++            for i in 0..1000 {
++                dst.insert(i, b"changed".as_slice()).unwrap();
++            }
++        }
++        write.clone_table(DST, DST2).unwrap();
++        write.delete_table(SRC).unwrap();
++        write.commit().unwrap();
++        id
++    };
++    let mut db = Database::open(tmpfile.path()).unwrap();
++    let mut write = db.begin_write().unwrap();
++    let savepoint = write.get_persistent_savepoint(id).unwrap();
++    write.restore_savepoint(&savepoint).unwrap();
++    write.delete_persistent_savepoint(id).unwrap();
++    write.commit().unwrap();
++    drop(savepoint);
++    assert_eq!(contents(&db, SRC), expected_large());
++    assert_eq!(contents(&db, DST), expected_large());
++    assert!(!table_exists(&db, "dst2"));
++    assert!(db.check_integrity().unwrap());
++}
++
++// ------------------------------------------------------------------------------------------ K1-K3
++
++#[test]
++fn compaction_keeps_contents_and_does_not_duplicate_shared_pages() {
++    let tmpfile = create_tempfile();
++    let mut db = Database::create(tmpfile.path()).unwrap();
++    // A filler table first, so that the shared pages end up near the end of the file, above the holes the filler
++    // leaves when it is deleted: compaction then has every reason to move shared pages
++    fill(&db, OTHER, LARGE);
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        for i in (0..LARGE).step_by(40) {
++            dst.insert(i, b"d".as_slice()).unwrap();
++        }
++    }
++    write.commit().unwrap();
++    let write = db.begin_write().unwrap();
++    write.delete_table(OTHER).unwrap();
++    write.commit().unwrap();
++    for _ in 0..2 {
++        let write = db.begin_write().unwrap();
++        write.commit().unwrap();
++    }
++
++    let before = allocated_pages(&db);
++    let src = contents(&db, SRC);
++    let dst = contents(&db, DST);
++    while db.compact().unwrap() {}
++    let after = allocated_pages(&db);
++    assert!(after <= before, "compaction grew the database from {before} to {after} pages");
++    assert_eq!(contents(&db, SRC), src);
++    assert_eq!(contents(&db, DST), dst);
++    assert!(db.check_integrity().unwrap());
++
++    // Clones keep working after compaction
++    let write = db.begin_write().unwrap();
++    {
++        let mut src_table = write.open_table(SRC).unwrap();
++        src_table.insert(41, b"after compaction".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST)[&41], value(41));
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn clones_survive_recovery_after_an_unclean_shutdown() {
++    let tmpfile = create_tempfile();
++    let crashed = create_tempfile();
++    {
++        let db = Database::create(tmpfile.path()).unwrap();
++        fill(&db, SRC, LARGE);
++        let write = db.begin_write().unwrap();
++        write.clone_table(SRC, DST).unwrap();
++        {
++            let mut dst = write.open_table(DST).unwrap();
++            dst.insert(7, b"dst".as_slice()).unwrap();
++        }
++        write.commit().unwrap();
++        // Snapshot the file as an abrupt stop would leave it: committed, but never closed
++        std::fs::copy(tmpfile.path(), crashed.path()).unwrap();
++    }
++    let mut db = Database::open(crashed.path()).unwrap();
++    assert_eq!(contents(&db, SRC), expected_large());
++    let mut expected_dst = expected_large();
++    expected_dst.insert(7, b"dst".to_vec());
++    assert_eq!(contents(&db, DST), expected_dst);
++    assert!(db.check_integrity().unwrap());
++    let write = db.begin_write().unwrap();
++    {
++        let mut src = write.open_table(SRC).unwrap();
++        src.insert(7, b"src".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST)[&7], b"dst".to_vec());
++    assert!(db.check_integrity().unwrap());
++}
++
++// ------------------------------------------------------------------------------------------ F2-F4
++
++#[test]
++fn older_versions_refuse_a_file_with_clones() {
++    let tmpfile = create_tempfile();
++    {
++        let db = Database::create(tmpfile.path()).unwrap();
++        fill(&db, SRC, 100);
++        let write = db.begin_write().unwrap();
++        write.clone_table(SRC, DST).unwrap();
++        write.commit().unwrap();
++    }
++    let result = std::panic::catch_unwind(|| redb2_6::Database::open(tmpfile.path()).map(|_| ()));
++    assert!(
++        matches!(result, Ok(Err(_))),
++        "redb 2.6 must reject a file containing clones with an error"
++    );
++    // ... and this version still opens it
++    let mut db = Database::open(tmpfile.path()).unwrap();
++    assert!(db.check_integrity().unwrap());
++}
++
++#[test]
++fn file_stays_upgraded_after_all_clones_are_deleted() {
++    let tmpfile = create_tempfile();
++    {
++        let db = Database::create(tmpfile.path()).unwrap();
++        fill(&db, SRC, 100);
++        let write = db.begin_write().unwrap();
++        write.clone_table(SRC, DST).unwrap();
++        write.commit().unwrap();
++        let write = db.begin_write().unwrap();
++        write.delete_table(DST).unwrap();
++        write.commit().unwrap();
++        let write = db.begin_write().unwrap();
++        write.commit().unwrap();
++    }
++    let result = std::panic::catch_unwind(|| redb2_6::Database::open(tmpfile.path()).map(|_| ()));
++    assert!(matches!(result, Ok(Err(_))));
++    assert_eq!(contents(&Database::open(tmpfile.path()).unwrap(), SRC).len(), 100);
++}
++
++#[test]
++fn savepoint_from_before_the_upgrade_can_be_restored() {
++    let tmpfile = create_tempfile();
++    let id = {
++        let db = Database::create(tmpfile.path()).unwrap();
++        fill(&db, SRC, 1000);
++        let write = db.begin_write().unwrap();
++        let id = write.persistent_savepoint().unwrap();
++        write.commit().unwrap();
++        let write = db.begin_write().unwrap();
++        write.clone_table(SRC, DST).unwrap();
++        {
++            let mut src = write.open_table(SRC).unwrap();
++            src.insert(1, b"after".as_slice()).unwrap();
++        }
++        write.commit().unwrap();
++        id
++    };
++    let mut db = Database::open(tmpfile.path()).unwrap();
++    let mut write = db.begin_write().unwrap();
++    let savepoint = write.get_persistent_savepoint(id).unwrap();
++    write.restore_savepoint(&savepoint).unwrap();
++    write.delete_persistent_savepoint(id).unwrap();
++    write.commit().unwrap();
++    drop(savepoint);
++    assert!(!table_exists(&db, "dst"));
++    assert_eq!(contents(&db, SRC)[&1], value(1));
++    assert!(db.check_integrity().unwrap());
++    drop(db);
++    // Restoring does not downgrade the file
++    let result = std::panic::catch_unwind(|| redb2_6::Database::open(tmpfile.path()).map(|_| ()));
++    assert!(matches!(result, Ok(Err(_))));
++}
++
++// ------------------------------------------------------------------------------------------ errors
++
++#[test]
++fn cloning_a_missing_table_fails() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    let write = db.begin_write().unwrap();
++    assert!(matches!(
++        write.clone_table(SRC, DST),
++        Err(TableError::TableDoesNotExist(name)) if name == "src"
++    ));
++    assert!(matches!(
++        write.clone_multimap_table(MSRC, MDST),
++        Err(TableError::TableDoesNotExist(name)) if name == "msrc"
++    ));
++    write.commit().unwrap();
++    assert!(!table_exists(&db, "dst"));
++}
++
++#[test]
++fn cloning_onto_an_existing_table_or_itself_fails() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 10);
++    fill(&db, DST, 3);
++    let write = db.begin_write().unwrap();
++    {
++        let _ = write.open_multimap_table(MDST).unwrap();
++    }
++    assert!(matches!(
++        write.clone_table(SRC, DST),
++        Err(TableError::TableExists(name)) if name == "dst"
++    ));
++    assert!(matches!(
++        write.clone_table(SRC, SRC),
++        Err(TableError::TableExists(name)) if name == "src"
++    ));
++    // A multimap table of the destination's name exists
++    assert!(matches!(
++        write.clone_table(SRC, TableDefinition::<u64, &[u8]>::new("mdst")),
++        Err(TableError::TableExists(name)) if name == "mdst"
++    ));
++    write.commit().unwrap();
++    assert_eq!(contents(&db, DST).len(), 3);
++    assert_eq!(contents(&db, SRC).len(), 10);
++}
++
++#[test]
++fn cloning_with_the_wrong_kind_of_table_fails() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 10);
++    let write = db.begin_write().unwrap();
++    {
++        let mut msrc = write.open_multimap_table(MSRC).unwrap();
++        msrc.insert(1, 1).unwrap();
++    }
++    assert!(matches!(
++        write.clone_table(TableDefinition::<u64, u64>::new("msrc"), DST),
++        Err(TableError::TableIsMultimap(name)) if name == "msrc"
++    ));
++    assert!(matches!(
++        write.clone_multimap_table(MultimapTableDefinition::<u64, u64>::new("src"), MDST),
++        Err(TableError::TableIsNotMultimap(name)) if name == "src"
++    ));
++    write.commit().unwrap();
++    assert!(!table_exists(&db, "dst"));
++}
++
++#[test]
++fn cloning_an_open_table_fails_unless_its_handle_is_passed() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, 10);
++    let write = db.begin_write().unwrap();
++    {
++        let src = write.open_table(SRC).unwrap();
++        assert!(matches!(
++            write.clone_table(SRC, DST),
++            Err(TableError::TableAlreadyOpen(name, _)) if name == "src"
++        ));
++        // Passing the open table itself closes it and clones it
++        write.clone_table(src, DST).unwrap();
++    }
++    {
++        let mut dst = write.open_table(DST).unwrap();
++        dst.insert(100, b"x".as_slice()).unwrap();
++    }
++    write.commit().unwrap();
++    assert_eq!(contents(&db, SRC).len(), 10);
++    assert_eq!(contents(&db, DST).len(), 11);
++}
++
++#[test]
++fn clones_are_listed_and_internal_bookkeeping_is_not() {
++    let tmpfile = create_tempfile();
++    let db = Database::create(tmpfile.path()).unwrap();
++    fill(&db, SRC, LARGE);
++    let write = db.begin_write().unwrap();
++    write.clone_table(SRC, DST).unwrap();
++    {
++        let _ = write.open_multimap_table(MSRC).unwrap();
++    }
++    write.clone_multimap_table(MSRC, MDST).unwrap();
++    let mut names: Vec<String> = write
++        .list_tables()
++        .unwrap()
++        .map(|h| h.name().to_string())
++        .collect();
++    names.sort();
++    assert_eq!(names, ["dst", "src"]);
++    write.commit().unwrap();
++    let read = db.begin_read().unwrap();
++    let mut names: Vec<String> = read
++        .list_tables()
++        .unwrap()
++        .map(|h| h.name().to_string())
++        .collect();
++    names.sort();
++    assert_eq!(names, ["dst", "src"]);
++    let mut multimap_names: Vec<String> = read
++        .list_multimap_tables()
++        .unwrap()
++        .map(|h| h.name().to_string())
++        .collect();
++    multimap_names.sort();
++    assert_eq!(multimap_names, ["mdst", "msrc"]);
++}

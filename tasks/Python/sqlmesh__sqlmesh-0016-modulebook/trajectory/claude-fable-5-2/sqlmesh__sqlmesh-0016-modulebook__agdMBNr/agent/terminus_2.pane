@@ -1,0 +1,2327 @@
+[?2004hroot@5cda1781114f:/app# cd /app && git log --oneline | head -3 && git status --short | head && ls sqlmesh/core/config && grep -n "_load_python_models\|def _load_models\|def load\b\|def _load\b\|cache_dir\|use_project_index\|model_fqns" sqlmesh/core/loader.py | head -80
+[?2004lf180e03f fix(ci): wait for blocking (#6146)
+3891d65a fix(clickhouse): suppress ON CLUSTER for object DDL in a Replicated database (#6003)
+d60480e3 fix(ci): isolate model-loading fork tests (#6145)
+__init__.py  categorizer.py  connection.py  format.py	janitor.py  loader.py	  model.py   plan.py  run.py	    ui.py
+base.py      common.py	     dbt.py	    gateway.py	linter.py   migration.py  naming.py  root.py  scheduler.py
+71:    indexed_model_fqns: t.Optional[t.Set[str]] = None
+195:    def load(
+197:        model_fqns: t.Optional[t.Set[str]] = None,
+198:        use_project_index: bool = False,
+204:            model_fqns: Optional model names to load. Loaders that support partial loading
+206:            use_project_index: Whether to use and maintain the persistent project model index.
+244:            models, indexed_model_fqns = self._load_models(
+250:                model_fqns,
+251:                use_project_index,
+276:                indexed_model_fqns=indexed_model_fqns,
+298:    def _load_models(
+305:        model_fqns: t.Optional[t.Set[str]] = None,
+306:        use_project_index: bool = False,
+352:        def _load(path: Path) -> t.List[Model]:
+551:    def _load_models(
+558:        model_fqns: t.Optional[t.Set[str]] = None,
+559:        use_project_index: bool = False,
+567:            self._selected_model_paths(model_fqns) if use_project_index and model_fqns else None
+569:        selected_paths, indexed_model_fqns = selected_model_index or (None, None)
+581:        python_models = self._load_python_models(
+597:        if use_project_index and selected_paths is None:
+599:        return models, indexed_model_fqns
+605:            self.context.cache_dir
+637:        self, model_fqns: t.Set[str]
+676:        selected = {fqn for fqn in model_fqns if fqn in model_to_path}
+810:    def _load_python_models(
+1069:            self._model_cache = ModelCache(self._loader.context.cache_dir)
+[?2004hroot@5cda1781114f:/app# sed -n 1,60p sqlmesh/core/loader.py; sed -n 185,300p sqlmesh/core/loader.py
+[?2004lfrom __future__ import annotations
+
+import abc
+import glob
+import itertools
+import json
+import linecache
+import os
+import re
+import tempfile
+import typing as t
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from pydantic import ValidationError
+import concurrent.futures
+
+from sqlglot.errors import SqlglotError
+from sqlglot import exp
+from sqlglot.helper import subclasses
+
+from sqlmesh.core import constants as c
+from sqlmesh.core.audit import Audit, ModelAudit, StandaloneAudit, load_multiple_audits
+from sqlmesh.core.console import Console
+from sqlmesh.core.dialect import parse
+from sqlmesh.core.environment import EnvironmentStatements
+from sqlmesh.core.linter.rule import Rule
+from sqlmesh.core.linter.definition import RuleSet
+from sqlmesh.core.macros import MacroRegistry, macro
+from sqlmesh.core.metric import Metric, MetricMeta, expand_metrics, load_metric_ddl
+from sqlmesh.core.model import (
+    Model,
+    ModelCache,
+    create_external_model,
+    load_sql_based_models,
+)
+from sqlmesh.core.model import model as model_registry
+from sqlmesh.core.model.common import make_python_env
+from sqlmesh.core.signal import signal
+from sqlmesh.core.test import ModelTestMetadata
+from sqlmesh.utils import UniqueKeyDict, sys_path
+from sqlmesh.utils.errors import ConfigError
+from sqlmesh.utils.hashing import crc32
+from sqlmesh.utils.jinja import JinjaMacroRegistry, MacroExtractor
+from sqlmesh.utils.metaprogramming import import_python_file
+from sqlmesh.utils.pydantic import validation_error_message
+from sqlmesh.utils.process import create_process_pool_executor
+from sqlmesh.utils.yaml import YAML, load as yaml_load
+
+
+if t.TYPE_CHECKING:
+    from sqlmesh.core.context import GenericContext
+
+
+GATEWAY_PATTERN = re.compile(r"gateway:\s*([^\s]+)")
+
+
+@dataclass
+class LoadedProject:
+    macros: MacroRegistry
+        self._variables_by_gateway: t.Dict[str, t.Dict[str, t.Any]] = {}
+        self._console = get_console()
+
+        self.config_essentials = {
+            "project": self.config.project,
+            "variables": self.config.variables,
+            "gateways": self.config.gateways,
+        }
+        _init_model_defaults(self.config_essentials, self.context.selected_gateway)
+
+    def load(
+        self,
+        model_fqns: t.Optional[t.Set[str]] = None,
+        use_project_index: bool = False,
+    ) -> LoadedProject:
+        """
+        Loads all macros and models in the context's path.
+
+        Args:
+            model_fqns: Optional model names to load. Loaders that support partial loading
+                also include these models' transitive upstream dependencies.
+            use_project_index: Whether to use and maintain the persistent project model index.
+
+        Returns:
+            A loaded project object.
+        """
+        with sys_path(self.config_path):
+            # python files are cached by the system
+            # need to manually clear here so we can reload macros
+            linecache.clearcache()
+            self._path_mtimes.clear()
+
+            self._load_materializations()
+            signals = self._load_signals()
+
+            config_mtimes: t.Dict[Path, t.List[float]] = defaultdict(list)
+
+            for config_file in self.config_path.glob("config.*"):
+                self._track_file(config_file)
+                config_mtimes[self.config_path].append(self._path_mtimes[config_file])
+
+            for config_file in c.SQLMESH_PATH.glob("config.*"):
+                self._track_file(config_file)
+                config_mtimes[c.SQLMESH_PATH].append(self._path_mtimes[config_file])
+
+            self._config_mtimes = {path: max(mtimes) for path, mtimes in config_mtimes.items()}
+
+            macros, jinja_macros = self._load_scripts()
+            audits: UniqueKeyDict[str, ModelAudit] = UniqueKeyDict("audits")
+            standalone_audits: UniqueKeyDict[str, StandaloneAudit] = UniqueKeyDict(
+                "standalone_audits"
+            )
+
+            for name, audit in self._load_audits(macros=macros, jinja_macros=jinja_macros).items():
+                if isinstance(audit, ModelAudit):
+                    audits[name] = audit
+                else:
+                    standalone_audits[name] = audit
+
+            models, indexed_model_fqns = self._load_models(
+                macros,
+                jinja_macros,
+                self.context.selected_gateway,
+                audits,
+                signals,
+                model_fqns,
+                use_project_index,
+            )
+
+            metrics = self._load_metrics()
+
+            requirements, excluded_requirements = self._load_requirements()
+
+            environment_statements = self._load_environment_statements(macros=macros)
+
+            user_rules = self._load_linting_rules()
+
+            model_test_metadata = self.load_model_tests()
+
+            project = LoadedProject(
+                macros=macros,
+                jinja_macros=jinja_macros,
+                models=models,
+                audits=audits,
+                standalone_audits=standalone_audits,
+                metrics=expand_metrics(metrics),
+                requirements=requirements,
+                excluded_requirements=excluded_requirements,
+                environment_statements=environment_statements,
+                user_rules=user_rules,
+                model_test_metadata=model_test_metadata,
+                indexed_model_fqns=indexed_model_fqns,
+            )
+            return project
+
+    def reload_needed(self) -> bool:
+        """
+        Checks for any modifications to the files the macros and models depend on
+        since the last load.
+
+        Returns:
+            True if a modification is found; False otherwise
+        """
+        return any(
+            not path.exists() or path.stat().st_mtime > initial_mtime
+            for path, initial_mtime in self._path_mtimes.copy().items()
+        )
+
+    @abc.abstractmethod
+    def _load_scripts(self) -> t.Tuple[MacroRegistry, JinjaMacroRegistry]:
+        """Loads all user defined macros."""
+
+    @abc.abstractmethod
+    def _load_models(
+        self,
+        macros: MacroRegistry,
+[?2004hroot@5cda1781114f:/app# sed -n 545,640p sqlmesh/core/loader.py; sed -n 800,900p sqlmesh/core/loader.py
+[?2004l
+        macros = macro.get_registry()
+        macro.set_registry(standard_macros)
+
+        return macros, jinja_macros
+
+    def _load_models(
+        self,
+        macros: MacroRegistry,
+        jinja_macros: JinjaMacroRegistry,
+        gateway: t.Optional[str],
+        audits: UniqueKeyDict[str, ModelAudit],
+        signals: UniqueKeyDict[str, signal],
+        model_fqns: t.Optional[t.Set[str]] = None,
+        use_project_index: bool = False,
+    ) -> t.Tuple[UniqueKeyDict[str, Model], t.Optional[t.Set[str]]]:
+        """
+        Loads all of the models within the model directory with their associated
+        audits into a Dict and creates the dag
+        """
+        cache = SqlMeshLoader._Cache(self, self.config_path)
+        selected_model_index = (
+            self._selected_model_paths(model_fqns) if use_project_index and model_fqns else None
+        )
+        selected_paths, indexed_model_fqns = selected_model_index or (None, None)
+
+        sql_models = self._load_sql_models(
+            macros,
+            jinja_macros,
+            audits,
+            signals,
+            cache,
+            gateway,
+            selected_paths=selected_paths,
+        )
+        external_models = self._load_external_models(audits, cache, gateway)
+        python_models = self._load_python_models(
+            macros,
+            jinja_macros,
+            audits,
+            signals,
+            selected_paths=selected_paths,
+        )
+
+        all_model_names = list(sql_models) + list(external_models) + list(python_models)
+        duplicates = [name for name, count in Counter(all_model_names).items() if count > 1]
+        if duplicates:
+            raise ConfigError(f"Duplicate model name(s) found: {', '.join(duplicates)}.")
+
+        models: UniqueKeyDict[str, Model] = UniqueKeyDict(
+            "models", **sql_models, **external_models, **python_models
+        )
+        if use_project_index and selected_paths is None:
+            self._write_model_index(models)
+        return models, indexed_model_fqns
+
+    @property
+    def _model_index_path(self) -> Path:
+        project_path_hash = crc32([str(self.config_path.resolve())])
+        return (
+            self.context.cache_dir
+            / f"{self.config.project or 'default'}_{project_path_hash}_model_index.json"
+        )
+
+    def _model_index_id(self) -> t.List[t.Optional[t.Union[str, int, float]]]:
+        return [
+            self.MODEL_INDEX_VERSION,
+            self.config.fingerprint,
+            self.context.default_catalog,
+            self.context.gateway or self.config.default_gateway_name,
+            self._macros_max_mtime,
+            self._signals_max_mtime,
+            self._audits_max_mtime,
+            self._config_mtimes.get(self.config_path),
+            self._config_mtimes.get(c.SQLMESH_PATH),
+        ]
+
+    def _model_paths(self) -> t.Set[Path]:
+        paths: t.Set[Path] = set()
+        for extension in (".sql", ".py"):
+            paths.update(
+                path
+                for path in self._glob_paths(
+                    self.config_path / c.MODELS,
+                    ignore_patterns=self.config.ignore_patterns,
+                    extension=extension,
+                )
+                if os.path.getsize(path)
+            )
+        return paths
+
+    def _selected_model_paths(
+        self, model_fqns: t.Set[str]
+    ) -> t.Optional[t.Tuple[t.Set[Path], t.Set[str]]]:
+        try:
+            index = json.loads(self._model_index_path.read_text(encoding="utf-8"))
+                                    path,
+                                )
+                            elif model.enabled:
+                                model._path = path
+                                models[model.fqn] = model
+                    except Exception as ex:
+                        raise ConfigError(self._failed_to_load_model_error(path, ex), path)
+
+        return models
+
+    def _load_python_models(
+        self,
+        macros: MacroRegistry,
+        jinja_macros: JinjaMacroRegistry,
+        audits: UniqueKeyDict[str, ModelAudit],
+        signals: UniqueKeyDict[str, signal],
+        selected_paths: t.Optional[t.Set[Path]] = None,
+    ) -> UniqueKeyDict[str, Model]:
+        """Loads the python models into a Dict"""
+        models: UniqueKeyDict[str, Model] = UniqueKeyDict("models")
+        registry = model_registry.registry()
+        registry.clear()
+        registered: t.Set[str] = set()
+
+        model_registry._dialect = self.config.model_defaults.dialect
+        try:
+            for path in self._glob_paths(
+                self.config_path / c.MODELS,
+                ignore_patterns=self.config.ignore_patterns,
+                extension=".py",
+            ):
+                if selected_paths is not None and path not in selected_paths:
+                    continue
+                if not os.path.getsize(path):
+                    continue
+
+                self._track_file(path)
+                try:
+                    import_python_file(path, self.config_path)
+                    new = registry.keys() - registered
+                    registered |= new
+                    for name in new:
+                        for model in registry[name].models(
+                            get_variables,
+                            path=path,
+                            module_path=self.config_path,
+                            defaults=self.config.model_defaults.dict(),
+                            macros=macros,
+                            jinja_macros=jinja_macros,
+                            dialect=self.config.model_defaults.dialect,
+                            time_column_format=self.config.time_column_format,
+                            physical_schema_mapping=self.config.physical_schema_mapping,
+                            project=self.config.project,
+                            default_catalog=self.context.default_catalog,
+                            infer_names=self.config.model_naming.infer_names,
+                            audit_definitions=audits,
+                            signal_definitions=signals,
+                            default_catalog_per_gateway=self.context.default_catalog_per_gateway,
+                            virtual_environment_mode=self.config.virtual_environment_mode,
+                        ):
+                            if model.enabled:
+                                models[model.fqn] = model
+                except Exception as ex:
+                    raise ConfigError(self._failed_to_load_model_error(path, ex), path)
+
+        finally:
+            model_registry._dialect = None
+
+        return models
+
+    def load_materializations(self) -> None:
+        with sys_path(self.config_path):
+            self._load_materializations()
+
+    def _load_materializations(self) -> None:
+        for path in self._glob_paths(
+            self.config_path / c.MATERIALIZATIONS,
+            ignore_patterns=self.config.ignore_patterns,
+            extension=".py",
+        ):
+            if os.path.getsize(path):
+                import_python_file(path, self.config_path)
+
+    def _load_signals(self) -> UniqueKeyDict[str, signal]:
+        """Loads signals for the built-in scheduler."""
+
+        base_signals = signal.get_registry()
+
+        signals_max_mtime: t.Optional[float] = None
+
+        for path in self._glob_paths(
+            self.config_path / c.SIGNALS,
+            ignore_patterns=self.config.ignore_patterns,
+            extension=".py",
+        ):
+            if os.path.getsize(path):
+                self._track_file(path)
+                signal_file_mtime = self._path_mtimes[path]
+                signals_max_mtime = (
+                    max(signals_max_mtime, signal_file_mtime)
+                    if signals_max_mtime
+[?2004hroot@5cda1781114f:/app# clear; sed -n 551,600p sqlmesh/core/loader.py; grep -n "def import_python_file" -A25 sqlmesh/utils/metaprogramming.py
+[?2004l[H[J[3J    def _load_models(
+        self,
+        macros: MacroRegistry,
+        jinja_macros: JinjaMacroRegistry,
+        gateway: t.Optional[str],
+        audits: UniqueKeyDict[str, ModelAudit],
+        signals: UniqueKeyDict[str, signal],
+        model_fqns: t.Optional[t.Set[str]] = None,
+        use_project_index: bool = False,
+    ) -> t.Tuple[UniqueKeyDict[str, Model], t.Optional[t.Set[str]]]:
+        """
+        Loads all of the models within the model directory with their associated
+        audits into a Dict and creates the dag
+        """
+        cache = SqlMeshLoader._Cache(self, self.config_path)
+        selected_model_index = (
+            self._selected_model_paths(model_fqns) if use_project_index and model_fqns else None
+        )
+        selected_paths, indexed_model_fqns = selected_model_index or (None, None)
+
+        sql_models = self._load_sql_models(
+            macros,
+            jinja_macros,
+            audits,
+            signals,
+            cache,
+            gateway,
+            selected_paths=selected_paths,
+        )
+        external_models = self._load_external_models(audits, cache, gateway)
+        python_models = self._load_python_models(
+            macros,
+            jinja_macros,
+            audits,
+            signals,
+            selected_paths=selected_paths,
+        )
+
+        all_model_names = list(sql_models) + list(external_models) + list(python_models)
+        duplicates = [name for name, count in Counter(all_model_names).items() if count > 1]
+        if duplicates:
+            raise ConfigError(f"Duplicate model name(s) found: {', '.join(duplicates)}.")
+
+        models: UniqueKeyDict[str, Model] = UniqueKeyDict(
+            "models", **sql_models, **external_models, **python_models
+        )
+        if use_project_index and selected_paths is None:
+            self._write_model_index(models)
+        return models, indexed_model_fqns
+
+702:def import_python_file(path: Path, relative_base: Path = Path()) -> types.ModuleType:
+703-    relative_path = path.absolute().relative_to(relative_base.absolute())
+704-    module_name = str(relative_path.with_suffix("")).replace(os.path.sep, ".")
+705-
+706-    # remove the entire module hierarchy in case they were already loaded
+707-    parts = module_name.split(".")
+708-    for i in range(len(parts)):
+709-        sys.modules.pop(".".join(parts[0 : i + 1]), None)
+710-
+711-    return importlib.import_module(module_name)
+[?2004hroot@5cda1781114f:/app# grep -n "cache_dir\|def plan_builder\|def plan\b\|def load\b\|def _load\b\|self._loaders\|PlanError\|def table_name\|^from\|^import\|def config\b\|self.path\b\|def clear_caches\|_loaded\b" sqlmesh/core/context.py | head -150
+[?2004l13:from sqlmesh.core.context import Context
+21:from sqlmesh.core.context import Context
+28:from sqlmesh.core.context import Context
+34:from __future__ import annotations
+36:import abc
+37:import collections
+38:import logging
+39:import os.path
+40:import sys
+41:import time
+42:import traceback
+43:import typing as t
+44:from functools import cached_property
+45:from io import StringIO
+46:from itertools import chain
+47:from pathlib import Path
+48:from shutil import rmtree
+49:from types import MappingProxyType
+50:from datetime import datetime
+52:from sqlglot import Dialect, exp
+53:from sqlglot.helper import first
+54:from sqlglot.lineage import GraphHTML
+56:from sqlmesh.core import analytics
+57:from sqlmesh.core import constants as c
+58:from sqlmesh.core.analytics import python_api_analytics
+59:from sqlmesh.core.audit import Audit, ModelAudit, StandaloneAudit
+60:from sqlmesh.core.config import (
+65:from sqlmesh.core.config.connection import ConnectionConfig
+66:from sqlmesh.core.config.loader import C
+67:from sqlmesh.core.config.root import RegexKeyDict
+68:from sqlmesh.core.console import get_console
+69:from sqlmesh.core.context_diff import ContextDiff
+70:from sqlmesh.core.dialect import (
+78:from sqlmesh.core.engine_adapter import EngineAdapter
+79:from sqlmesh.core.environment import Environment, EnvironmentNamingInfo, EnvironmentStatements
+80:from sqlmesh.core.loader import Loader
+81:from sqlmesh.core.linter.definition import AnnotatedRuleViolation, Linter
+82:from sqlmesh.core.linter.rules import BUILTIN_RULES
+83:from sqlmesh.core.macros import ExecutableOrMacro, macro
+84:from sqlmesh.core.metric import Metric, rewrite
+85:from sqlmesh.core.model import Model, update_model_schemas
+86:from sqlmesh.core.config.model import ModelDefaultsConfig
+87:from sqlmesh.core.notification_target import (
+92:from sqlmesh.core.plan import Plan, PlanBuilder, SnapshotIntervals, PlanExplainer
+93:from sqlmesh.core.plan.definition import UserProvidedFlags
+94:from sqlmesh.core.reference import ReferenceGraph
+95:from sqlmesh.core.scheduler import Scheduler, CompletionStatus
+96:from sqlmesh.core.schema_loader import create_external_models_file
+97:from sqlmesh.core.selector import Selector, NativeSelector
+98:from sqlmesh.core.snapshot import (
+106:from sqlmesh.core.snapshot.definition import get_next_model_interval_start
+107:from sqlmesh.core.state_sync import (
+113:from sqlmesh.core.janitor import cleanup_expired_views, delete_expired_snapshots
+114:from sqlmesh.core.table_diff import TableDiff
+115:from sqlmesh.core.test import (
+123:from sqlmesh.core.user import User
+124:from sqlmesh.utils import CorrelationId, UniqueKeyDict, Verbosity, unique
+125:from sqlmesh.utils.concurrency import concurrent_apply_to_values
+126:from sqlmesh.utils.dag import DAG
+127:from sqlmesh.utils.date import (
+136:from sqlmesh.utils.errors import (
+139:    PlanError,
+141:    UncategorizedPlanError,
+144:from sqlmesh.utils.config import print_config
+145:from sqlmesh.utils.jinja import JinjaMacroRegistry
+146:from sqlmesh.utils.windows import IS_WINDOWS, fix_windows_path
+422:        self._loaded: bool = False
+427:        self.path, self.config = t.cast(t.Tuple[Path, C], next(iter(self.configs.items())))
+458:        self._loaders = [
+568:            cache_dir=self.cache_dir,
+645:        if any(loader.reload_needed() for loader in self._loaders):
+648:    def load(
+671:            for loader in self._loaders
+689:        for loader, project in zip(self._loaders, loaded_projects):
+779:        analytics.collector.on_project_loaded(
+791:        self._loaded = True
+834:            cache_dir=self.cache_dir,
+1150:        return self.config, self.path
+1413:    def plan(
+1553:    def plan_builder(
+1672:            raise PlanError("Cannot combine --skip-tests with --test-changed-only.")
+1736:                raise PlanError(
+1755:            raise PlanError(
+1933:            raise UncategorizedPlanError("Can't apply a plan with uncategorized changes.")
+2392:                project_path=self.path,
+2790:    def table_name(
+2830:    def clear_caches(self) -> None:
+2832:        paths_to_remove.append(self.cache_dir)
+2927:            raise PlanError(
+3009:    def cache_dir(self) -> Path:
+3010:        if self.config.cache_dir:
+3011:            cache_path = Path(self.config.cache_dir)
+3014:            return self.path / cache_path
+3017:        return self.path / c.CACHE
+3334:            context_path=self.path,
+3338:            cache_dir=self.cache_dir,
+3358:        if not self._loaded:
+3359:            for loader in self._loaders:
+3384:            for loader in self._loaders
+3628:        if not self._loaded or target_fqns is not None:
+[?2004hroot@5cda1781114f:/app# clear; sed -n 551,600p sqlmesh/core/loader.py
+[?2004l[H[J[3J    def _load_models(
+        self,
+        macros: MacroRegistry,
+        jinja_macros: JinjaMacroRegistry,
+        gateway: t.Optional[str],
+        audits: UniqueKeyDict[str, ModelAudit],
+        signals: UniqueKeyDict[str, signal],
+        model_fqns: t.Optional[t.Set[str]] = None,
+        use_project_index: bool = False,
+    ) -> t.Tuple[UniqueKeyDict[str, Model], t.Optional[t.Set[str]]]:
+        """
+        Loads all of the models within the model directory with their associated
+        audits into a Dict and creates the dag
+        """
+        cache = SqlMeshLoader._Cache(self, self.config_path)
+        selected_model_index = (
+            self._selected_model_paths(model_fqns) if use_project_index and model_fqns else None
+        )
+        selected_paths, indexed_model_fqns = selected_model_index or (None, None)
+
+        sql_models = self._load_sql_models(
+            macros,
+            jinja_macros,
+            audits,
+            signals,
+            cache,
+            gateway,
+            selected_paths=selected_paths,
+        )
+        external_models = self._load_external_models(audits, cache, gateway)
+        python_models = self._load_python_models(
+            macros,
+            jinja_macros,
+            audits,
+            signals,
+            selected_paths=selected_paths,
+        )
+
+        all_model_names = list(sql_models) + list(external_models) + list(python_models)
+        duplicates = [name for name, count in Counter(all_model_names).items() if count > 1]
+        if duplicates:
+            raise ConfigError(f"Duplicate model name(s) found: {', '.join(duplicates)}.")
+
+        models: UniqueKeyDict[str, Model] = UniqueKeyDict(
+            "models", **sql_models, **external_models, **python_models
+        )
+        if use_project_index and selected_paths is None:
+            self._write_model_index(models)
+        return models, indexed_model_fqns
+
+[?2004hroot@5cda1781114f:/app# grep -n "def import_python_file" -A22 sqlmesh/utils/metaprogramming.py
+[?2004l702:def import_python_file(path: Path, relative_base: Path = Path()) -> types.ModuleType:
+703-    relative_path = path.absolute().relative_to(relative_base.absolute())
+704-    module_name = str(relative_path.with_suffix("")).replace(os.path.sep, ".")
+705-
+706-    # remove the entire module hierarchy in case they were already loaded
+707-    parts = module_name.split(".")
+708-    for i in range(len(parts)):
+709-        sys.modules.pop(".".join(parts[0 : i + 1]), None)
+710-
+711-    return importlib.import_module(module_name)
+[?2004hroot@5cda1781114f:/app# clear; sed -n 551,572p sqlmesh/core/loader.py; grep -n "def _glob_paths" -A32 sqlmesh/core/loader.py
+[?2004l[H[J[3J    def _load_models(
+        self,
+        macros: MacroRegistry,
+        jinja_macros: JinjaMacroRegistry,
+        gateway: t.Optional[str],
+        audits: UniqueKeyDict[str, ModelAudit],
+        signals: UniqueKeyDict[str, signal],
+        model_fqns: t.Optional[t.Set[str]] = None,
+        use_project_index: bool = False,
+    ) -> t.Tuple[UniqueKeyDict[str, Model], t.Optional[t.Set[str]]]:
+        """
+        Loads all of the models within the model directory with their associated
+        audits into a Dict and creates the dag
+        """
+        cache = SqlMeshLoader._Cache(self, self.config_path)
+        selected_model_index = (
+            self._selected_model_paths(model_fqns) if use_project_index and model_fqns else None
+        )
+        selected_paths, indexed_model_fqns = selected_model_index or (None, None)
+
+        sql_models = self._load_sql_models(
+            macros,
+452:    def _glob_paths(
+453-        self,
+454-        path: Path,
+455-        ignore_patterns: t.Optional[t.List[str]] = None,
+456-        extension: t.Optional[str] = None,
+457-    ) -> t.Generator[Path, None, None]:
+458-        """
+459-        Globs the provided path for the file extension but also removes any filepaths that match an ignore
+460-        pattern either set in constants or provided in config
+461-
+462-        Args:
+463-            path: The filepath to glob
+464-            ignore_patterns: A list of patterns for glob to ignore
+465-            extension: The extension to check for in that path (checks recursively in zero or more subdirectories)
+466-
+467-        Returns:
+468-            Matched paths that are not ignored
+469-        """
+470-        ignore_patterns = ignore_patterns or []
+471-        extension = extension or ""
+472-
+473-        # We try to match both ignore_pattern itself and every file returned by glob,
+474-        # so that we will always ignore file names that do not appear in the latter.
+475-        ignored_filepaths = set(ignore_patterns) | {
+476-            ignored_path
+477-            for ignore_pattern in ignore_patterns
+478-            for ignored_path in glob.glob(str(self.config_path / ignore_pattern), recursive=True)
+479-        }
+480-        for filepath in path.glob(f"**/*{extension}"):
+481-            if any(filepath.match(ignored_filepath) for ignored_filepath in ignored_filepaths):
+482-                continue
+483-
+484-            yield filepath
+[?2004hroot@5cda1781114f:/app# grep -n "withheld\|module_book\|get_console" -r sqlmesh | head -20
+[?2004lsqlmesh/core/macros.py:893:        from sqlmesh.core.console import get_console
+sqlmesh/core/macros.py:895:        get_console().log_warning(
+sqlmesh/core/macros.py:1664:        from sqlmesh.core.console import get_console
+sqlmesh/core/macros.py:1666:        get_console().log_error(
+sqlmesh/core/context_diff.py:20:from sqlmesh.core.console import get_console
+sqlmesh/core/context_diff.py:141:                get_console().log_warning(
+sqlmesh/core/context_diff.py:490:            get_console().log_warning(f"Failed to diff model '{name}': {str(e)}.")
+sqlmesh/core/context_diff.py:531:                from sqlmesh.core.console import get_console
+sqlmesh/core/context_diff.py:533:                get_console().log_warning(f"Failed to find package for {lib}.")
+sqlmesh/core/test/runner.py:108:    from sqlmesh.core.console import get_console
+sqlmesh/core/test/runner.py:114:        console=get_console(),
+sqlmesh/core/test/definition.py:270:                from sqlmesh.core.console import get_console
+sqlmesh/core/test/definition.py:272:                get_console().log_warning(
+sqlmesh/core/test/definition.py:409:            from sqlmesh.core.console import get_console
+sqlmesh/core/test/definition.py:411:            get_console().log_warning(
+sqlmesh/core/config/root.py:16:from sqlmesh.core.console import get_console
+sqlmesh/core/config/root.py:236:            get_console().log_warning(
+sqlmesh/core/config/scheduler.py:10:from sqlmesh.core.console import get_console
+sqlmesh/core/config/scheduler.py:80:                get_console().log_warning(
+sqlmesh/core/config/scheduler.py:101:                get_console().log_warning(
+[?2004hroot@5cda1781114f:/app# clear; sed -n 416,432p sqlmesh/core/context.py; sed -n 640,700p sqlmesh/core/context.py
+[?2004l[H[J[3J        self._jinja_macros = JinjaMacroRegistry()
+        self._requirements: t.Dict[str, str] = {}
+        self._environment_statements: t.List[EnvironmentStatements] = []
+        self._excluded_requirements: t.Set[str] = set()
+        self._engine_adapter: t.Optional[EngineAdapter] = None
+        self._linters: t.Dict[str, Linter] = {}
+        self._loaded: bool = False
+        self._load_state: bool = load_state
+        self._uncached_model_names: t.Set[str] = set()
+        self._selector_cls = selector or NativeSelector
+
+        self.path, self.config = t.cast(t.Tuple[Path, C], next(iter(self.configs.items())))
+
+        self._all_dialects: t.Set[str] = {self.config.dialect or ""}
+
+        if self.config.disable_anonymized_analytics:
+            analytics.disable_analytics()
+    def state_reader(self) -> StateReader:
+        return self.state_sync
+
+    def refresh(self) -> None:
+        """Refresh all models that have been updated."""
+        if any(loader.reload_needed() for loader in self._loaders):
+            self.load()
+
+    def load(
+        self,
+        update_schemas: bool = True,
+        model_fqns: t.Optional[t.Set[str]] = None,
+        use_project_index: bool = False,
+    ) -> GenericContext[C]:
+        """Load files in the context's path, optionally scoped to specific models.
+
+        Args:
+            update_schemas: Whether to update model schemas and validate model definitions.
+            model_fqns: If provided with ``use_project_index=True``, only the selected models
+                and their transitive upstream dependencies are loaded.
+            use_project_index: Whether to use and maintain the persistent project model index.
+                When ``model_fqns`` is not provided, all models are loaded and the index is
+                refreshed for future scoped loads.
+        """
+        load_start_ts = time.perf_counter()
+
+        loaded_projects = [
+            loader.load(
+                model_fqns=model_fqns,
+                use_project_index=use_project_index,
+            )
+            for loader in self._loaders
+        ]
+
+        self.dag = DAG()
+        self._standalone_audits.clear()
+        self._audits.clear()
+        self._macros.clear()
+        self._models.clear()
+        self._metrics.clear()
+        self._requirements.clear()
+        self._excluded_requirements.clear()
+        self._linters.clear()
+        self._environment_statements = []
+        self._model_test_metadata.clear()
+        self._model_test_metadata_path_index.clear()
+        self._model_test_metadata_fully_qualified_name_index.clear()
+        self._models_with_tests.clear()
+
+        for loader, project in zip(self._loaders, loaded_projects):
+            self._jinja_macros = self._jinja_macros.merge(project.jinja_macros)
+            self._macros.update(project.macros)
+            self._models.update(project.models)
+            self._metrics.update(project.metrics)
+            self._audits.update(project.audits)
+            self._standalone_audits.update(project.standalone_audits)
+            self._requirements.update(project.requirements)
+            self._excluded_requirements.update(project.excluded_requirements)
+            self._environment_statements.extend(project.environment_statements)
+
+            self._model_test_metadata.extend(project.model_test_metadata)
+[?2004hroot@5cda1781114f:/app# clear; grep -n "SKIP_LOAD\|SKIP_CONTEXT\|load=\|def table_name\|^def \|error_handler" sqlmesh/cli/main.py | head -30; grep -n "cache_dir\|field_validator\|model_validator\|^from sqlmesh.core.config" sqlmesh/core/config/root.py | head; tail -5 sqlmesh/core/config/__init__.py
+[?2004l[H[J[3J12:from sqlmesh.cli import error_handler
+31:SKIP_LOAD_COMMANDS = (
+43:SKIP_CONTEXT_COMMANDS = ("init", "ui")
+60:def _sqlmesh_version() -> str:
+107:@error_handler
+108:def cli(
+144:        if ctx.invoked_subcommand in SKIP_CONTEXT_COMMANDS:
+147:        if ctx.invoked_subcommand in SKIP_LOAD_COMMANDS:
+164:            load=load,
+199:@error_handler
+201:def init(
+295:@error_handler
+297:def render(
+347:@error_handler
+349:def evaluate(
+399:@error_handler
+401:def format(
+412:@error_handler
+414:def diff(ctx: click.Context, environment: t.Optional[str] = None) -> None:
+578:@error_handler
+580:def plan(
+635:@error_handler
+637:def run(ctx: click.Context, environment: t.Optional[str] = None, **kwargs: t.Any) -> None:
+655:@error_handler
+657:def invalidate(ctx: click.Context, environment: str, **kwargs: t.Any) -> None:
+682:@error_handler
+684:def janitor(
+701:@error_handler
+703:def destroy(ctx: click.Context, **kwargs: t.Any) -> None:
+721:@error_handler
+17:from sqlmesh.core.config.common import (
+22:from sqlmesh.core.config.base import BaseConfig, UpdateStrategy
+23:from sqlmesh.core.config.common import variables_validator, compile_regex_mapping
+24:from sqlmesh.core.config.connection import (
+30:from sqlmesh.core.config.format import FormatConfig
+31:from sqlmesh.core.config.gateway import GatewayConfig
+32:from sqlmesh.core.config.janitor import JanitorConfig
+33:from sqlmesh.core.config.migration import MigrationConfig
+34:from sqlmesh.core.config.model import ModelDefaultsConfig
+35:from sqlmesh.core.config.naming import NameInferenceConfig as NameInferenceConfig
+from sqlmesh.core.config.linter import LinterConfig as LinterConfig
+from sqlmesh.core.config.plan import PlanConfig as PlanConfig
+from sqlmesh.core.config.root import Config as Config, DbtConfig as DbtConfig
+from sqlmesh.core.config.run import RunConfig as RunConfig
+from sqlmesh.core.config.scheduler import BuiltInSchedulerConfig as BuiltInSchedulerConfig
+[?2004hroot@5cda1781114f:/app# sed -n 28,60p sqlmesh/cli/main.py; sed -n 136,170p sqlmesh/cli/main.py
+[?2004llogger = logging.getLogger(__name__)
+
+
+SKIP_LOAD_COMMANDS = (
+    "clean",
+    "create_external_models",
+    "destroy",
+    "environments",
+    "invalidate",
+    "janitor",
+    "migrate",
+    "rollback",
+    "run",
+    "table_name",
+)
+SKIP_CONTEXT_COMMANDS = ("init", "ui")
+LOCAL_ONLY_COMMANDS = ("format",)
+# Commands that are local-only when they're passed --local.
+OPTIONAL_LOCAL_COMMANDS = ("lint", "test")
+
+
+class _SQLMeshGroup(click.Group):
+    def parse_args(self, ctx: click.Context, args: t.List[str]) -> t.List[str]:
+        rest = super().parse_args(ctx, args)
+        # Preserve the subcommand arguments because Click consumes them before invoking the group callback.
+        protected_args = getattr(ctx, "_protected_args", None)
+        if protected_args is None:
+            protected_args = ctx.protected_args
+        ctx.meta["subcommand_args"] = tuple(protected_args) + tuple(ctx.args)
+        return rest
+
+
+def _sqlmesh_version() -> str:
+    if (
+        ctx.invoked_subcommand in OPTIONAL_LOCAL_COMMANDS
+        and "--local" in ctx.meta["subcommand_args"]
+    ):
+        load_state = False
+
+    if len(paths) == 1:
+        path = os.path.abspath(paths[0])
+        if ctx.invoked_subcommand in SKIP_CONTEXT_COMMANDS:
+            ctx.obj = path
+            return
+        if ctx.invoked_subcommand in SKIP_LOAD_COMMANDS:
+            load = False
+
+    # Unlike the other commands above, lint can scope its own load for multi-project contexts.
+    if ctx.invoked_subcommand == "lint":
+        load = False
+
+    configs = load_configs(config, Context.CONFIG_TYPE, paths, dotenv_path=dotenv)
+    log_limit = list(configs.values())[0].log_limit
+
+    remove_excess_logs(log_file_dir, log_limit)
+
+    try:
+        context = Context(
+            paths=paths,
+            config=configs,
+            gateway=gateway,
+            load=load,
+            load_state=load_state,
+        )
+    except Exception:
+        if debug:
+            logger.exception("Failed to initialize SQLMesh context")
+        raise
+[?2004hroot@5cda1781114f:/app# grep -n "cache_dir\|janitor\|_FIELD_UPDATE\|field_validator\|model_validator" sqlmesh/core/config/root.py | head -30; cat sqlmesh/core/config/janitor.py | head -30; grep -n "janitor\|Janitor" sqlmesh/core/config/__init__.py
+[?2004l32:from sqlmesh.core.config.janitor import JanitorConfig
+51:from sqlmesh.utils.pydantic import model_validator
+127:        pinned_environments: A list of development environment names that should not be deleted by the janitor task.
+149:        cache_dir: The directory to store the SQLMesh cache. Defaults to .cache in the project folder.
+193:    janitor: JanitorConfig = JanitorConfig()
+194:    cache_dir: t.Optional[str] = None
+197:    _FIELD_UPDATE_STRATEGY: t.ClassVar[t.Dict[str, UpdateStrategy]] = {
+221:    @model_validator(mode="before")
+253:    @model_validator(mode="after")
+288:    @model_validator(mode="after")
+from __future__ import annotations
+
+import typing as t
+
+from sqlmesh.core.config.base import BaseConfig
+from sqlmesh.utils.pydantic import field_validator
+
+
+class JanitorConfig(BaseConfig):
+    """The configuration for the janitor.
+
+    Args:
+        warn_on_delete_failure: Whether to warn instead of erroring if the janitor fails to delete the expired environment schema / views.
+        expired_snapshots_batch_size: Maximum number of expired snapshots to clean in a single batch.
+    """
+
+    warn_on_delete_failure: bool = False
+    expired_snapshots_batch_size: t.Optional[int] = None
+
+    @field_validator("expired_snapshots_batch_size", mode="before")
+    @classmethod
+    def _validate_batch_size(cls, value: int) -> int:
+        batch_size = int(value)
+        if batch_size <= 0:
+            raise ValueError("expired_snapshots_batch_size must be greater than 0")
+        return batch_size
+[?2004hroot@5cda1781114f:/app# cat > sqlmesh/core/module_book.py <<'EOF'
+[?2004l[?2004h> from __future__ import annotations
+[?2004l[?2004h> 
+[?2004l[?2004h> import fnmatch
+[?2004l[?2004h> import hashlib
+[?2004l._routes: t.Tuple[t.Tuple[?2004h> import json
+[?2004l[?2004h> import os
+[?2004l[?2004h> import tempfile
+[?2004l[?2004h> import time
+[?2004l[?2004h> import typing as t
+[?2004l[?2004h> from collections.abc import Sequence
+[?2004l[?2004h> from dataclasses import dataclass
+[?2004l[?2004h> from enum import Enum
+[?2004ls[?2004h> from pathlib import Path
+[?2004ly[?2004h> 
+[?2004l[?2004h> if t.TYPE_CHECKING:
+[?2004l)[?2004h>     from sqlmesh.core.config.module_book import ModuleBookConfig
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _is_int(value: t.Any) -> bool:
+[?2004l[?2004h>     return isinstance(value, int) and not isinstance(value, bool)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _check_instant(now: t.Any) -> None:
+[?2004l[?2004h>     if not _is_int(now):
+[?2004l[?2004h>         raise ValueError(f"An instant must be an integer, got {now!r}.")
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class ModuleStage(Enum):
+[?2004l[?2004h>     PENDING = "pending"
+[?2004l[?2004h>     IMPORTING = "importing"
+[?2004l[?2004h>     HELD = "held"
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def is_open(self) -> bool:
+[?2004l[?2004h>         return self is not ModuleStage.HELD
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class ModuleOutcome(Enum):
+[?2004l[?2004h>     LOADED = "loaded"
+[?2004l[?2004h>     EMPTY = "empty"
+[?2004l[?2004h>     BROKEN = "broken"
+[?2004l[?2004h>     SKIPPED = "skipped"
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l [?2004h> @dataclass(frozen=True)
+[?2004l[?2004h> class ModuleLane:
+[?2004l[?2004h>     name: str
+[?2004l[?2004h>     tries: int = 3
+[?2004l[?2004h>     retry_after: int = 30000
+[?2004l[?2004h>     ceiling: int = 600000
+[?2004l[?2004h>     retries: int = 5
+[?2004l[?2004h>     window: int = 3600000
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __post_init__(self) -> None:
+[?2004l[?2004h>         if not isinstance(self.name, str) or not self.name:
+[?2004l[?2004h>             raise ValueError("A lane's name must be a non-empty string.")
+[?2004l[?2004h>         for field in ("tries", "retry_after", "ceiling", "retries", "window"):
+[?2004l[?2004h>             if not _is_int(getattr(self, field)):
+[?2004l[?2004h>                 raise ValueError(f"Lane '{self.name}': '{field}' must be an integer.")
+[?2004l[?2004h>         for field in ("tries", "retries", "window"):
+[?2004l[?2004h>             if getattr(self, field) < 1:
+[?2004l[?2004h>                 raise ValueError(f"Lane '{self.name}': '{field}' must be at least 1.")
+[?2004l[?2004h>         for field in ("retry_after", "ceiling"):
+[?2004l[?2004h>             if getattr(self, field) < 0:
+[?2004l[?2004h>                 raise ValueError(f"Lane '{self.name}': '{field}' must not be negative.")
+[?2004l[?2004h> 
+[?2004l[?2004h>     def delay(self, used: int) -> int:
+[?2004l[?2004h>         if not _is_int(used) or used < 1:
+[?2004l[?2004h>             raise ValueError("'used' must be an integer of at least 1.")
+[?2004l[?2004h>         if self.retry_after == 0:
+[?2004l[?2004h>             return 0
+[?2004l[?2004h>         if self.retry_after >= self.ceiling:
+[?2004l[?2004h>             return self.ceiling
+[?2004l[?2004h>         shift = used - 1
+[?2004l[?2004h>         if shift > self.ceiling.bit_length():
+[?2004l[?2004h>             return self.ceiling
+[?2004l[?2004h>         return min(self.retry_after << shift, self.ceiling)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class ModuleRules:
+[?2004l[?2004h>     def __init__(
+[?2004l[?2004h>         self,
+[?2004l[?2004h>         lanes: t.Iterable[ModuleLane] = (),
+[?2004l[?2004h>         routes: t.Iterable[t.Sequence[str]] = (),
+[?2004l[?2004h>         default: t.Optional[str] = None,
+[?2004l[?2004h>     ):
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             lane_items = tuple(lanes)
+[?2004l[?2004h>         except TypeError:
+[?2004l[?2004h>             raise ValueError("The lanes must be a sequence of ModuleLane.")
+[?2004l[?2004h>         by_name: t.Dict[str, ModuleLane] = {}
+[?2004l[?2004h>         for lane in lane_items:
+[?2004l[?2004h>             if not isinstance(lane, ModuleLane):
+[?2004l[?2004h>                 raise ValueError(f"Not a ModuleLane: {lane!r}.")
+[?2004l[?2004h>             if lane.name in by_name:
+[?2004l[?2004h>                 raise ValueError(f"Duplicate lane '{lane.name}'.")
+[?2004l[?2004h>             by_name[lane.name] = lane
+[?2004l([?2004h>         try:
+[?2004l("d[?2004h>             route_items = list(routes)
+[?2004l[?2004h>         except TypeError:
+[?2004l[?2004h>             raise ValueError("The routes must be a sequence of (pattern, lane name) pairs.")
+[?2004l[?2004h>         parsed: t.List[t.Tuple[str, str]] = []
+[?2004l[?2004h>         for route in route_items:
+[?2004l[?2004h>             if (
+[?2004l[?2004h>                 isinstance(route, (str, bytes, bytearray))
+[?2004l[?2004h>                 or not isinstance(route, Sequence)
+[?2004l[?2004h>                 or len(route) != 2
+[?2004l[?2004h>             ):
+[?2004l[?2004h>                 raise ValueError(f"A route must be a (pattern, lane name) pair, got {route!r}.")
+[?2004l[?2004h>             pattern, name = route[0], route[1]
+[?2004l[?2004h>             if not isinstance(pattern, str) or not pattern:
+[?2004l[?2004h>                 raise ValueError("A route's pattern must be a non-empty string.")
+[?2004l[?2004h>             if not isinstance(name, str) or name not in by_name:
+[?2004l[?2004h>                 raise ValueError(f"Route '{pattern}' names an unknown lane {name!r}.")
+[?2004l[?2004h>             parsed.append((pattern, name))
+[?2004l[?2004h>         if default is not None and (not isinstance(default, str) or default not in by_name):
+[?2004l[?2004h>             raise ValueError(f"The default {default!r} is not the name of a lane.")
+[?2004l[?2004h> 
+[?2004l[?2004h>         self._lanes: t.Tuple[ModuleLane, ...] = lane_items
+[?2004l[?2004h>         self._by_name = by_name
+[?2004l[?2004h>         self._routes: t.Tuple[t.Tuple[str, str], ...] = tuple(parsed)
+[?2004l[?2004h>         self._default: t.Optional[str] = default
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def lanes(self) -> t.Tuple[ModuleLane, ...]:
+[?2004l[?2004h>         return self._lanes
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def routes(self) -> t.Tuple[t.Tuple[str, str], ...]:
+[?2004l[?2004h>         return self._routes
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def default(self) -> t.Optional[str]:
+[?2004l[?2004h>         return self._default
+[?2004l[?2004h> 
+[?2004l[?2004h>     def lane(self, name: str) -> ModuleLane:
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             if isinstance(name, str):
+[?2004l[?2004h>                 return self._by_name[name]
+[?2004l[?2004h>         except KeyError:
+[?2004l[?2004h>             pass
+[?2004l[?2004h>         raise KeyError(name)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def lane_for(self, key: str) -> t.Optional[ModuleLane]:
+[?2004l[?2004h>         if not isinstance(key, str):
+[?2004l[?2004h>             raise ValueError("A key must be a string.")
+[?2004l[?2004h>         for pattern, name in self._routes:
+[?2004l[?2004h>             if fnmatch.fnmatchcase(key, pattern):
+[?2004l[?2004h>                 return self._by_name[name]
+[?2004l[?2004h>         if self._default is not None:
+[?2004l[?2004h>             return self._by_name[self._default]
+[?2004l[?2004h>         return None
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __eq__(self, other: object) -> bool:
+[?2004l[?2004h>         if not isinstance(other, ModuleRules):
+[?2004l[?2004h>             return NotImplemented
+[?2004l[?2004h>         return (
+[?2004lif e[?2004h>             self._lanes == other._lanes
+[?2004l[?2004h>             and self._routes == other._routes
+[?2004l[?2004h>             and self._default == other._default
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __hash__(self) -> int:
+[?2004l[?2004h>         return hash((self._lanes, self._routes, self._default))
+[?2004l[?2004h> 
+[?2004lr[?2004h>     def __repr__(self) -> str:
+[?2004l[?2004h>         return f"ModuleRules(lanes={self._lanes!r}, routes={self._routes!r}, default={self._default!r})"
+[?2004l[?2004h> 
+[?2004lo[?2004h>     @classmethod
+[?2004l[?2004h>     def from_config(cls, config: ModuleBookConfig) -> ModuleRules:
+[?2004l[?2004h>         from sqlmesh.core.config.module_book import ModuleBookConfig, ModuleLaneConfig
+[?2004l[?2004h> 
+[?2004l[?2004h>         if not isinstance(config, ModuleBookConfig):
+[?2004l[?2004h>             raise ValueError("Expected a ModuleBookConfig.")
+[?2004l[?2004h>         lanes_config = config.lanes or {}
+[?2004l[?2004h>         routes_config = config.routes or {}
+[?2004l[?2004h>         if not lanes_config and not routes_config and config.default is None:
+[?2004l[?2004h>             return _default_rules()
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             lanes = []
+[?2004l[?2004h>             for name, lane_config in lanes_config.items():
+[?2004l[?2004h>                 if lane_config is None:
+[?2004l[?2004h>                     lane_config = ModuleLaneConfig()
+[?2004l[?2004h>                 lanes.append(
+[?2004l[?2004h>                     ModuleLane(
+[?2004l[?2004h>                         name,
+[?2004l[?2004h>                         tries=lane_config.tries,
+[?2004l[?2004h>                         retry_after=lane_config.retry_after,
+[?2004l[?2004h>                         ceiling=lane_config.ceiling,
+[?2004l[?2004h>                         retries=lane_config.retries,
+[?2004l[?2004h>                         window=lane_config.window,
+[?2004l[?2004h>                     )
+[?2004l[?2004h>                 )
+[?2004l[?2004h>             routes = [(pattern, name) for pattern, name in routes_config.items()]
+[?2004l[?2004h>         except (AttributeError, TypeError) as ex:
+[?2004l[?2004h>             raise ValueError(f"Invalid module book configuration: {ex}")
+[?2004l[?2004h>         return cls(lanes, routes, config.default)
+[?2004l
+[?2004h> 
+[?2004l [?2004h> 
+[?2004l[?2004h> def _default_rules() -> ModuleRules:
+[?2004l[?2004h>     return ModuleRules((ModuleLane("default"),), (), "default")
+[?2004l[?2004h> 
+[?2004lt[?2004h> 
+[?2004l[?2004h> @dataclass(frozen=True)
+[?2004ll[?2004h> class ModuleView:
+[?2004l)
+[?2004h>     key: str
+[?2004l[?2004h>     lane: str
+[?2004l [?2004h>     stage: ModuleStage
+[?2004l[?2004h>     used: int
+[?2004l[?2004h>     eligible_at: t.Optional[int]
+[?2004l[?2004h>     started_at: t.Optional[int]
+[?2004lc[?2004h>     outcome: t.Optional[ModuleOutcome]
+[?2004li[?2004h> 
+[?2004ls[?2004h>     @property
+[?2004l"[?2004h>     def is_open(self) -> bool:
+[?2004l[?2004h>         return self.stage.is_open
+[?2004l[?2004h> 
+[?2004lc[?2004h>     @property
+[?2004l[?2004h>     def is_closed(self) -> bool:
+[?2004l[?2004h>         return not self.stage.is_open
+[?2004lm[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class _Entry:
+[?2004l[?2004h>     __slots__ = ("stage", "used", "eligible_at", "started_at", "outcome")
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(
+[?2004l[?2004h>         self,
+[?2004l[?2004h>         stage: ModuleStage,
+[?2004l[?2004h>         used: int,
+[?2004l[?2004h>         eligible_at: t.Optional[int],
+[?2004l[?2004h>         started_at: t.Optional[int],
+[?2004l[?2004h>         outcome: t.Optional[ModuleOutcome],
+[?2004l[?2004h>     ):
+[?2004lr[?2004h>         self.stage = stage
+[?2004l[?2004h>         self.used = used
+[?2004l[?2004h>         self.eligible_at = eligible_at
+[?2004l[?2004h>         self.started_at = started_at
+[?2004l[?2004h>         self.outcome = outcome
+[?2004lo[?2004h> 
+[?2004lm[?2004h> 
+[?2004l[?2004h> _TALLIES = (
+[?2004lou[?2004h>     "enlisted",
+[?2004l[?2004h>     "started",
+[?2004l[?2004h>     "deferred",
+[?2004l[?2004h>     "loaded",
+[?2004l[?2004h>     "empty",
+[?2004l[?2004h>     "broken",
+[?2004l[?2004h>     "skipped",
+[?2004l
+[?2004h>     "held",
+[?2004l[?2004h>     "released",
+[?2004l[?2004h> )
+[?2004l[?2004h> _MAGIC = b"SQLMESH-MODULE-BOOK/1\n"
+[?2004l[?2004h> _DIGEST_LEN = 64
+[?2004l+[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _encode(payload: t.Any) -> bytes:
+[?2004l[?2004h>     return json.dumps(
+[?2004l[?2004h>         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+[?2004l[?2004h>     ).encode("ascii")
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class ModuleBook:
+[?2004l[?2004h>     def __init__(self, rules: t.Optional[ModuleRules] = None):
+[?2004l
+[?2004h>         if rules is None:
+[?2004l[?2004h>             rules = _default_rules()
+[?2004l[?2004h>         elif not isinstance(rules, ModuleRules):
+[?2004l[?2004h>             raise ValueError("The rules must be ModuleRules or None.")
+[?2004l[?2004h>         self._rules = rules
+[?2004l[?2004h>         self._entries: t.Dict[str, _Entry] = {}
+[?2004l[?2004h>         self._retries: t.Dict[str, t.Dict[int, int]] = {}
+[?2004l[?2004h>         self._tallies: t.Dict[str, int] = {name: 0 for name in _TALLIES}
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def rules(self) -> ModuleRules:
+[?2004l[?2004h>         return self._rules
+[?2004l[?2004h> 
+[?2004l[?2004h>     # -- helpers
+[?2004l[?2004h> 
+[?2004l [?2004h>     def _lane(self, key: str) -> ModuleLane:
+[?2004l[?2004h>         lane = self._rules.lane_for(key)
+[?2004l[?2004h>         if lane is None:
+[?2004l[?2004h>             raise KeyError(key)
+[?2004lu[?2004h>         return lane
+[?2004l[?2004h> 
+[?2004ll[?2004h>     def _view(self, key: str, entry: _Entry) -> ModuleView:
+[?2004l[?2004h>         return ModuleView(
+[?2004l[?2004h>             key=key,
+[?2004lr[?2004h>             lane=self._lane(key).name,
+[?2004l[?2004h>             stage=entry.stage,
+[?2004l[?2004h>             used=entry.used,
+[?2004l[?2004h>             eligible_at=entry.eligible_at if entry.stage is ModuleStage.PENDING else None,
+[?2004l[?2004h>             started_at=entry.started_at if entry.stage is ModuleStage.IMPORTING else None,
+[?2004l[?2004h>             outcome=entry.outcome,
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _retries_left(self, lane: ModuleLane, now: int) -> int:
+[?2004l[?2004h>         used = self._retries.get(lane.name, {}).get(now // lane.window, 0)
+[?2004l[?2004h>         return max(lane.retries - used, 0)
+[?2004l[?2004h> 
+[?2004l[?2004h>     # -- operations
+[?2004l[?2004h> 
+[?2004l[?2004h>     def enlist(self, key: str, now: int) -> t.Optional[ModuleView]:
+[?2004l[?2004h>         if not isinstance(key, str) or not key:
+[?2004l[?2004h>             raise ValueError("A key must be a non-empty string.")
+[?2004l[?2004h>         _check_instant(now)
+[?2004l[?2004h>         entry = self._entries.get(key)
+[?2004l[?2004h>         if entry is None:
+[?2004l[?2004h>             if self._rules.lane_for(key) is None:
+[?2004l[?2004h>                 return None
+[?2004ltries_left(self, lane: [?2004h>             entry = _Entry(ModuleStage.PENDING, 0, now, None, None)
+[?2004l[?2004h>             self._entries[key] = entry
+[?2004l[?2004h>             self._tallies["enlisted"] += 1
+[?2004l[?2004h>         return self._view(key, entry)
+[?2004l[?2004h> 
+[?2004lf[?2004h>     def select(self, now: int) -> t.List[str]:
+[?2004l[?2004h>         _check_instant(now)
+[?2004l[?2004h>         selected: t.List[str] = []
+[?2004l[?2004h>         for key in sorted(self._entries):
+[?2004l[?2004h>             entry = self._entries[key]
+[?2004l[?2004h>             if entry.stage is not ModuleStage.PENDING:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             if entry.eligible_at is None or entry.eligible_at > now:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             lane = self._lane(key)
+[?2004l[?2004h>             retry = entry.used >= 1
+[?2004l[?2004h>             if entry.used >= lane.tries or (retry and self._retries_left(lane, now) < 1):
+[?2004l[?2004h>                 self._tallies["deferred"] += 1
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             if retry:
+[?2004l[?2004h>                 windows = self._retries.setdefault(lane.name, {})
+[?2004l[?2004h>                 window = now // lane.window
+[?2004l[?2004h>                 windows[window] = windows.get(window, 0) + 1
+[?2004l[?2004h>             entry.used += 1
+[?2004l[?2004h>             entry.stage = ModuleStage.IMPORTING
+[?2004l[?2004h>             entry.started_at = now
+[?2004l[?2004h>             entry.eligible_at = None
+[?2004l[?2004h>             self._tallies["started"] += 1
+[?2004l[?2004h>             selected.append(key)
+[?2004l[?2004h>         return selected
+[?2004l[?2004h> 
+[?2004l[?2004h>     def settle(self, key: str, outcome: ModuleOutcome, now: int) -> ModuleView:
+[?2004l[?2004h>         if not isinstance(key, str) or not key:
+[?2004l[?2004h>             raise ValueError("A key must be a non-empty string.")
+[?2004l[?2004h>         if not isinstance(outcome, ModuleOutcome):
+[?2004l[?2004h>             raise ValueError("The outcome must be a ModuleOutcome.")
+[?2004l[?2004h>         _check_instant(now)
+[?2004l[?2004h>         entry = self._entries.get(key)
+[?2004l[?2004h>         if entry is None:
+[?2004lge[?2004h>             raise KeyError(key)
+[?2004l[?2004h>         if entry.stage is not ModuleStage.IMPORTING:
+[?2004l[?2004h>             raise ValueError(f"Model file '{key}' is not importing.")
+[?2004l[?2004h>         lane = self._lane(key)
+[?2004l[?2004h>         entry.outcome = outcome
+[?2004l[?2004h>         entry.started_at = None
+[?2004l[?2004h>         entry.stage = ModuleStage.PENDING
+[?2004l[?2004h>         entry.eligible_at = now
+[?2004l[?2004h>         if outcome is ModuleOutcome.LOADED or outcome is ModuleOutcome.EMPTY:
+[?2004l[?2004h>             entry.used = 0
+[?2004l[?2004h>             self._tallies[outcome.value] += 1
+[?2004l[?2004h>         elif outcome is ModuleOutcome.BROKEN:
+[?2004l[?2004h>             self._tallies["broken"] += 1
+[?2004l[?2004h>             if entry.used >= lane.tries:
+[?2004l[?2004h>                 entry.stage = ModuleStage.HELD
+[?2004l[?2004h>                 entry.eligible_at = None
+[?2004l[?2004h>                 self._tallies["held"] += 1
+[?2004l[?2004h>             else:
+[?2004l[?2004h>                 entry.eligible_at = now + lane.delay(entry.used)
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             entry.used = max(entry.used - 1, 0)
+[?2004l[?2004h>             self._tallies["skipped"] += 1
+[?2004l[?2004h>         return self._view(key, entry)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def release(self, key: str, now: int) -> bool:
+[?2004l[?2004h>         if not isinstance(key, str):
+[?2004l[?2004h>             raise ValueError("A key must be a string.")
+[?2004l[?2004h>         _check_instant(now)
+[?2004l[?2004h>         entry = self._entries.get(key)
+[?2004l[?2004h>         if entry is None or entry.stage is not ModuleStage.HELD:
+[?2004l[?2004h>             return False
+[?2004l[?2004h>         entry.stage = ModuleStage.PENDING
+[?2004l[?2004h>         entry.used = 0
+[?2004l[?2004h>         entry.eligible_at = now
+[?2004l[?2004h>         entry.started_at = None
+[?2004l[?2004h>         self._tallies["released"] += 1
+[?2004l[?2004h>         return True
+[?2004l[?2004h> 
+[?2004le[?2004h>     def forget(self, key: str) -> bool:
+[?2004l               continue
+  [?2004h>         if not isinstance(key, str):
+[?2004l[?2004h>             raise ValueError("A key must be a string.")
+[?2004l[?2004h>         return self._entries.pop(key, None) is not None
+[?2004l[?2004h> 
+[?2004l[?2004h>     # -- inspection
+[?2004l[?2004h> 
+[?2004l[?2004h>     def view(self, key: str) -> ModuleView:
+[?2004l[?2004h>         entry = self._entries.get(key) if isinstance(key, str) else None
+[?2004l[?2004h>         if entry is None:
+[?2004l[?2004h>             raise KeyError(key)
+[?2004l[?2004h>         return self._view(key, entry)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def views(self) -> t.List[ModuleView]:
+[?2004l!=[?2004h>         return [self._view(key, self._entries[key]) for key in sorted(self._entries)]
+[?2004l[?2004h> 
+[?2004l [?2004h>     def held(self) -> t.List[ModuleView]:
+[?2004l[?2004h>         return [view for view in self.views() if view.stage is ModuleStage.HELD]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def tries_left(self, key: str) -> int:
+[?2004l[?2004h>         entry = self._entries.get(key) if isinstance(key, str) else None
+[?2004l[?2004h>         if entry is None:
+[?2004l[?2004h>             raise KeyError(key)
+[?2004l[?2004h>         if entry.stage is ModuleStage.HELD:
+[?2004l"[?2004h>             return 0
+[?2004l [?2004h>         return max(self._lane(key).tries - entry.used, 0)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def retries_left(self, lane: str, now: int) -> int:
+[?2004l[?2004h>         if not isinstance(lane, str):
+[?2004l[?2004h>             raise ValueError("A lane name must be a string.")
+[?2004l[?2004h>         _check_instant(now)
+[?2004l[?2004h>         return self._retries_left(self._rules.lane(lane), now)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def summary(self) -> t.Dict[str, int]:
+[?2004l [?2004h>         result = {stage.value: 0 for stage in ModuleStage}
+[?2004l[?2004h>         for entry in self._entries.values():
+[?2004l[?2004h>             result[entry.stage.value] += 1
+[?2004l[?2004h>         return result
+[?2004l[?2004h> 
+[?2004l[?2004h>     def tallies(self) -> t.Dict[str, int]:
+[?2004l[?2004h>         return dict(self._tallies)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __len__(self) -> int:
+[?2004l[?2004h>         return len(self._entries)
+[?2004l[?2004h> 
+[?2004l [?2004h>     def __contains__(self, key: object) -> bool:
+[?2004l[?2004h>         return isinstance(key, str) and key in self._entries
+[?2004l [?2004h> 
+[?2004l[?2004h>     # -- persistence
+[?2004l[?2004h> 
+[?2004lo[?2004h>     def write(self) -> bytes:
+[?2004l[?2004h>         entries = {
+[?2004l[?2004h>             key: [
+[?2004l[?2004h>                 entry.stage.value,
+[?2004l[?2004h>                 entry.used,
+[?2004l[?2004h>                 entry.eligible_at if entry.stage is ModuleStage.PENDING else None,
+[?2004l[?2004h>                 entry.started_at if entry.stage is ModuleStage.IMPORTING else None,
+[?2004l[?2004h>                 entry.outcome.value if entry.outcome is not None else None,
+[?2004l[?2004h>             ]
+[?2004l[?2004h>             for key, entry in self._entries.items()
+[?2004l[?2004h>         }
+[?2004lr[?2004h>         lanes = {
+[?2004l[?2004h>             lane.name: [
+[?2004li[?2004h>                 lane.retries,
+[?2004l[?2004h>                 lane.window,
+[?2004l[?2004h>                 [
+[?2004l[?2004h>                     [window, count]
+[?2004l[?2004h>                     for window, count in sorted(self._retries.get(lane.name, {}).items())
+[?2004l[?2004h>                     if count > 0
+[?2004l[?2004h>                 ],
+[?2004li[?2004h>             ]
+[?2004l[?2004h>             for lane in self._rules.lanes
+[?2004l[?2004h>         }
+[?2004l[?2004h>         body = _MAGIC + _encode({"entries": entries, "lanes": lanes})
+[?2004l [?2004h>         digest = hashlib.sha256(body).hexdigest().encode("ascii")
+[?2004l[?2004h>         return body + b"\n" + digest + b"\n"
+[?2004le[?2004h> 
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def read(cls, data: bytes, rules: ModuleRules, now: int) -> ModuleBook:
+[?2004l[?2004h>         if not isinstance(rules, ModuleRules):
+[?2004l[?2004h>             raise ValueError("The rules must be ModuleRules.")
+[?2004ln[?2004h>         _check_instant(now)
+[?2004l[?2004h>         if not isinstance(data, (bytes, bytearray)):
+[?2004lr[?2004h>             raise ValueError("A written module book is bytes.")
+[?2004l[?2004h>         data = bytes(data)
+[?2004l[?2004h>         try:
+[?2004ldow[?2004h>             parsed = cls._parse(data)
+[?2004li[?2004h>         except ValueError:
+[?2004l[?2004h>             raise
+[?2004l  [?2004h>         except Exception as ex:
+[?2004l[?2004h>             raise ValueError(f"Not a module book: {ex}")
+[?2004l[?2004h> 
+[?2004l[?2004h>         book = cls(rules)
+[?2004l[?2004h>         for key, (stage, used, eligible_at, outcome) in parsed[0].items():
+[?2004l[?2004h>             lane = rules.lane_for(key)
+[?2004l[?2004h>             if lane is None:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             if stage is ModuleStage.HELD or used >= lane.tries:
+[?2004l[?2004h>                 # Everything the lane allows has been used: the file is held.
+[?2004l[?2004h>                 entry = _Entry(ModuleStage.HELD, used, None, None, outcome)
+[?2004l[?2004h>             elif stage is ModuleStage.IMPORTING:
+[?2004lt[?2004h>                 entry = _Entry(ModuleStage.PENDING, used, now, None, outcome)
+[?2004lu[?2004h>             else:
+[?2004lNone
+
+  [?2004h>                 entry = _Entry(ModuleStage.PENDING, used, eligible_at, None, outcome)
+[?2004l [?2004h>             book._entries[key] = entry
+[?2004l[?2004h>         for name, (retries, window, windows) in parsed[1].items():
+[?2004l[?2004h>             try:
+[?2004l[?2004h>                 lane = rules.lane(name)
+[?2004l[?2004h>             except KeyError:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             if lane.retries == retries and lane.window == window and windows:
+[?2004l[?2004h>                 book._retries[name] = dict(windows)
+[?2004lr[?2004h>         return book
+[?2004ln[?2004h> 
+[?2004l[?2004h>     @staticmethod
+[?2004l[?2004h>     def _parse(data: bytes) -> t.Tuple[t.Dict[str, t.Any], t.Dict[str, t.Any]]:
+[?2004l d[?2004h>         error = ValueError("Not a module book.")
+[?2004l[?2004h>         if len(data) < len(_MAGIC) + _DIGEST_LEN + 2 or not data.startswith(_MAGIC):
+[?2004l[?2004h>             raise error
+[?2004l[?2004h>         if data[-1:] != b"\n" or data[-_DIGEST_LEN - 2 : -_DIGEST_LEN - 1] != b"\n":
+[?2004l[?2004h>             raise error
+[?2004l[?2004h>         body = data[: -_DIGEST_LEN - 2]
+[?2004l[?2004h>         digest = data[-_DIGEST_LEN - 1 : -1]
+[?2004l[?2004h>         if hashlib.sha256(body).hexdigest().encode("ascii") != digest:
+[?2004l[?2004h>             raise error
+[?2004l[?2004h>         raw = body[len(_MAGIC) :]
+[?2004l[?2004h>         payload = json.loads(raw.decode("ascii"))
+[?2004l[?2004h>         if not isinstance(payload, dict) or set(payload) != {"entries", "lanes"}:
+[?2004l[?2004h>             raise error
+[?2004l[?2004h>         if _encode(payload) != raw:
+[?2004l[?2004h>             raise error
+[?2004l[?2004h>         raw_entries, raw_lanes = payload["entries"], payload["lanes"]
+[?2004l[?2004h>         if not isinstance(raw_entries, dict) or not isinstance(raw_lanes, dict):
+[?2004l[?2004h>             raise error
+[?2004l[?2004h> 
+[?2004lo[?2004h>         entries: t.Dict[str, t.Any] = {}
+[?2004l[?2004h>         for key, record in raw_entries.items():
+[?2004l[?2004h>             if not key or not isinstance(record, list) or len(record) != 5:
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             stage = ModuleStage(record[0]) if isinstance(record[0], str) else None
+[?2004l[?2004h>             used, eligible_at, started_at = record[1], record[2], record[3]
+[?2004l[?2004h>             if stage is None or not _is_int(used) or used < 0:
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             if stage is ModuleStage.PENDING:
+[?2004l[?2004h>                 if not _is_int(eligible_at) or started_at is not None:
+[?2004l[?2004h>                     raise error
+[?2004l[?2004h>             elif stage is ModuleStage.IMPORTING:
+[?2004l[?2004h>                 if not _is_int(started_at) or eligible_at is not None or used < 1:
+[?2004l[?2004h>                     raise error
+[?2004l[?2004h>             elif eligible_at is not None or started_at is not None:
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             if record[4] is None:
+[?2004l[?2004h>                 outcome = None
+[?2004l[?2004h>             elif isinstance(record[4], str):
+[?2004l[?2004h>                 outcome = ModuleOutcome(record[4])
+[?2004l[?2004h>             else:
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             entries[key] = (stage, used, eligible_at, outcome)
+[?2004l[?2004h> 
+[?2004l[?2004h>         lanes: t.Dict[str, t.Any] = {}
+[?2004l[?2004h>         for name, record in raw_lanes.items():
+[?2004l[?2004h>             if not name or not isinstance(record, list) or len(record) != 3:
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             retries, window, raw_windows = record
+[?2004l[?2004h>             if not _is_int(retries) or not _is_int(window) or retries < 1 or window < 1:
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             if not isinstance(raw_windows, list):
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             windows: t.Dict[int, int] = {}
+[?2004l[?2004h>             for item in raw_windows:
+[?2004l[?2004h>                 if not isinstance(item, list) or len(item) != 2:
+[?2004l[?2004h>                     raise error
+[?2004l[?2004h>                 if not _is_int(item[0]) or not _is_int(item[1]) or item[1] < 1:
+[?2004l[?2004h>                     raise error
+[?2004l[?2004h>                 if item[0] in windows:
+[?2004l[?2004h>                     raise error
+[?2004l[?2004h>                 windows[item[0]] = item[1]
+[?2004l[?2004h>             if list(windows) != sorted(windows):
+[?2004l[?2004h>                 raise error
+[?2004l[?2004h>             lanes[name] = (retries, window, windows)
+[?2004l[?2004h>         return entries, lanes
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def clock() -> int:
+[?2004l[?2004h>     return int(time.time() * 1000)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class ModuleBookStore:
+[?2004l[?2004h>     def __init__(
+[?2004l[?2004h>         self,
+[?2004l[?2004h>         rules: ModuleRules,
+[?2004l[?2004h>         path: t.Optional[t.Union[str, os.PathLike]] = None,
+[?2004l[?2004h>         clock: t.Callable[[], int] = clock,
+[?2004l[?2004h>     ):
+[?2004l[?2004h>         if not isinstance(rules, ModuleRules):
+[?2004l[?2004h>             raise ValueError("The rules must be ModuleRules.")
+[?2004l[?2004h>         self.rules = rules
+[?2004l[?2004h>         self.path: t.Optional[Path] = Path(path) if path is not None else None
+[?2004l[?2004h>         self.clock = clock
+[?2004l[?2004h>         self._book: t.Optional[ModuleBook] = None
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def book(self) -> ModuleBook:
+[?2004l[?2004h>         if self._book is None:
+[?2004l[?2004h>             if self.path is None:
+[?2004l[?2004h>                 self._book = ModuleBook(self.rules)
+[?2004l[?2004h>             else:
+[?2004l[?2004h>                 now = self.clock()
+[?2004l[?2004h>                 try:
+[?2004l[?2004h>                     self._book = ModuleBook.read(self.path.read_bytes(), self.rules, now)
+[?2004l[?2004h>                 except (FileNotFoundError, ValueError):
+[?2004l[?2004h>                     self._book = ModuleBook(self.rules)
+[?2004l[?2004h>         return self._book
+[?2004l[?2004h> 
+[?2004l[?2004h>     def save(self) -> None:
+[?2004l[?2004h>         if self.path is None:
+[?2004l[?2004h>             return
+[?2004l[?2004h>         data = self.book.write()
+[?2004l[?2004h>         self.path.parent.mkdir(parents=True, exist_ok=True)
+[?2004l[?2004h>         fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=f".{self.path.name}.")
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             with os.fdopen(fd, "wb") as file:
+[?2004l[?2004h>                 file.write(data)
+[?2004l[?2004h>             os.replace(tmp, self.path)
+[?2004l[?2004h>         except BaseException:
+[?2004l[?2004h>             try:
+[?2004l[?2004h>                 os.unlink(tmp)
+[?2004l[?2004h>             except OSError:
+[?2004l[?2004h>                 pass
+[?2004l[?2004h>             raise
+[?2004l[?2004h> 
+[?2004l[?2004h>     def views(self) -> t.List[ModuleView]:
+[?2004l[?2004h>         return self.book.views()
+[?2004l[?2004h> 
+[?2004l[?2004h>     def release(self, key: str) -> bool:
+[?2004l[?2004h>         if self.book.release(key, self.clock()):
+[?2004l[?2004h>             self.save()
+[?2004l[?2004h>             return True
+[?2004l[?2004h>         return False
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forget(self, key: str) -> bool:
+[?2004l[?2004h>         if self.book.forget(key):
+[?2004l[?2004h>             self.save()
+[?2004l[?2004h>             return True
+[?2004l[?2004h>         return False
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@5cda1781114f:/app# cat > sqlmesh/core/config/module_book.py <<'EOF'
+[?2004l[?2004h> from __future__ import annotations
+[?2004l[?2004h> 
+[?2004l[?2004h> import typing as t
+[?2004l[?2004h> 
+[?2004l[?2004h> from sqlmesh.core.config.base import BaseConfig
+[?2004l[?2004h> from sqlmesh.utils.pydantic import field_validator
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class ModuleLaneConfig(BaseConfig):
+[?2004l[?2004h>     """The limits of a lane of the module book (durations in milliseconds)."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     tries: int = 3
+[?2004l[?2004h>     retry_after: int = 30000
+[?2004l[?2004h>     ceiling: int = 600000
+[?2004l[?2004h>     retries: int = 5
+[?2004l[?2004h>     window: int = 3600000
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class ModuleBookConfig(BaseConfig):
+[?2004l[?2004h>     """The configuration of the module book the loader consults for Python model files.
+[?2004l[?2004h> 
+[?2004l[?2004h>     Args:
+[?2004l[?2004h>         path: Where the book is kept. Defaults to the file `module_book` in the cache directory.
+[?2004l[?2004h>         lanes: The lanes by name.
+[?2004l[?2004h>         routes: A mapping of path pattern to lane name.
+[?2004l[?2004h>         default: The lane of the files no route matches.
+[?2004l[?2004h>     """
+[?2004l[?2004h> 
+[?2004l[?2004h>     path: t.Optional[str] = None
+[?2004l[?2004h>     lanes: t.Dict[str, ModuleLaneConfig] = {}
+[?2004l[?2004h>     routes: t.Dict[str, str] = {}
+[?2004l[?2004h>     default: t.Optional[str] = None
+[?2004l[?2004h> 
+[?2004l[?2004h>     @field_validator("lanes", mode="before")
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def _lanes_validator(cls, value: t.Any) -> t.Any:
+[?2004l[?2004h>         if value is None:
+[?2004l[?2004h>             return {}
+[?2004l[?2004h>         if isinstance(value, dict):
+[?2004l[?2004h>             return {
+[?2004l[?2004h>                 name: ModuleLaneConfig() if lane is None else lane for name, lane in value.items()
+[?2004l[?2004h>             }
+[?2004l[?2004h>         return value
+[?2004l[?2004h> 
+[?2004l[?2004h>     @field_validator("routes", mode="before")
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def _routes_validator(cls, value: t.Any) -> t.Any:
+[?2004l[?2004h>         return {} if value is None else value
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@5cda1781114f:/app# clear; sed -n 186,200p sqlmesh/core/config/root.py; grep -n "_loaded: bool\|def cache_dir\|def table_name" sqlmesh/core/context.py sqlmesh/cli/main.py; grep -n "def plan_builder" -A3 sqlmesh/core/context.py; grep -n '"""' sqlmesh/core/context.py | awk -F: '$1>1553 && $1<1680' | head -3
+[?2004l[H[J[3J    migration: MigrationConfig = MigrationConfig()
+    model_naming: NameInferenceConfig = NameInferenceConfig()
+    variables: t.Dict[str, t.Any] = {}
+    disable_anonymized_analytics: bool = False
+    before_all: t.Optional[t.List[str]] = None
+    after_all: t.Optional[t.List[str]] = None
+    linter: LinterConfig = LinterConfig()
+    janitor: JanitorConfig = JanitorConfig()
+    cache_dir: t.Optional[str] = None
+    dbt: t.Optional[DbtConfig] = None
+
+    _FIELD_UPDATE_STRATEGY: t.ClassVar[t.Dict[str, UpdateStrategy]] = {
+        "gateways": UpdateStrategy.NESTED_UPDATE,
+        "notification_targets": UpdateStrategy.EXTEND,
+        "ignore_patterns": UpdateStrategy.EXTEND,
+sqlmesh/core/context.py:422:        self._loaded: bool = False
+sqlmesh/core/context.py:2790:    def table_name(
+sqlmesh/core/context.py:3009:    def cache_dir(self) -> Path:
+sqlmesh/cli/main.py:1183:def table_name(
+1553:    def plan_builder(
+1554-        self,
+1555-        environment: t.Optional[str] = None,
+1556-        *,
+1587:        """Creates a plan builder.
+1632:        """
+[?2004hroot@5cda1781114f:/app# clear; python - <<'EOF'
+[?2004l[?2004h> import re
+[?2004l[?2004h> p='sqlmesh/core/config/root.py'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> s=s.replace("from sqlmesh.core.config.model import ModelDefaultsConfig\n","from sqlmesh.core.config.model import ModelDefaultsConfig\nfrom sqlmesh.core.config.module_book import ModuleBookConfig\n",1)
+[?2004l[?2004h> s=s.replace("    cache_dir: t.Optional[str] = None\n    dbt:","    cache_dir: t.Optional[str] = None\n    module_book: t.Optional[ModuleBookConfig] = None\n    dbt:",1)
+[?2004l[?2004h> s=s.replace("        cache_dir: The directory to store the SQLMesh cache. Defaults to .cache in the project folder.\n","        cache_dir: The directory to store the SQLMesh cache. Defaults to .cache in the project folder.\n        module_book: The optional module book the loader consults for Python model files.\n",1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> p='sqlmesh/core/config/__init__.py'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> s+="from sqlmesh.core.config.module_book import (\n    ModuleBookConfig as ModuleBookConfig,\n    ModuleLaneConfig as ModuleLaneConfig,\n)\n"
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@5cda1781114f:/app# python - <<'EOF'
+[?2004l[?2004h> from sqlmesh.core.config import Config, ModuleBookConfig
+[?2004l[?2004h> from sqlmesh.core.module_book import *
+[?2004l[?2004h> c=Config(module_book={'lanes':{'a':None,'b':{'tries':1}},'routes':{'models/*':'a'}})
+[?2004l[?2004h> r=ModuleRules.from_config(c.module_book); print(r)
+[?2004l[?2004h> b=ModuleBook(r); b.enlist('models/x.py',0); print(b.select(0)); print(b.settle('models/x.py',ModuleOutcome.BROKEN,5))
+[?2004l[?2004h> d=b.write(); b2=ModuleBook.read(d,r,9); print(b2.views()==b.views(), b2.write()==d)
+[?2004l[?2004h> for i in range(len(d)):
+[?2004l[?2004h>     try: ModuleBook.read(d[:i],r,0); print('BAD',i)
+[?2004l[?2004h>     except ValueError: pass
+[?2004l[?2004h> print(ModuleRules.from_config(ModuleBookConfig())==ModuleBook().rules)
+[?2004l[?2004h> EOF
+[?2004lModuleRules(lanes=(ModuleLane(name='a', tries=3, retry_after=30000, ceiling=600000, retries=5, window=3600000), ModuleLane(name='b', tries=1, retry_after=30000, ceiling=600000, retries=5, window=3600000)), routes=(('models/*', 'a'),), default=None)
+['models/x.py']
+ModuleView(key='models/x.py', lane='a', stage=<ModuleStage.PENDING: 'pending'>, used=1, eligible_at=30005, started_at=None, outcome=<ModuleOutcome.BROKEN: 'broken'>)
+True True
+True
+[?2004hroot@5cda1781114f:/app# sed -n 1632,1640p sqlmesh/core/context.py; sed -n 1176,1200p sqlmesh/cli/main.py; sed -n 3006,3009p sqlmesh/core/context.py
+[?2004l        """
+        kwargs: t.Dict[str, t.Optional[UserProvidedFlags]] = {
+            "start": start,
+            "end": end,
+            "execution_time": execution_time,
+            "create_from": create_from,
+            "skip_tests": skip_tests,
+            "test_changed_only": test_changed_only,
+            "restate_models": list(restate_models) if restate_models is not None else None,
+    is_flag=True,
+    default=False,
+    help="If set, return the name of the physical table that will be used in production for the model version promoted in the target environment.",
+)
+@click.pass_obj
+@error_handler
+@cli_analytics
+def table_name(
+    obj: Context,
+    model_name: str,
+    environment: t.Optional[str] = None,
+    prod: bool = False,
+) -> None:
+    """Prints the name of the physical table for the given model."""
+    print(obj.table_name(model_name, environment, prod))
+
+
+@cli.command("dlt_refresh")
+@click.argument("pipeline", required=True)
+@click.option(
+    "-t",
+    "--table",
+    type=str,
+    multiple=True,
+    help="The specific dlt tables to refresh in the SQLMesh models.",
+        }
+
+    @cached_property
+    def cache_dir(self) -> Path:
+[?2004hroot@5cda1781114f:/app# clear; python - <<'EOF'
+[?2004l[?2004h> p='sqlmesh/core/loader.py'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> start=s.index("    def _load_python_models(")
+[?2004l[?2004h> end=s.index("    def load_materializations(self)")
+[?2004l[?2004h> new='''    def _load_python_models(
+[?2004l[?2004h>         self,
+[?2004l[?2004h>         macros: MacroRegistry,
+[?2004lth in files:
+                taken.add(key)
+                self._track_file(path)
+   [?2004h>         jinja_macros: JinjaMacroRegistry,
+[?2004l[?2004h>         audits: UniqueKeyDict[str, ModelAudit],
+[?2004l[?2004h>         signals: UniqueKeyDict[str, signal],
+[?2004l[?2004h>         selected_paths: t.Optional[t.Set[Path]] = None,
+[?2004l[?2004h>         use_book: bool = True,
+[?2004l[?2004h>     ) -> UniqueKeyDict[str, Model]:
+[?2004l[?2004h>         """Loads the python models into a Dict"""
+[?2004l[?2004h>         from sqlmesh.core.module_book import ModuleBookStore, ModuleOutcome, ModuleStage
+[?2004l[?2004h> 
+[?2004l[?2004h>         models: UniqueKeyDict[str, Model] = UniqueKeyDict("models")
+[?2004l[?2004h>         registry = model_registry.registry()
+[?2004l[?2004h>         registry.clear()
+[?2004l[?2004h>         registered: t.Set[str] = set()
+[?2004l[?2004h>         self._withheld_modules: t.List[str] = []
+[?2004l[?2004h> 
+[?2004l[?2004h>         store = getattr(self.context, "module_book", None) if use_book else None
+[?2004l[?2004h>         if not isinstance(store, ModuleBookStore) or selected_paths is not None:
+[?2004l[?2004h>             store = None
+[?2004l[?2004h>         elif self.config_path != getattr(self.context, "path", self.config_path):
+[?2004l[?2004h>             store = None
+[?2004l[?2004h> 
+[?2004l[?2004h>         def _import(path: Path) -> t.List[Model]:
+[?2004l[?2004h>             nonlocal registered
+[?2004l[?2004h>             file_models: t.List[Model] = []
+[?2004l[?2004h>             import_python_file(path, self.config_path)
+[?2004l[?2004h>             new = registry.keys() - registered
+[?2004l[?2004h>             registered |= new
+[?2004l[?2004h>             for name in new:
+[?2004l[?2004h>                 for model in registry[name].models(
+[?2004l[?2004h>                     get_variables,
+[?2004l[?2004h>                     path=path,
+[?2004l[?2004h>                     module_path=self.config_path,
+[?2004l[?2004h>                     defaults=self.config.model_defaults.dict(),
+[?2004l[?2004h>                     macros=macros,
+[?2004l[?2004h>                     jinja_macros=jinja_macros,
+[?2004l[?2004h>                     dialect=self.config.model_defaults.dialect,
+[?2004l[?2004h>                     time_column_format=self.config.time_column_format,
+[?2004l[?2004h>                     physical_schema_mapping=self.config.physical_schema_mapping,
+[?2004l[?2004h>                     project=self.config.project,
+[?2004l[?2004h>                     default_catalog=self.context.default_catalog,
+[?2004l[?2004h>                     infer_names=self.config.model_naming.infer_names,
+[?2004l[?2004h>                     audit_definitions=audits,
+[?2004l[?2004h>                     signal_definitions=signals,
+[?2004l[?2004h>                     default_catalog_per_gateway=self.context.default_catalog_per_gateway,
+[?2004l[?2004h>                     virtual_environment_mode=self.config.virtual_environment_mode,
+[?2004l[?2004h>                 ):
+[?2004l[?2004h>                     if model.enabled:
+[?2004l[?2004h>                         file_models.append(model)
+[?2004l[?2004h>             return file_models
+[?2004l[?2004h> 
+[?2004lp[?2004h>         def _paths() -> t.Iterator[Path]:
+[?2004l[?2004h>             for path in self._glob_paths(
+[?2004l[?2004h>                 self.config_path / c.MODELS,
+[?2004l[?2004h>                 ignore_patterns=self.config.ignore_patterns,
+[?2004l[?2004h>                 extension=".py",
+[?2004l[?2004h>             ):
+[?2004l[?2004h>                 if selected_paths is not None and path not in selected_paths:
+[?2004l[?2004h>                     continue
+[?2004l[?2004h>                 if not os.path.getsize(path):
+[?2004l[?2004h>                     continue
+[?2004l[?2004h>                 yield path
+[?2004l[?2004h> 
+[?2004l[?2004h>         model_registry._dialect = self.config.model_defaults.dialect
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             if store is None:
+[?2004l[?2004h>                 for path in _paths():
+[?2004l[?2004h>                     self._track_file(path)
+[?2004l[?2004h>                     try:
+[?2004l[?2004h>                         for model in _import(path):
+[?2004l[?2004h>                             models[model.fqn] = model
+[?2004l[?2004h>                     except Exception as ex:
+[?2004l[?2004h>                         raise ConfigError(self._failed_to_load_model_error(path, ex), path)
+[?2004l[?2004h>                 return models
+[?2004l[?2004h> 
+[?2004l[?2004h>             files = sorted(
+[?2004l[?2004h>                 (path.relative_to(self.config_path).as_posix(), path) for path in _paths()
+[?2004l[?2004h>             )
+[?2004l[?2004h>             keys = {key for key, _ in files}
+[?2004l[?2004h>             book = store.book
+[?2004l[?2004h>             rules = book.rules
+[?2004l[?2004h> 
+[?2004l[?2004h>             for view in book.views():
+[?2004l[?2004h>                 if view.key not in keys:
+[?2004l[?2004h>                     book.forget(view.key)
+[?2004l[?2004h>             for key, _ in files:
+[?2004l[?2004h>                 book.enlist(key, store.clock())
+[?2004l[?2004h>             store.save()
+[?2004l[?2004h>             listed = set(book.select(store.clock()))
+[?2004l[?2004h>             store.save()
+[?2004l[?2004h> 
+[?2004l[?2004h>             withheld: t.List[str] = []
+[?2004l[?2004h>             self._withheld_modules = withheld
+[?2004l[?2004h>             held: t.List[t.Tuple[str, int]] = []
+[?2004l[?2004h>             taken: t.Set[str] = set()
+[?2004l[?2004h> 
+[?2004l[?2004h>             for key, path in files:
+[?2004l[?2004h>                 taken.add(key)
+[?2004l[?2004h>                 self._track_file(path)
+[?2004l[?2004h>                 if rules.lane_for(key) is None:
+[?2004l[?2004h>                     try:
+[?2004l[?2004h>                         for model in _import(path):
+[?2004l[?2004h>                             models[model.fqn] = model
+[?2004l[?2004h>                     except Exception as ex:
+[?2004l[?2004h>                         for other, _ in files:
+[?2004l[?2004h>                             if other in listed and other not in taken:
+[?2004l[?2004h>                                 book.settle(other, ModuleOutcome.SKIPPED, store.clock())
+[?2004l[?2004h>                         store.save()
+[?2004l[?2004h>                         raise ConfigError(self._failed_to_load_model_error(path, ex), path)
+[?2004l[?2004h>                     continue
+[?2004l[?2004h> 
+[?2004l[?2004h>                 if key not in listed:
+[?2004l[?2004h>                     withheld.append(key)
+[?2004l[?2004h>                     continue
+[?2004l[?2004h> 
+[?2004l[?2004h>                 added: t.List[str] = []
+[?2004l[?2004h>                 try:
+[?2004l[?2004h>                     for model in _import(path):
+[?2004l[?2004h>                         models[model.fqn] = model
+[?2004l[?2004h>                         added.append(model.fqn)
+[?2004l[?2004h>                     outcome = ModuleOutcome.LOADED if added else ModuleOutcome.EMPTY
+[?2004l[?2004h>                 except Exception:
+[?2004l[?2004h>                     for fqn in added:
+[?2004l[?2004h>                         models.pop(fqn, None)
+[?2004l[?2004h>                     registered |= registry.keys()
+[?2004l[?2004h>                     outcome = ModuleOutcome.BROKEN
+[?2004l[?2004h>                     withheld.append(key)
+[?2004l[?2004h>                 view = book.settle(key, outcome, store.clock())
+[?2004l[?2004h>                 if outcome is ModuleOutcome.BROKEN and view.stage is ModuleStage.HELD:
+[?2004l[?2004h>                     held.append((key, view.used))
+[?2004l[?2004h> 
+[?2004l[?2004h>             store.save()
+[?2004l[?2004h> 
+[?2004l[?2004h>             if held:
+[?2004l[?2004h>                 from sqlmesh.core import console as console_module
+[?2004l[?2004h> 
+[?2004l[?2004h>                 for key, used in held:
+[?2004l[?2004h>                     console_module.get_console().log_warning(
+[?2004l[?2004h>                         f"Model file '{key}' was held back after {used} tries."
+[?2004l[?2004h>                     )
+[?2004l[?2004h>         finally:
+[?2004l[?2004h>             model_registry._dialect = None
+[?2004l[?2004h> 
+[?2004l[?2004h>         return models
+[?2004l[?2004h> 
+[?2004l[?2004h> '''
+[?2004l[?2004h> s=s[:start]+new+s[end:]
+[?2004l[?2004h> old='''            signals,
+[?2004l[?2004h>             selected_paths=selected_paths,
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>         all_model_names'''
+[?2004l[?2004h> assert old in s
+[?2004l[?2004h> s=s.replace(old,'''            signals,
+[?2004l[?2004h>             selected_paths=selected_paths,
+[?2004l[?2004h>             use_book=not (use_project_index and model_fqns),
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>         all_model_names''',1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@5cda1781114f:/app# grep -n "_load_python_models\|get_variables" sqlmesh/core/loader.py | head; sed -n 456,464p sqlmesh/core/context.py; sed -n 1650,1668p sqlmesh/core/context.py
+[?2004l146:def get_variables(gateway_name: t.Optional[str] = None) -> t.Dict[str, t.Any]:
+581:        python_models = self._load_python_models(
+762:                get_variables=get_variables,
+811:    def _load_python_models(
+843:                    get_variables,
+1219:        python_models = self._load_python_models(
+1399:                get_variables=get_variables,
+1448:    def _load_python_models(
+1481:                            get_variables,
+1556:        variables = get_variables()
+            type(dialect).NORMALIZATION_STRATEGY = dialect.normalization_strategy
+
+        self._loaders = [
+            (loader or config.loader)(self, path, **config.loader_kwargs)
+            for path, config in self.configs.items()
+        ]
+
+        self._concurrent_tasks = concurrent_tasks
+        self._state_connection_config = (
+            else None,
+            "no_auto_categorization": no_auto_categorization,
+            "effective_from": effective_from,
+            "include_unmodified": include_unmodified,
+            "select_models": list(select_models) if select_models is not None else None,
+            "backfill_models": list(backfill_models) if backfill_models is not None else None,
+            "enable_preview": enable_preview,
+            "preview_start": preview_start,
+            "preview_min_intervals": preview_min_intervals,
+            "run": run,
+            "diff_rendered": diff_rendered,
+            "skip_linter": skip_linter,
+            "min_intervals": min_intervals,
+        }
+        user_provided_flags: t.Dict[str, UserProvidedFlags] = {
+            k: v for k, v in kwargs.items() if v is not None
+        }
+
+        skip_tests = explain or skip_tests or False
+[?2004hroot@5cda1781114f:/app# clear; git diff --stat; wc -l sqlmesh/core/loader.py; git show HEAD:sqlmesh/core/loader.py | wc -l; grep -n "^class \|def _load_python_models\|def _load_models\|def load_materializations" sqlmesh/core/loader.py; python -c "import sqlmesh.core.loader" && echo IMPORT_OK
+[?2004l[H[J[3J sqlmesh/core/config/__init__.py |   4 [32m+[m
+ sqlmesh/core/config/root.py     |   3 [32m+[m
+ sqlmesh/core/loader.py          | 638 [32m+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
++++[m
+ 3 files changed, 645 insertions(+)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K1768 sqlmesh/core/loader.py
+1130
+59:class LoadedProject:
+74:class CacheBase(abc.ABC):
+168:class Loader(abc.ABC):
+298:    def _load_models(
+320:    def load_materializations(self) -> None:
+499:class SqlMeshLoader(Loader):
+551:    def _load_models(
+811:    def _load_python_models(
+958:    def load_materializations(self) -> None:
+1137:class SqlMeshLoader(Loader):
+1189:    def _load_models(
+1448:    def _load_python_models(
+1508:    def load_materializations(self) -> None:
+clear; wc -l sqlmesh/core/loader.py; git show HEAD:sqlmesh/core/loader.py | wc -l; grep -n "^class \|def _load_python_models\|def _load_models\|def load_materializations" sqlmesh/core/loader.py; git --no-pager diff --stat | cat; python -c "import sqlmesh.core.loader" && echo IMPORT_OK
+IMPORT_OK
+[?2004hroot@5cda1781114f:/app# clear; wc -l sqlmesh/core/loader.py; git show HEAD:sqlmesh/core/loader.py | wc -l; grep -n "^class \|def _load_python_models\|def _load_models\|def load_materializations" sqlmesh/core/loader.py; git --no-pager diff --stat | cat; python -c "import sqlmesh.core.loader" && echo IMPORT_OK
+[?2004l[H[J[3J1768 sqlmesh/core/loader.py
+1130
+59:class LoadedProject:
+74:class CacheBase(abc.ABC):
+168:class Loader(abc.ABC):
+298:    def _load_models(
+320:    def load_materializations(self) -> None:
+499:class SqlMeshLoader(Loader):
+551:    def _load_models(
+811:    def _load_python_models(
+958:    def load_materializations(self) -> None:
+1137:class SqlMeshLoader(Loader):
+1189:    def _load_models(
+1448:    def _load_python_models(
+1508:    def load_materializations(self) -> None:
+ sqlmesh/core/config/__init__.py |   4 +
+ sqlmesh/core/config/root.py     |   3 +
+ sqlmesh/core/loader.py          | 638 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 645 insertions(+)
+IMPORT_OK
+[?2004hroot@5cda1781114f:/app# clear; python - <<'EOF'
+[?2004l[?2004h> p='sqlmesh/core/loader.py'
+[?2004l[?2004h> t=open(p).read()
+[?2004l[?2004h> m="    def load_materializations(self)"
+[?2004l[?2004h> p1=t.index(m); p2=t.index(m,p1+1); p3=t.index(m,p2+1)
+[?2004l[?2004h> assert t.find(m,p3+1)==-1
+[?2004l[?2004h> t=t[:p2]+t[p3:]
+[?2004l[?2004h> open(p,'w').write(t)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@5cda1781114f:/app# wc -l sqlmesh/core/loader.py; grep -n "^class \|def _load_python_models\|def _load_models\|def load_materializations\|use_book" sqlmesh/core/loader.py; git --no-pager diff --stat | cat; git --no-pager diff sqlmesh/core/loader.py | grep -c '^-[^-]'; python -c "import sqlmesh.core.loader" && echo IMPORT_OK
+[?2004l1218 sqlmesh/core/loader.py
+59:class LoadedProject:
+74:class CacheBase(abc.ABC):
+168:class Loader(abc.ABC):
+298:    def _load_models(
+320:    def load_materializations(self) -> None:
+499:class SqlMeshLoader(Loader):
+551:    def _load_models(
+587:            use_book=not (use_project_index and model_fqns),
+811:    def _load_python_models(
+818:        use_book: bool = True,
+829:        store = getattr(self.context, "module_book", None) if use_book else None
+958:    def load_materializations(self) -> None:
+ sqlmesh/core/config/__init__.py |   4 ++
+ sqlmesh/core/config/root.py     |   3 +
+ sqlmesh/core/loader.py          | 146 ++++++++++++++++++++++++++++++++--------
+ 3 files changed, 124 insertions(+), 29 deletions(-)
+29
+IMPORT_OK
+[?2004hroot@5cda1781114f:/app# clear; python - <<'EOF'
+[?2004l[?2004h> p='sqlmesh/core/context.py'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> n0=len(s)
+[?2004l[?2004h> m="from sqlmesh.utils.config import print_config\n"
+[?2004l[?2004h> assert s.count(m)==1
+[?2004l[?2004h> s=s.replace(m,"from sqlmesh.core.module_book import ModuleBookStore, ModuleRules, ModuleView\n"+m)
+[?2004l[?2004h> m="    @cached_property\n    def cache_dir(self) -> Path:"
+[?2004l[?2004h> assert s.count(m)==1
+[?2004l[?2004h> new='''    _module_book_store: t.Optional[ModuleBookStore] = None
+[?2004l[?2004h>     _module_book_resolved: bool = False
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def module_book(self) -> t.Optional[ModuleBookStore]:
+[?2004l[?2004h>         """The store of the module book the loader consults, if the project has one."""
+[?2004l[?2004h>         if not self._module_book_resolved:
+[?2004l[?2004h>             config = self.config.module_book
+[?2004l[?2004h>             if config is None:
+[?2004l[?2004h>                 store = None
+[?2004l[?2004h>             else:
+[?2004l[?2004h>                 if config.path:
+[?2004l[?2004h>                     book_path = Path(config.path)
+[?2004l[?2004h>                     if not book_path.is_absolute():
+[?2004l[?2004h>                         book_path = self.path / book_path
+[?2004l[?2004h>                 else:
+[?2004l[?2004h>                     book_path = self.cache_dir / "module_book"
+[?2004l[?2004h>                 store = ModuleBookStore(ModuleRules.from_config(config), book_path)
+[?2004l[?2004h>             self._module_book_store = store
+[?2004l[?2004h>             self._module_book_resolved = True
+[?2004l[?2004h>         return self._module_book_store
+[?2004l[?2004h> 
+[?2004l[?2004h>     @module_book.setter
+[?2004l[?2004h>     def module_book(self, store: t.Optional[ModuleBookStore]) -> None:
+[?2004l[?2004h>         if store is not None and not isinstance(store, ModuleBookStore):
+[?2004l[?2004h>             raise ValueError("The module book must be a ModuleBookStore or None.")
+[?2004l[?2004h>         self._module_book_store = store
+[?2004l[?2004h>         self._module_book_resolved = True
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def withheld_modules(self) -> t.List[str]:
+[?2004l[?2004h>         """The keys of the covered model files of the last load whose models are missing."""
+[?2004l[?2004h>         keys: t.Set[str] = set()
+[?2004l[?2004h>         for loader in getattr(self, "_loaders", []):
+[?2004l[?2004h>             keys.update(getattr(loader, "_withheld_modules", None) or [])
+[?2004l[?2004h>         return sorted(keys)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def module_book_views(self) -> t.List[ModuleView]:
+[?2004l[?2004h>         store = self.module_book
+[?2004l[?2004h>         return store.views() if store is not None else []
+[?2004l[?2004h> 
+[?2004l[?2004h>     def release_module(self, key: str) -> bool:
+[?2004l[?2004h>         store = self.module_book
+[?2004l[?2004h>         return store.release(key) if store is not None else False
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forget_module(self, key: str) -> bool:
+[?2004l[?2004h>         store = self.module_book
+[?2004l[?2004h>         return store.forget(key) if store is not None else False
+[?2004l[?2004h> 
+[?2004l[?2004h> '''
+[?2004l[?2004h> s=s.replace(m,new+m)
+[?2004l[?2004h> i=s.index("    def plan_builder(")
+[?2004l[?2004h> assert s.count("    def plan_builder(")==1
+[?2004l[?2004h> m="        kwargs: t.Dict[str, t.Optional[UserProvidedFlags]] = {\n"
+[?2004l[?2004h> j=s.index(m,i)
+[?2004l[?2004h> assert j-i<6000, j-i
+[?2004l[?2004h> guard='''        withheld = self.withheld_modules
+[?2004l[?2004h>         if withheld:
+[?2004l[?2004h>             raise PlanError(
+[?2004l[?2004h>                 f"Cannot plan while model files are withheld: {', '.join(withheld)}."
+[?2004l[?2004h>             )
+[?2004l[?2004h> 
+[?2004l[?2004h> '''
+[?2004l[?2004h> s=s[:j]+guard+s[j:]
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> print('context grew', len(s)-n0)
+[?2004l[?2004h> 
+[?2004l[?2004h> p='sqlmesh/cli/main.py'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> n0=len(s)
+[?2004l[?2004h> m='    "migrate",\n    "rollback",\n'
+[?2004l[?2004h> assert s.count(m)==1
+[?2004l[?2004h> s=s.replace(m,'    "migrate",\n    "module_book",\n    "rollback",\n')
+[?2004l[?2004h> m='@cli.command("dlt_refresh")\n'
+[?2004l[?2004h> assert s.count(m)==1
+[?2004l[?2004h> new='''@cli.command("module_book")
+[?2004l[?2004h> @click.option("--release", type=str, default=None, help="Release a held model file.")
+[?2004l[?2004h> @click.option("--forget", type=str, default=None, help="Forget a model file.")
+[?2004l[?2004h> @click.pass_obj
+[?2004l[?2004h> @error_handler
+[?2004l[?2004h> @cli_analytics
+[?2004l[?2004h> def module_book(
+[?2004l[?2004h>     obj: Context,
+[?2004l[?2004h>     release: t.Optional[str] = None,
+[?2004l[?2004h>     forget: t.Optional[str] = None,
+[?2004l[?2004h> ) -> None:
+[?2004l[?2004h>     """Inspects the module book, releases a held model file or forgets one."""
+[?2004l[?2004h>     store = obj.module_book
+[?2004l[?2004h>     if store is None:
+[?2004l[?2004h>         print("The project has no module book.")
+[?2004l[?2004h>         return
+[?2004l[?2004h>     if release is not None:
+[?2004l[?2004h>         if obj.release_module(release):
+[?2004l[?2004h>             print(f"Model file '{release}' will be imported again.")
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             print(f"'{release}' is not held.")
+[?2004l[?2004h>     if forget is not None:
+[?2004l[?2004h>         if obj.forget_module(forget):
+[?2004l[?2004h>             print(f"Forgot '{forget}'.")
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             print(f"'{forget}' is not on the module book.")
+[?2004l[?2004h>     if release is None and forget is None:
+[?2004l[?2004h>         views = obj.module_book_views()
+[?2004l[?2004h>         if not views:
+[?2004l[?2004h>             print("The module book is empty.")
+[?2004l[?2004h>         for view in views:
+[?2004l[?2004h>             tries = store.rules.lane(view.lane).tries
+[?2004l[?2004h>             print(
+[?2004l[?2004h>                 f"{view.key}: {view.stage.value} ({view.used} of {tries} tries used, lane {view.lane})"
+[?2004l[?2004h>             )
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> '''
+[?2004l[?2004h> s=s.replace(m,new+m)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> print('cli grew', len(s)-n0)
+[?2004l[?2004h> EOF
+[?2004l[H[J[3Jcontext grew 2305
+cli grew 1320
+[?2004hroot@5cda1781114f:/app# git --no-pager diff --stat | cat; grep -n "def module_book\|def withheld_modules\|withheld = self" sqlmesh/core/context.py sqlmesh/cli/main.py; grep -n "withheld = self" -B6 sqlmesh/core/context.py | head -12; python -c "import sqlmesh.cli.main" && echo IMPORT_OK
+[?2004l sqlmesh/cli/main.py             |  38 +++++++++++
+ sqlmesh/core/config/__init__.py |   4 ++
+ sqlmesh/core/config/root.py     |   3 +
+ sqlmesh/core/context.py         |  56 +++++++++++++++
+ sqlmesh/core/loader.py          | 146 ++++++++++++++++++++++++++++++++--------
+ 5 files changed, 218 insertions(+), 29 deletions(-)
+sqlmesh/core/context.py:1634:        withheld = self.withheld_modules
+sqlmesh/core/context.py:3019:    def module_book(self) -> t.Optional[ModuleBookStore]:
+sqlmesh/core/context.py:3038:    def module_book(self, store: t.Optional[ModuleBookStore]) -> None:
+sqlmesh/core/context.py:3045:    def withheld_modules(self) -> t.List[str]:
+sqlmesh/core/context.py:3052:    def module_book_views(self) -> t.List[ModuleView]:
+sqlmesh/cli/main.py:1200:def module_book(
+1628-            always_include_local_changes: Usually when restatements are present, local changes in the filesystem are ignored.
+1629-                However, it can be desirable to deploy changes + restatements in the same plan, so this flag overrides the default behaviour.
+1630-
+1631-        Returns:
+1632-            The plan builder.
+1633-        """
+1634:        withheld = self.withheld_modules
+IMPORT_OK
+[?2004hroot@5cda1781114f:/app# clear; rm -rf /tmp/mb && mkdir -p /tmp/mb/models && cd /tmp/mb && cat > config.yaml <<'EOF'
+[?2004l[?2004h> gateways:
+[?2004l[?2004h>   local:
+[?2004l[?2004h>     connection:
+[?2004l[?2004h>       type: duckdb
+[?2004l[?2004h> model_defaults:
+[?2004l[?2004h>   dialect: duckdb
+[?2004l[?2004h> module_book:
+[?2004l[?2004h>   lanes:
+[?2004l[?2004h>     a:
+[?2004l[?2004h>       tries: 2
+[?2004l[?2004h>       retry_after: 10
+[?2004l[?2004h>   default: a
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J[?2004hroot@5cda1781114f:/tmp/mb# cat > models/good.py <<'EOF'
+[?2004l[?2004h> from sqlmesh import model
+[?2004l[?2004h> @model('db.good', columns={'a': 'int'})
+[?2004l[?2004h> def execute(context, **kw):
+[?2004l[?2004h>     yield {'a': 1}
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@5cda1781114f:/tmp/mb# echo 'raise RuntimeError("down")' > models/bad.py
+[?2004l[?2004hroot@5cda1781114f:/tmp/mb# cat > /tmp/mb/t.py <<'EOF'
+[?2004l[?2004h> from sqlmesh import Context
+[?2004l[?2004h> from sqlmesh.core.module_book import *
+[?2004l[?2004h> from sqlmesh.utils.errors import PlanError
+[?2004l[?2004h> now=[1000]
+[?2004l[?2004h> ctx=Context(paths='/tmp/mb', load=False)
+[?2004l[?2004h> s=ctx.module_book; print(s.path, s is ctx.module_book)
+[?2004l[?2004h> s.clock=lambda: now[0]
+[?2004l[?2004h> ctx.load(); print(sorted(ctx.models), ctx.withheld_modules, [(v.key,v.stage.value,v.used) for v in ctx.module_book_views()])
+[?2004l[?2004h> try: ctx.plan_builder('dev')
+[?2004l[?2004h> except PlanError as e: print('PlanError', e)
+[?2004l[?2004h> ctx.load(); print('early', ctx.withheld_modules, [(v.key,v.stage.value,v.used) for v in s.views()])
+[?2004l[?2004h> now[0]+=100; ctx.load(); print('late', ctx.withheld_modules, [(v.key,v.stage.value,v.used) for v in s.views()])
+[?2004l[?2004h> b=ModuleBook.read(s.path.read_bytes(), s.rules, 0); print(b.views()==s.views())
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@5cda1781114f:/tmp/mb# python t.py 2>&1 | tail -12; sqlmesh module_book; sqlmesh module_book --release models/bad.py; sqlmesh module_book --release models/bad.py; sqlmesh module_book --forget models/good.py; sqlmesh module_book; cd /app
+[?2004l/tmp/mb/.cache/module_book True
+['"memory"."db"."good"'] ['models/bad.py'] [('models/bad.py', 'pending', 1), ('models/good.py', 'pending', 0)]
+PlanError Cannot plan while model files are withheld: models/bad.py.
+Model file 'models/bad.py' was held back after 2 tries.
+early ['models/bad.py'] [('models/bad.py', 'pending', 1), ('models/good.py', 'pending', 0)]
+late ['models/bad.py'] [('models/bad.py', 'held', 2), ('models/good.py', 'pending', 0)]
+True
+models/bad.py: held (2 of 2 tries used, lane a)
+models/good.py: pending (0 of 2 tries used, lane a)
+Model file 'models/bad.py' will be imported again.
+'models/bad.py' is not held.
+Forgot 'models/good.py'.
+models/bad.py: pending (0 of 2 tries used, lane a)
+[?2004hroot@5cda1781114f:/app# clear; python - <<'EOF'
+[?2004l[?2004h> from sqlmesh.core.config import Config, ModuleBookConfig
+[?2004l[?2004h> from sqlmesh.core.module_book import *
+[?2004l[?2004h> c=Config(module_book={'lanes':{'a':None,'b':{'tries':1}},'routes':{'models/*':'a'}})
+[?2004l[?2004h> r=ModuleRules.from_config(c.module_book)
+[?2004l[?2004h> b=ModuleBook(r); b.enlist('models/x.py',0); b.enlist('models/y.py',0); print(b.select(0)); b.settle('models/x.py',ModuleOutcome.BROKEN,5)
+[?2004l[?2004h> d=b.write(); b2=ModuleBook.read(d,r,9); print(b2.views(), b2.write()==b.write() or 'differs(ok: importing reset)')
+[?2004l[?2004h> bad=0
+[?2004l[?2004h> for i in range(len(d)):
+[?2004l[?2004h>     for x in (d[:i], d[:i]+bytes([d[i]^1])+d[i+1:]):
+[?2004l[?2004h>         try: ModuleBook.read(x,r,0); bad+=1
+[?2004l[?2004h>         except ValueError: pass
+[?2004l[?2004h> try: ModuleBook.read(d+b'x',r,0); bad+=1
+[?2004l[?2004h> except ValueError: pass
+[?2004l[?2004h> print('bad',bad, ModuleRules.from_config(ModuleBookConfig())==ModuleBook().rules, ModuleLane('l').delay(3))
+[?2004l[?2004h> EOF
+[?2004l[H[J[3J['models/x.py', 'models/y.py']
+[ModuleView(key='models/x.py', lane='a', stage=<ModuleStage.PENDING: 'pending'>, used=1, eligible_at=30005, started_at=None, outcome=<ModuleOutcome.BROKEN: 'broken'>), ModuleView(key='models/y.py', lane='a', stage=<ModuleStage.PENDING: 'pending'>, used=1, eligible_at=9, started_at=None, outcome=None)] differs(ok: importing reset)
+bad 0 True 120000
+[?2004hroot@5cda1781114f:/app# python -m pytest tests/core/test_loader.py tests/core/test_config.py tests/cli/test_cli.py -q -x -n 4 2>&1 | tail -6
+[?2004l-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+ERROR tests/core/test_config.py - ImportError while importing test module '/a...
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+!!!!!!!!!!!! xdist.dsession.Interrupted: stopping after 1 failures !!!!!!!!!!!!!
+540 warnings, 1 error in 10.89s
+[?2004hroot@5cda1781114f:/app# clear; python -m pytest tests/core/test_config.py -q -x -p no:cacheprovider 2>&1 | grep -v Warning | grep -n "Error\|import\|cannot" | head -15
+[?2004l[H[J[3J4:ImportError while importing test module '/app/tests/core/test_config.py'.
+7:/usr/local/lib/python3.12/importlib/__init__.py:90: in import_module
+8:    return _bootstrap._gcd_import(name[level:], package, level)
+11:    from sqlmesh.dbt.loader import DbtLoader
+13:    from sqlmesh.dbt.builtin import (
+15:    import agate
+16:E   ModuleNotFoundError: No module named 'agate'
+[?2004hroot@5cda1781114f:/app# git stash -u -q && python -m pytest tests/core/test_config.py -q -x -p no:cacheprovider 2>&1 | tail -3; git stash pop -q && git status --short | cat
+[?2004l!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+108 warnings, 1 error in 0.38s
+ M sqlmesh/cli/main.py
+ M sqlmesh/core/config/__init__.py
+ M sqlmesh/core/config/root.py
+ M sqlmesh/core/context.py
+ M sqlmesh/core/loader.py
+?? sqlmesh/core/config/module_book.py
+?? sqlmesh/core/module_book.py
+[?2004hroot@5cda1781114f:/app# clear; python -m pytest tests/core/test_loader.py tests/cli/test_cli.py tests/core/test_context.py -q -n 6 -p no:cacheprovider 2>&1 | grep -v Warning | tail -12
+[?2004l[H[J[3J    df[column] = pd.to_datetime(df[column], infer_datetime_format=True, errors="ignore")  # type: ignore
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/cli/test_cli.py::test_dlt_pipeline_errors - assert 'Error: Could...
+FAILED tests/cli/test_cli.py::test_dlt_filesystem_pipeline - ModuleNotFoundEr...
+FAILED tests/cli/test_cli.py::test_dlt_pipeline - ModuleNotFoundError: No mod...
+FAILED tests/core/test_context.py::test_project_config_person_config_overrides
+ERROR tests/core/test_context.py::test_raw_code_handling - ModuleNotFoundErro...
+ERROR tests/core/test_context.py::test_dbt_models_are_not_validated - ModuleN...
+ERROR tests/core/test_context.py::test_plan_enable_preview_default - sqlmesh....
+4 failed, 199 passed, 2 skipped, 864 warnings, 3 errors in 197.11s (0:03:17)
+[?2004hroot@5cda1781114f:/app# clear; T="tests/cli/test_cli.py::test_dlt_pipeline_errors tests/cli/test_cli.py::test_dlt_filesystem_pipeline tests/cli/test_cli.py::test_dlt_pipeline tests/core/test_context.py::test_project_config_person_config_overrides tests/core/test_context.py::test_raw_code_handling tests/core/test_context.py::test_dbt_models_are_not_validated tests/core/test_context.py::test_plan_enable_preview_default"; python -m pytest $T -q -p no:cacheprovider 2>&1 | grep "^FAILED\|^ERROR\|passed\|failed" | cut -c1-150; echo ---BASE---; git stash -u -q && python -m pytest $T -q -p no:cacheprovider 2>&1 | grep "^FAILED\|^ERROR\|passed\|failed" | cut -c1-150; git stash pop -q; git status --short | cat
+[?2004l[H[J[3JERROR    sqlmesh.core.config.connection:connection.py:89 Failed to import the engine library
+FAILED tests/cli/test_cli.py::test_dlt_pipeline_errors - assert 'Error: Could...
+FAILED tests/cli/test_cli.py::test_dlt_filesystem_pipeline - ModuleNotFoundEr...
+FAILED tests/cli/test_cli.py::test_dlt_pipeline - ModuleNotFoundError: No mod...
+FAILED tests/core/test_context.py::test_project_config_person_config_overrides
+ERROR tests/core/test_context.py::test_raw_code_handling - ModuleNotFoundErro...
+ERROR tests/core/test_context.py::test_dbt_models_are_not_validated - ModuleN...
+ERROR tests/core/test_context.py::test_plan_enable_preview_default - sqlmesh....
+4 failed, 109 warnings, 3 errors in 4.49s
+---BASE---
+ERROR    sqlmesh.core.config.connection:connection.py:89 Failed to import the engine library
+FAILED tests/cli/test_cli.py::test_dlt_pipeline_errors - assert 'Error: Could...
+FAILED tests/cli/test_cli.py::test_dlt_filesystem_pipeline - ModuleNotFoundEr...
+FAILED tests/cli/test_cli.py::test_dlt_pipeline - ModuleNotFoundError: No mod...
+FAILED tests/core/test_context.py::test_project_config_person_config_overrides
+ERROR tests/core/test_context.py::test_raw_code_handling - ModuleNotFoundErro...
+ERROR tests/core/test_context.py::test_dbt_models_are_not_validated - ModuleN...
+ERROR tests/core/test_context.py::test_plan_enable_preview_default - sqlmesh....
+4 failed, 109 warnings, 3 errors in 4.30s
+ M sqlmesh/cli/main.py
+ M sqlmesh/core/config/__init__.py
+ M sqlmesh/core/config/root.py
+ M sqlmesh/core/context.py
+ M sqlmesh/core/loader.py
+?? sqlmesh/core/config/module_book.py
+?? sqlmesh/core/module_book.py
+[?2004hroot@5cda1781114f:/app# 

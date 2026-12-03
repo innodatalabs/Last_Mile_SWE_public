@@ -1,0 +1,1448 @@
+diff --git a/taskiq/__init__.py b/taskiq/__init__.py
+index 1a764bc..af5b5f4 100644
+--- a/taskiq/__init__.py
++++ b/taskiq/__init__.py
+@@ -19,6 +19,8 @@ from taskiq.exceptions import (
+     NoResultError,
+     ResultGetError,
+     ResultIsReadyError,
++    RetryCreditError,
++    RetryCreditStateError,
+     SecurityError,
+     SendTaskError,
+     TaskiqError,
+@@ -27,7 +29,12 @@ from taskiq.exceptions import (
+ from taskiq.funcs import gather
+ from taskiq.message import BrokerMessage, TaskiqMessage
+ from taskiq.middlewares import (
++    CreditPool,
++    CreditStore,
++    FileCreditStore,
++    InMemoryCreditStore,
+     PrometheusMiddleware,
++    RetryCreditPolicy,
+     SimpleRetryMiddleware,
+     SmartRetryMiddleware,
+ )
+@@ -48,11 +55,18 @@ __all__ = [
+     "AsyncTaskiqTask",
+     "BrokerMessage",
+     "Context",
++    "CreditPool",
++    "CreditStore",
++    "FileCreditStore",
+     "InMemoryBroker",
++    "InMemoryCreditStore",
+     "NoResultError",
+     "PrometheusMiddleware",
+     "ResultGetError",
+     "ResultIsReadyError",
++    "RetryCreditError",
++    "RetryCreditPolicy",
++    "RetryCreditStateError",
+     "ScheduleSource",
+     "ScheduledTask",
+     "SecurityError",
+diff --git a/taskiq/cli/worker/args.py b/taskiq/cli/worker/args.py
+index 8187113..8bbdff5 100644
+--- a/taskiq/cli/worker/args.py
++++ b/taskiq/cli/worker/args.py
+@@ -55,6 +55,7 @@ class WorkerArgs:
+     wait_tasks_timeout: float | None = None
+     hardkill_count: int = 3
+     use_process_pool: bool = False
++    retry_credit_file: str | None = None
+ 
+     @classmethod
+     def from_cli(
+@@ -281,6 +282,13 @@ class WorkerArgs:
+             default=None,
+             help="Maximum number of processes in process pool.",
+         )
++        parser.add_argument(
++            "--retry-credit-file",
++            type=str,
++            dest="retry_credit_file",
++            default=None,
++            help="File to keep the retry credit ledger in across restarts.",
++        )
+ 
+         namespace = parser.parse_args(
+             args,
+diff --git a/taskiq/cli/worker/run.py b/taskiq/cli/worker/run.py
+index 1443163..288e290 100644
+--- a/taskiq/cli/worker/run.py
++++ b/taskiq/cli/worker/run.py
+@@ -13,6 +13,8 @@ from taskiq.abc.broker import AsyncBroker
+ from taskiq.cli.utils import import_object, import_tasks
+ from taskiq.cli.worker.args import WorkerArgs
+ from taskiq.cli.worker.process_manager import ProcessManager
++from taskiq.middlewares.retry_credit import FileCreditStore
++from taskiq.middlewares.smart_retry_middleware import SmartRetryMiddleware
+ from taskiq.receiver import Receiver
+ 
+ try:
+@@ -56,6 +58,46 @@ async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
+         )
+ 
+ 
++def use_retry_credit_file(broker: AsyncBroker, path: str) -> int:
++    """
++    Keep the retry credit ledger of a broker in a file.
++
++    Every SmartRetryMiddleware of the broker that has a credit policy
++    gets a file store on the path, in place of any store it had.
++
++    :param broker: broker whose middlewares to set up.
++    :param path: file to keep the ledger in.
++    :return: number of middlewares given the file store.
++    """
++    given = 0
++    for middleware in broker.middlewares:
++        if not isinstance(middleware, SmartRetryMiddleware):
++            continue
++        if middleware.credit is not None:
++            middleware.credit_store = FileCreditStore(path)
++            given += 1
++    if not given:
++        logger.warning(
++            "--retry-credit-file is set, but no retry middleware "
++            "has a credit policy. Nothing will be kept in %s.",
++            path,
++        )
++    return given
++
++
++def prepare_worker_broker(broker: AsyncBroker, args: WorkerArgs) -> None:
++    """
++    Make a broker the broker of a worker and import its tasks.
++
++    :param broker: broker of the worker.
++    :param args: CLI arguments.
++    """
++    broker.is_worker_process = True
++    import_tasks(args.modules, args.tasks_pattern, args.fs_discover)
++    if args.retry_credit_file is not None:
++        use_retry_credit_file(broker, args.retry_credit_file)
++
++
+ def get_receiver_type(args: WorkerArgs) -> type[Receiver]:
+     """
+     Import Receiver from args.
+@@ -145,8 +187,7 @@ def start_listen(args: WorkerArgs) -> None:
+                 "or pass broker factory function that returns an AsyncBroker instance.",
+             )
+ 
+-    broker.is_worker_process = True
+-    import_tasks(args.modules, args.tasks_pattern, args.fs_discover)
++    prepare_worker_broker(broker, args)
+ 
+     receiver_type = get_receiver_type(args)
+     receiver_kwargs = dict(args.receiver_arg)
+diff --git a/taskiq/exceptions.py b/taskiq/exceptions.py
+index 1e6fbb8..970661e 100644
+--- a/taskiq/exceptions.py
++++ b/taskiq/exceptions.py
+@@ -107,3 +107,16 @@ class TaskBrokerMismatchError(TaskRejectedError):
+ 
+     __template__ = "Task already has a different broker ({broker})"
+     broker: Any
++
++
++class RetryCreditError(TaskiqError):
++    """Base class for errors raised by retry credit."""
++
++    __template__ = "Retry credit error: {reason}"
++    reason: str
++
++
++class RetryCreditStateError(RetryCreditError, ValueError):
++    """Written-down retry credit cannot be picked up."""
++
++    __template__ = "Cannot pick up retry credit: {reason}"
+diff --git a/taskiq/middlewares/__init__.py b/taskiq/middlewares/__init__.py
+index 2d36ae1..2097241 100644
+--- a/taskiq/middlewares/__init__.py
++++ b/taskiq/middlewares/__init__.py
+@@ -1,12 +1,24 @@
+ """Taskiq middlewares."""
+ 
+ from .prometheus_middleware import PrometheusMiddleware
++from .retry_credit import (
++    CreditPool,
++    CreditStore,
++    FileCreditStore,
++    InMemoryCreditStore,
++    RetryCreditPolicy,
++)
+ from .simple_retry_middleware import SimpleRetryMiddleware
+ from .smart_retry_middleware import SmartRetryMiddleware
+ from .taskiq_admin_middleware import TaskiqAdminMiddleware
+ 
+ __all__ = (
++    "CreditPool",
++    "CreditStore",
++    "FileCreditStore",
++    "InMemoryCreditStore",
+     "PrometheusMiddleware",
++    "RetryCreditPolicy",
+     "SimpleRetryMiddleware",
+     "SmartRetryMiddleware",
+     "TaskiqAdminMiddleware",
+diff --git a/taskiq/middlewares/retry_credit.py b/taskiq/middlewares/retry_credit.py
+new file mode 100644
+index 0000000..1509a93
+--- /dev/null
++++ b/taskiq/middlewares/retry_credit.py
+@@ -0,0 +1,1039 @@
++"""Retry credit: retries of failed tasks paid for by first-attempt successes."""
++
++import asyncio
++import contextlib
++import hashlib
++import json
++import math
++import os
++import tempfile
++from abc import ABC, abstractmethod
++from collections.abc import Iterable
++from pathlib import Path
++from typing import Any
++
++from taskiq.exceptions import RetryCreditError, RetryCreditStateError
++
++__all__ = (
++    "DEFAULT_POOL",
++    "POOL_LABEL",
++    "Admission",
++    "CreditLedger",
++    "CreditPool",
++    "CreditState",
++    "CreditStore",
++    "FileCreditStore",
++    "InMemoryCreditStore",
++    "RetryCreditError",
++    "RetryCreditPolicy",
++    "RetryCreditStateError",
++    "compare_policies",
++    "read",
++    "replay",
++)
++
++
++# Pools and the policy that grants retry credit.
++
++
++DEFAULT_POOL = "default"
++POOL_LABEL = "retry_pool"
++
++
++def check_int(value: Any, what: str, minimum: int) -> int:
++    """
++    Validate an integer setting.
++
++    :param value: value to check.
++    :param what: name of the setting, used in the error message.
++    :param minimum: smallest accepted value.
++    :raises ValueError: if the value is not an int (bools are refused)
++        or is below the minimum.
++    :return: the value.
++    """
++    if isinstance(value, bool) or not isinstance(value, int):
++        raise ValueError(f"{what} must be an int, got {value!r}")
++    if value < minimum:
++        raise ValueError(f"{what} must be at least {minimum}, got {value}")
++    return value
++
++
++def check_instant(now: Any) -> float:
++    """
++    Validate an instant.
++
++    :param now: seconds since the epoch, as an int or a float.
++    :raises ValueError: if the instant is not a finite number.
++    :return: the instant.
++    """
++    if isinstance(now, bool) or not isinstance(now, (int, float)):
++        raise ValueError(f"an instant must be an int or a float, got {now!r}")
++    if not math.isfinite(now):
++        raise ValueError(f"an instant must be finite, got {now!r}")
++    return now
++
++
++def check_task_id(task_id: Any) -> str:
++    """
++    Validate a task id.
++
++    :param task_id: id to check.
++    :raises ValueError: if the id is not a non-empty str.
++    :return: the id.
++    """
++    if not isinstance(task_id, str) or not task_id:
++        raise ValueError(f"a task id must be a non-empty str, got {task_id!r}")
++    return task_id
++
++
++class CreditPool:
++    """A pool of retries: how many a streak may use and how credit is earned."""
++
++    __slots__ = ("_concurrency", "_name", "_ratio", "_reserve", "_retries")
++
++    def __init__(
++        self,
++        name: str,
++        retries: int = 3,
++        ratio: int = 10,
++        reserve: int = 10,
++        concurrency: int = 0,
++    ) -> None:
++        if not isinstance(name, str) or not name:
++            raise ValueError(f"a pool name must be a non-empty str, got {name!r}")
++        self._name = name
++        self._retries = check_int(retries, "retries", 1)
++        self._ratio = check_int(ratio, "ratio", 1)
++        self._reserve = check_int(reserve, "reserve", 1)
++        self._concurrency = check_int(concurrency, "concurrency", 0)
++
++    @property
++    def name(self) -> str:
++        """Name of the pool."""
++        return self._name
++
++    @property
++    def retries(self) -> int:
++        """Retries a streak may use."""
++        return self._retries
++
++    @property
++    def ratio(self) -> int:
++        """First-attempt successes that earn one credit."""
++        return self._ratio
++
++    @property
++    def reserve(self) -> int:
++        """Most credit the pool holds."""
++        return self._reserve
++
++    @property
++    def concurrency(self) -> int:
++        """Most retries of the pool in flight at once, 0 for no limit."""
++        return self._concurrency
++
++    def _key(self) -> tuple[str, int, int, int, int]:
++        return (
++            self._name,
++            self._retries,
++            self._ratio,
++            self._reserve,
++            self._concurrency,
++        )
++
++    def __eq__(self, other: object) -> bool:
++        if not isinstance(other, CreditPool):
++            return NotImplemented
++        return self._key() == other._key()
++
++    def __hash__(self) -> int:
++        return hash(self._key())
++
++    def __repr__(self) -> str:
++        return (
++            f"CreditPool({self._name!r}, retries={self._retries}, "
++            f"ratio={self._ratio}, reserve={self._reserve}, "
++            f"concurrency={self._concurrency})"
++        )
++
++
++class RetryCreditPolicy:
++    """The pools retries are paid from."""
++
++    __slots__ = ("_pools",)
++
++    def __init__(self, pools: Iterable[CreditPool] | None = None) -> None:
++        if pools is None:
++            pools = (CreditPool(DEFAULT_POOL),)
++        if isinstance(pools, (str, bytes)):
++            raise ValueError("pools must be an iterable of CreditPool")
++        collected: dict[str, CreditPool] = {}
++        for pool in pools:
++            if not isinstance(pool, CreditPool):
++                raise ValueError(f"pools must hold CreditPool objects, got {pool!r}")
++            if pool.name in collected:
++                raise ValueError(f"pool {pool.name!r} is given twice")
++            collected[pool.name] = pool
++        if not collected:
++            raise ValueError("a policy needs at least one pool")
++        self._pools = collected
++
++    @property
++    def pools(self) -> list[CreditPool]:
++        """Pools of the policy, ordered by name."""
++        return [self._pools[name] for name in sorted(self._pools)]
++
++    def pool_names(self) -> list[str]:
++        """Names of the pools, sorted."""
++        return sorted(self._pools)
++
++    def pool(self, name: str) -> CreditPool | None:
++        """
++        Find a pool.
++
++        :param name: pool name.
++        :return: the pool or None.
++        """
++        return self._pools.get(name)
++
++    def __eq__(self, other: object) -> bool:
++        if not isinstance(other, RetryCreditPolicy):
++            return NotImplemented
++        return self._pools == other._pools
++
++    def __hash__(self) -> int:
++        return hash(tuple(self.pools))
++
++    def __repr__(self) -> str:
++        return f"RetryCreditPolicy(pools={self.pools!r})"
++
++
++# Bytes a credit ledger is written down as.
++
++
++MAGIC = b"taskiq-retry-credit/1\n"
++_NEWLINE = b"\n"
++_DIGEST_LEN = 64
++_TASK_KEYS = {"pool", "state", "failed_at", "used", "payload", "counters"}
++_POOL_KEYS = {"credit", "earned", "spent"}
++_WRITTEN_STATES = ("idle", "waiting", "in_flight", "abandoned")
++COUNTER_NAMES = ("failed", "queued", "merged", "refused", "released", "succeeded")
++
++
++def _digest(payload: bytes) -> bytes:
++    return hashlib.sha256(MAGIC + payload).hexdigest().encode("ascii")
++
++
++def encode_ledger(
++    pools: dict[str, dict[str, Any]],
++    tasks: dict[str, dict[str, Any]],
++) -> bytes:
++    """
++    Encode a written-down ledger.
++
++    :param pools: pool name -> what is written down for it.
++    :param tasks: task id -> what is written down for it.
++    :return: bytes.
++    """
++    payload = json.dumps(
++        {"pools": pools, "tasks": tasks},
++        sort_keys=True,
++        separators=(",", ":"),
++        allow_nan=False,
++    ).encode("utf-8")
++    return MAGIC + _digest(payload) + _NEWLINE + payload
++
++
++def _refuse(reason: str) -> RetryCreditStateError:
++    return RetryCreditStateError(reason=reason)
++
++
++def _is_count(value: Any) -> bool:
++    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
++
++
++def _is_instant(value: Any) -> bool:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return False
++    return math.isfinite(value)
++
++
++def _check_pool_record(name: Any, record: Any) -> dict[str, Any]:
++    if not isinstance(name, str) or not name:
++        raise _refuse("bad pool name")
++    if not isinstance(record, dict) or set(record) != _POOL_KEYS:
++        raise _refuse(f"bad record for pool {name!r}")
++    if not all(_is_count(record[key]) for key in _POOL_KEYS):
++        raise _refuse(f"bad credit for pool {name!r}")
++    return record
++
++
++def _check_task_record(task_id: Any, record: Any) -> dict[str, Any]:
++    if not isinstance(task_id, str) or not task_id:
++        raise _refuse("bad task id")
++    if not isinstance(record, dict) or set(record) != _TASK_KEYS:
++        raise _refuse(f"bad record for {task_id!r}")
++    if not isinstance(record["pool"], str) or not record["pool"]:
++        raise _refuse(f"bad pool for {task_id!r}")
++    if record["state"] not in _WRITTEN_STATES:
++        raise _refuse(f"bad state for {task_id!r}")
++    failed_at = record["failed_at"]
++    if failed_at is not None and not _is_instant(failed_at):
++        raise _refuse(f"bad failure instant for {task_id!r}")
++    if record["state"] in ("waiting", "in_flight") and failed_at is None:
++        raise _refuse(f"no failure instant for {task_id!r}")
++    if not _is_count(record["used"]):
++        raise _refuse(f"bad streak for {task_id!r}")
++    if record["payload"] is not None and not isinstance(record["payload"], str):
++        raise _refuse(f"bad payload for {task_id!r}")
++    if not _is_counters(record["counters"]):
++        raise _refuse(f"bad counters for {task_id!r}")
++    return record
++
++
++def _is_counters(counters: Any) -> bool:
++    if not isinstance(counters, dict) or set(counters) != set(COUNTER_NAMES):
++        return False
++    return all(_is_count(value) for value in counters.values())
++
++
++def decode_ledger(data: Any) -> tuple[dict[str, Any], dict[str, Any]]:
++    """
++    Decode bytes written by `encode_ledger`.
++
++    :param data: bytes.
++    :raises RetryCreditStateError: if data is not exactly what was written.
++    :return: pools and tasks as written down.
++    """
++    if not isinstance(data, bytes):
++        raise _refuse("not bytes")
++    if not data.startswith(MAGIC):
++        raise _refuse("not a written-down credit ledger")
++    rest = data[len(MAGIC) :]
++    digest = rest[:_DIGEST_LEN]
++    newline = rest[_DIGEST_LEN : _DIGEST_LEN + 1]
++    payload = rest[_DIGEST_LEN + 1 :]
++    if newline != _NEWLINE or digest != _digest(payload):
++        raise _refuse("the checksum does not match")
++    try:
++        decoded = json.loads(payload.decode("utf-8"))
++    except (UnicodeDecodeError, ValueError) as exc:
++        raise _refuse("the payload is not readable") from exc
++    if not isinstance(decoded, dict) or set(decoded) != {"pools", "tasks"}:
++        raise _refuse("bad payload")
++    pools, tasks = decoded["pools"], decoded["tasks"]
++    if not isinstance(pools, dict) or not isinstance(tasks, dict):
++        raise _refuse("bad payload")
++    return (
++        {name: _check_pool_record(name, record) for name, record in pools.items()},
++        {
++            task_id: _check_task_record(task_id, record)
++            for task_id, record in tasks.items()
++        },
++    )
++
++
++# The credit ledger: queues failures, releases retries against credit.
++
++
++class Admission:
++    """What happened to a failure reported to the ledger."""
++
++    QUEUED = "queued"
++    MERGED = "merged"
++    REFUSED = "refused"
++    ABANDONED = "abandoned"
++
++
++class CreditState:
++    """State of a task in the ledger."""
++
++    IDLE = "idle"
++    WAITING = "waiting"
++    IN_FLIGHT = "in_flight"
++    ABANDONED = "abandoned"
++
++
++class TaskRecord:
++    """What the ledger knows about one task."""
++
++    __slots__ = ("counters", "failed_at", "payload", "pool", "state", "used")
++
++    def __init__(self, pool: str) -> None:
++        self.pool = pool
++        self.state = CreditState.IDLE
++        self.failed_at: float | None = None
++        self.used = 0
++        self.payload: str | None = None
++        self.counters = dict.fromkeys(COUNTER_NAMES, 0)
++
++    def close_streak(self) -> None:
++        """A run of the task succeeded: nothing is outstanding for it."""
++        self.state = CreditState.IDLE
++        self.failed_at = None
++        self.used = 0
++
++
++class PoolAccount:
++    """Credit a pool holds and the successes counted toward the next one."""
++
++    __slots__ = ("credit", "earned", "progress", "spent")
++
++    def __init__(self, credit: int) -> None:
++        self.credit = credit
++        self.progress = 0
++        self.earned = 0
++        self.spent = 0
++
++
++class CreditLedger:
++    """
++    Pays for retries out of credit.
++
++    Failed tasks wait in their pool for a retry; a pool releases a retry only
++    while it holds credit, and earns credit back from first-attempt successes.
++    Each task's streak of retries closes when a run of it succeeds.
++    """
++
++    def __init__(self, policy: RetryCreditPolicy | None = None) -> None:
++        if policy is None:
++            policy = RetryCreditPolicy()
++        if not isinstance(policy, RetryCreditPolicy):
++            raise ValueError(f"policy must be a RetryCreditPolicy, got {policy!r}")
++        self._policy = policy
++        self._tasks: dict[str, TaskRecord] = {}
++        self._accounts = {pool.name: PoolAccount(pool.reserve) for pool in policy.pools}
++
++    @property
++    def policy(self) -> RetryCreditPolicy:
++        """The policy the ledger works under."""
++        return self._policy
++
++    def _record(self, task_id: Any) -> TaskRecord:
++        record = self._tasks.get(check_task_id(task_id))
++        if record is None:
++            raise KeyError(task_id)
++        return record
++
++    def _pool(self, name: Any) -> CreditPool:
++        if not isinstance(name, str):
++            raise ValueError(f"a pool name must be a str, got {name!r}")
++        pool = self._policy.pool(name)
++        if pool is None:
++            raise KeyError(name)
++        return pool
++
++    def _left(self, record: TaskRecord, pool: CreditPool) -> int:
++        return max(pool.retries - record.used, 0)
++
++    # The lifecycle.
++
++    def fail(
++        self,
++        task_id: str,
++        pool: str,
++        now: float,
++        payload: str | None = None,
++    ) -> str:
++        """
++        Report a failed run of a task.
++
++        :param task_id: task that failed.
++        :param pool: pool of the task.
++        :param now: current instant.
++        :param payload: what to keep for sending the retry, if anything.
++        :raises KeyError: if the policy has no such pool.
++        :raises ValueError: on a bad task id, instant or payload.
++        :return: an Admission value.
++        """
++        check_task_id(task_id)
++        configured = self._pool(pool)
++        now = check_instant(now)
++        if payload is not None and not isinstance(payload, str):
++            raise ValueError(f"a payload must be a str or None, got {payload!r}")
++        record = self._tasks.get(task_id)
++        if record is None:
++            record = TaskRecord(pool)
++            self._tasks[task_id] = record
++        record.counters["failed"] += 1
++        if record.state == CreditState.ABANDONED:
++            record.counters["refused"] += 1
++            return Admission.REFUSED
++        if record.state == CreditState.WAITING:
++            record.counters["merged"] += 1
++            return Admission.MERGED
++        if self._left(record, configured) == 0:
++            record.state = CreditState.ABANDONED
++            record.failed_at = None
++            return Admission.ABANDONED
++        record.pool = pool
++        record.state = CreditState.WAITING
++        record.failed_at = now
++        record.payload = payload
++        record.counters["queued"] += 1
++        return Admission.QUEUED
++
++    def _release_order(self) -> list[str]:
++        waiting = [
++            (record.failed_at, task_id)
++            for task_id, record in self._tasks.items()
++            if record.state == CreditState.WAITING
++        ]
++        return [task_id for _, task_id in sorted(waiting)]
++
++    def _in_flight_of(self, pool: str) -> int:
++        return sum(
++            1
++            for record in self._tasks.values()
++            if record.pool == pool and record.state == CreditState.IN_FLIGHT
++        )
++
++    def release(self) -> list[str]:
++        """
++        Release the retries that credit pays for now.
++
++        :return: ids of the tasks whose retries are now in flight, in release order.
++        """
++        released: list[str] = []
++        for task_id in self._release_order():
++            record = self._tasks[task_id]
++            configured = self._pool(record.pool)
++            account = self._accounts[record.pool]
++            if account.credit < 1:
++                continue
++            limit = configured.concurrency
++            if limit and self._in_flight_of(record.pool) >= limit:
++                continue
++            account.credit -= 1
++            account.spent += 1
++            record.used += 1
++            record.state = CreditState.IN_FLIGHT
++            record.counters["released"] += 1
++            released.append(task_id)
++        return released
++
++    def succeed(self, task_id: str, pool: str) -> None:
++        """
++        Report a successful run of a task.
++
++        :param task_id: task that succeeded.
++        :param pool: pool of the task.
++        :raises KeyError: if the policy has no such pool.
++        :raises ValueError: on a bad task id.
++        """
++        check_task_id(task_id)
++        configured = self._pool(pool)
++        record = self._tasks.get(task_id)
++        if record is not None:
++            record.counters["succeeded"] += 1
++            if record.state != CreditState.IDLE:
++                record.close_streak()
++                return
++        self._earn(configured)
++
++    def _earn(self, pool: CreditPool) -> None:
++        account = self._accounts[pool.name]
++        if account.credit >= pool.reserve:
++            return
++        account.progress += 1
++        if account.progress >= pool.ratio:
++            account.credit += 1
++            account.earned += 1
++            account.progress = 0
++
++    def forget(self, task_id: str) -> bool:
++        """
++        Forget a task and its waiting retry.
++
++        :param task_id: task to forget.
++        :return: whether the ledger knew the task.
++        """
++        check_task_id(task_id)
++        return self._tasks.pop(task_id, None) is not None
++
++    def prune(self) -> list[str]:
++        """
++        Forget every idle task.
++
++        :return: ids of the tasks forgotten, sorted.
++        """
++        idle = self._in_state(CreditState.IDLE)
++        for task_id in idle:
++            del self._tasks[task_id]
++        return idle
++
++    # Views of tasks.
++
++    def known(self) -> list[str]:
++        """Ids of the tasks the ledger knows, sorted."""
++        return sorted(self._tasks)
++
++    def knows(self, task_id: str) -> bool:
++        """
++        Check whether the ledger knows a task.
++
++        :param task_id: task id.
++        :return: True if known.
++        """
++        return task_id in self._tasks
++
++    def pool_of(self, task_id: str) -> str:
++        """
++        Pool of a task.
++
++        :param task_id: task id.
++        :return: pool name.
++        """
++        return self._record(task_id).pool
++
++    def state(self, task_id: str) -> str:
++        """
++        State of a task.
++
++        :param task_id: task id.
++        :return: a CreditState value.
++        """
++        return self._record(task_id).state
++
++    def used(self, task_id: str) -> int:
++        """
++        Retries the streak in progress has used.
++
++        :param task_id: task id.
++        :return: number of retries.
++        """
++        return self._record(task_id).used
++
++    def retries_left(self, task_id: str) -> int:
++        """
++        Retries the task has left in its streak.
++
++        :param task_id: task id.
++        :return: number of retries, never below 0.
++        """
++        record = self._record(task_id)
++        return self._left(record, self._pool(record.pool))
++
++    def failed_at(self, task_id: str) -> float | None:
++        """
++        Instant of the failure the task waits on.
++
++        :param task_id: task id.
++        :return: the instant, or None unless waiting or in flight.
++        """
++        return self._record(task_id).failed_at
++
++    def payload(self, task_id: str) -> str | None:
++        """
++        Payload given with the failure that last queued the task.
++
++        :param task_id: task id.
++        :return: the payload or None.
++        """
++        return self._record(task_id).payload
++
++    def counters(self, task_id: str) -> dict[str, int]:
++        """
++        Lifetime counters of a task.
++
++        :param task_id: task id.
++        :return: dict of counters.
++        """
++        return dict(self._record(task_id).counters)
++
++    def waiting(self) -> list[str]:
++        """Ids of the waiting tasks, in release order."""
++        return self._release_order()
++
++    def _in_state(self, state: str) -> list[str]:
++        return sorted(
++            task_id for task_id, record in self._tasks.items() if record.state == state
++        )
++
++    def in_flight(self) -> list[str]:
++        """Ids of the tasks with a retry in flight, sorted."""
++        return self._in_state(CreditState.IN_FLIGHT)
++
++    def abandoned(self) -> list[str]:
++        """Ids of the abandoned tasks, sorted."""
++        return self._in_state(CreditState.ABANDONED)
++
++    def describe(self, task_id: str) -> dict[str, Any]:
++        """
++        Describe one task.
++
++        :param task_id: task id.
++        :return: dict describing the task.
++        """
++        record = self._record(task_id)
++        configured = self._pool(record.pool)
++        described: dict[str, Any] = {
++            "task_id": task_id,
++            "pool": record.pool,
++            "state": record.state,
++            "used": record.used,
++            "retries": configured.retries,
++            "retries_left": self._left(record, configured),
++            "failed_at": record.failed_at,
++        }
++        described.update(record.counters)
++        return described
++
++    # Views of pools.
++
++    def credit(self, pool: str) -> int:
++        """
++        Credit a pool holds.
++
++        :param pool: pool name.
++        :raises KeyError: if the policy has no such pool.
++        :return: the credit.
++        """
++        return self._accounts[self._pool(pool).name].credit
++
++    def progress(self, pool: str) -> int:
++        """
++        First-attempt successes counted toward the pool's next credit.
++
++        :param pool: pool name.
++        :raises KeyError: if the policy has no such pool.
++        :return: the count.
++        """
++        return self._accounts[self._pool(pool).name].progress
++
++    def pool_state(self, pool: str) -> dict[str, Any]:
++        """
++        Describe one pool.
++
++        :param pool: pool name.
++        :raises KeyError: if the policy has no such pool.
++        :return: dict describing the pool.
++        """
++        configured = self._pool(pool)
++        account = self._accounts[pool]
++        in_pool = [record for record in self._tasks.values() if record.pool == pool]
++        return {
++            "pool": pool,
++            "retries": configured.retries,
++            "ratio": configured.ratio,
++            "reserve": configured.reserve,
++            "concurrency": configured.concurrency,
++            "credit": account.credit,
++            "progress": account.progress,
++            "earned": account.earned,
++            "spent": account.spent,
++            "waiting": sum(1 for r in in_pool if r.state == CreditState.WAITING),
++            "in_flight": sum(1 for r in in_pool if r.state == CreditState.IN_FLIGHT),
++            "abandoned": sum(1 for r in in_pool if r.state == CreditState.ABANDONED),
++        }
++
++    # Writing down and picking up.
++
++    def write(self) -> bytes:
++        """
++        Write the ledger down.
++
++        :return: bytes that `read` picks up.
++        """
++        return encode_ledger(
++            {
++                name: {
++                    "credit": account.credit,
++                    "earned": account.earned,
++                    "spent": account.spent,
++                }
++                for name, account in self._accounts.items()
++            },
++            {
++                task_id: {
++                    "pool": record.pool,
++                    "state": record.state,
++                    "failed_at": record.failed_at,
++                    "used": record.used,
++                    "payload": record.payload,
++                    "counters": dict(record.counters),
++                }
++                for task_id, record in self._tasks.items()
++            },
++        )
++
++    @classmethod
++    def read(
++        cls,
++        data: bytes,
++        policy: RetryCreditPolicy | None = None,
++    ) -> "CreditLedger":
++        """
++        Pick a written-down ledger up under a policy.
++
++        :param data: bytes written by `write`.
++        :param policy: the policy configured now.
++        :raises RetryCreditStateError: if data is not what a ledger wrote.
++        :return: the ledger.
++        """
++        pools, tasks = decode_ledger(data)
++        ledger = cls(policy)
++        for name, account in ledger._accounts.items():
++            if name in pools:
++                reserve = ledger._pool(name).reserve
++                account.credit = min(pools[name]["credit"], reserve)
++                account.earned = pools[name]["earned"]
++                account.spent = pools[name]["spent"]
++        for task_id in sorted(tasks):
++            ledger._adopt(task_id, tasks[task_id])
++        return ledger
++
++    def _adopt(self, task_id: str, written: dict[str, Any]) -> None:
++        """
++        Take one written-down task in.
++
++        :param task_id: task id.
++        :param written: what was written down for it.
++        """
++        configured = self._policy.pool(written["pool"])
++        if configured is None:
++            return
++        record = TaskRecord(written["pool"])
++        record.state = written["state"]
++        record.failed_at = written["failed_at"]
++        record.used = written["used"]
++        record.payload = written["payload"]
++        record.counters = dict(written["counters"])
++        if record.state == CreditState.IN_FLIGHT:
++            record.state = CreditState.WAITING
++        if record.state == CreditState.WAITING and self._left(record, configured) == 0:
++            record.state = CreditState.ABANDONED
++            record.failed_at = None
++        self._tasks[task_id] = record
++
++
++def read(data: bytes, policy: RetryCreditPolicy | None = None) -> CreditLedger:
++    """
++    Pick a written-down ledger up under a policy.
++
++    Same as `CreditLedger.read`.
++
++    :param data: bytes written by `CreditLedger.write`.
++    :param policy: the policy configured now.
++    :return: the ledger.
++    """
++    return CreditLedger.read(data, policy)
++
++
++# Where a worker keeps its written-down credit ledger.
++
++
++class CreditStore(ABC):
++    """Keeps the bytes of a written-down credit ledger between runs."""
++
++    @abstractmethod
++    async def load(self) -> bytes | None:
++        """
++        Return the bytes saved last, or None when nothing was saved.
++
++        :return: saved bytes or None.
++        """
++
++    @abstractmethod
++    async def save(self, data: bytes) -> None:
++        """
++        Save the bytes of a written-down ledger, replacing earlier ones.
++
++        :param data: bytes to save.
++        """
++
++
++class InMemoryCreditStore(CreditStore):
++    """Credit store that keeps the bytes in memory."""
++
++    def __init__(self, data: bytes | None = None) -> None:
++        if data is not None and not isinstance(data, bytes):
++            raise ValueError("data must be bytes or None")
++        self.data = data
++
++    async def load(self) -> bytes | None:
++        """
++        Return the bytes saved last.
++
++        :return: saved bytes or None.
++        """
++        return self.data
++
++    async def save(self, data: bytes) -> None:
++        """
++        Keep the bytes.
++
++        :param data: bytes to keep.
++        :raises ValueError: if data is not bytes.
++        """
++        if not isinstance(data, bytes):
++            raise ValueError("data must be bytes")
++        self.data = data
++
++
++class FileCreditStore(CreditStore):
++    """
++    Credit store that keeps the bytes in a file.
++
++    A save replaces the file as a whole: the bytes go to a temporary file in
++    the same directory, which is then moved over the old one, so a reader
++    never sees half of a copy and a save that fails leaves the previous copy.
++    """
++
++    def __init__(self, path: str | os.PathLike[str]) -> None:
++        if isinstance(path, bytes) or not isinstance(path, (str, os.PathLike)):
++            raise ValueError("path must be a str or a path")
++        if not os.fspath(path):
++            raise ValueError("path must not be empty")
++        self._path = Path(path)
++
++    @property
++    def path(self) -> Path:
++        """File the bytes are kept in."""
++        return self._path
++
++    async def load(self) -> bytes | None:
++        """
++        Return the bytes saved last.
++
++        :return: the file's bytes, or None when the file does not exist.
++        """
++        return await asyncio.to_thread(self._load)
++
++    async def save(self, data: bytes) -> None:
++        """
++        Replace the file with the bytes.
++
++        :param data: bytes to keep.
++        :raises ValueError: if data is not bytes.
++        """
++        if not isinstance(data, bytes):
++            raise ValueError("data must be bytes")
++        await asyncio.to_thread(self._save, data)
++
++    def _load(self) -> bytes | None:
++        try:
++            return self._path.read_bytes()
++        except FileNotFoundError:
++            return None
++
++    def _save(self, data: bytes) -> None:
++        directory = self._path.parent
++        directory.mkdir(parents=True, exist_ok=True)
++        fd, tmp_name = tempfile.mkstemp(
++            prefix=f".{self._path.name}.",
++            suffix=".tmp",
++            dir=directory,
++        )
++        tmp_path = Path(tmp_name)
++        try:
++            with os.fdopen(fd, "wb") as tmp:
++                tmp.write(data)
++                tmp.flush()
++                os.fsync(tmp.fileno())
++            tmp_path.replace(self._path)
++        except BaseException:
++            with contextlib.suppress(OSError):
++                tmp_path.unlink()
++            raise
++
++
++# Replay a recorded sequence of worker events through a credit ledger.
++
++
++EVENT_SIZES = {"fail": 4, "succeed": 3, "release": 1}
++
++
++def _check_event(event: Any) -> str:
++    """
++    Check the shape of an event.
++
++    :param event: tuple whose first item is the kind.
++    :raises ValueError: on a malformed event.
++    :return: the kind.
++    """
++    if not isinstance(event, tuple) or not event:
++        raise ValueError(f"an event must be a non-empty tuple, got {event!r}")
++    kind = event[0]
++    if kind not in EVENT_SIZES:
++        raise ValueError(f"unknown event kind {kind!r}")
++    if len(event) != EVENT_SIZES[kind]:
++        raise ValueError(
++            f"a {kind!r} event has {EVENT_SIZES[kind]} items, got {event!r}",
++        )
++    return kind
++
++
++def replay(
++    events: Iterable[tuple[Any, ...]],
++    policy: RetryCreditPolicy | None = None,
++    ledger: CreditLedger | None = None,
++) -> dict[str, Any]:
++    """
++    Replay events, in order, through a ledger.
++
++    :param events: ("fail", task_id, pool, now), ("succeed", task_id, pool)
++        and ("release",).
++    :param policy: policy of a new ledger; ignored when `ledger` is given.
++    :param ledger: ledger to continue.
++    :raises ValueError: on a malformed event or a failure instant that goes back.
++    :return: summary of the replay.
++    """
++    if ledger is None:
++        ledger = CreditLedger(policy)
++    admissions = dict.fromkeys(
++        (
++            Admission.QUEUED,
++            Admission.MERGED,
++            Admission.REFUSED,
++            Admission.ABANDONED,
++        ),
++        0,
++    )
++    released: list[str] = []
++    successes = 0
++    last: float | None = None
++    for event in events:
++        kind = _check_event(event)
++        if kind == "fail":
++            now = check_instant(event[3])
++            if last is not None and now < last:
++                raise ValueError(f"instant {now!r} goes back from {last!r}")
++            last = now
++            admissions[ledger.fail(event[1], event[2], now)] += 1
++        elif kind == "succeed":
++            ledger.succeed(event[1], event[2])
++            successes += 1
++        else:
++            released.extend(ledger.release())
++    return {
++        "admissions": admissions,
++        "released": released,
++        "successes": successes,
++        "credit": {name: ledger.credit(name) for name in ledger.policy.pool_names()},
++        "earned": {
++            name: ledger.pool_state(name)["earned"]
++            for name in ledger.policy.pool_names()
++        },
++        "spent": {
++            name: ledger.pool_state(name)["spent"]
++            for name in ledger.policy.pool_names()
++        },
++        "abandoned": ledger.abandoned(),
++        "ledger": ledger,
++    }
++
++
++def compare_policies(
++    events: Iterable[tuple[Any, ...]],
++    policies: Iterable[RetryCreditPolicy],
++) -> list[dict[str, Any]]:
++    """
++    Replay the same events under several policies.
++
++    :param events: events as for `replay`.
++    :param policies: policies to replay under.
++    :return: one `replay` summary per policy, in the order given.
++    """
++    recorded = list(events)
++    return [replay(recorded, policy) for policy in policies]
+diff --git a/taskiq/middlewares/smart_retry_middleware.py b/taskiq/middlewares/smart_retry_middleware.py
+index 9752b07..8e9212f 100644
+--- a/taskiq/middlewares/smart_retry_middleware.py
++++ b/taskiq/middlewares/smart_retry_middleware.py
+@@ -1,14 +1,23 @@
+ import datetime
+ import random
+-from collections.abc import Iterable
++import time
++from collections.abc import Callable, Iterable
+ from logging import getLogger
+ from typing import Any
+ 
+ from taskiq import ScheduleSource
+ from taskiq.abc.middleware import TaskiqMiddleware
+-from taskiq.exceptions import NoResultError
++from taskiq.exceptions import NoResultError, RetryCreditStateError
+ from taskiq.kicker import AsyncKicker
+ from taskiq.message import TaskiqMessage
++from taskiq.middlewares.retry_credit import (
++    DEFAULT_POOL,
++    POOL_LABEL,
++    Admission,
++    CreditLedger,
++    CreditStore,
++    RetryCreditPolicy,
++)
+ from taskiq.result import TaskiqResult
+ 
+ __all__ = ("SmartRetryMiddleware",)
+@@ -24,6 +33,7 @@ class SmartRetryMiddleware(TaskiqMiddleware):
+     - delay
+     - jitter
+     - exponential backoff
++    - retry credit: retries paid for by first-attempt successes
+     """
+ 
+     def __init__(
+@@ -37,6 +47,9 @@ class SmartRetryMiddleware(TaskiqMiddleware):
+         max_delay_exponent: float = 60,
+         schedule_source: ScheduleSource | None = None,
+         types_of_exceptions: Iterable[type[BaseException]] | None = None,
++        credit: RetryCreditPolicy | None = None,
++        credit_store: CreditStore | None = None,
++        clock: Callable[[], float] | None = None,
+     ) -> None:
+         """
+         Initialize retry middleware.
+@@ -51,6 +64,12 @@ class SmartRetryMiddleware(TaskiqMiddleware):
+         :param schedule_source: Schedule source to use for scheduling.
+             If None, the default broker will be used.
+         :param types_of_exceptions: Types of exceptions to retry from.
++        :param credit: Retry credit policy. With it, the retries of tasks
++            in its pools are paid for out of credit.
++        :param credit_store: Where the credit ledger is written down on
++            shutdown and picked up from on startup.
++        :param clock: Returns the current instant in seconds.
++            Defaults to time.time.
+         """
+         super().__init__()
+         self.default_retry_count = default_retry_count
+@@ -62,11 +81,21 @@ class SmartRetryMiddleware(TaskiqMiddleware):
+         self.max_delay_exponent = max_delay_exponent
+         self.schedule_source = schedule_source
+         self.types_of_exceptions = types_of_exceptions
++        self.credit = credit
++        self.credit_store = credit_store
++        self.clock: Callable[[], float] = clock if clock is not None else time.time
++        self.credit_ledger: CreditLedger | None = None
+ 
+         if not isinstance(schedule_source, (ScheduleSource, type(None))):
+             raise TypeError(
+                 "schedule_source must be an instance of ScheduleSource or None",
+             )
++        if not isinstance(credit, (RetryCreditPolicy, type(None))):
++            raise TypeError("credit must be an instance of RetryCreditPolicy or None")
++        if not isinstance(credit_store, (CreditStore, type(None))):
++            raise TypeError("credit_store must be an instance of CreditStore or None")
++        if credit is not None:
++            self.credit_ledger = CreditLedger(credit)
+ 
+     def _get_types_of_exceptions(
+         self,
+@@ -147,6 +176,101 @@ class SmartRetryMiddleware(TaskiqMiddleware):
+                 **message.kwargs,
+             )
+ 
++    def credit_pool_of(self, message: TaskiqMessage) -> str | None:
++        """
++        Find the credit pool a task is retried from.
++
++        The pool is the task's `retry_pool` label, or the default pool.
++
++        :param message: task message.
++        :return: the pool name, or None when retry credit does not apply.
++        """
++        if self.credit_ledger is None:
++            return None
++        pool = str(message.labels.get(POOL_LABEL, DEFAULT_POOL))
++        if self.credit_ledger.policy.pool(pool) is None:
++            return None
++        return pool
++
++    async def release_credit(self) -> list[str]:
++        """
++        Send the retries the credit ledger releases now.
++
++        :return: ids of the tasks whose retries were sent, in release order.
++        """
++        if self.credit_ledger is None:
++            return []
++        sent: list[str] = []
++        for task_id in self.credit_ledger.release():
++            payload = self.credit_ledger.payload(task_id)
++            if payload is None:
++                continue
++            message = TaskiqMessage.model_validate_json(payload)
++            retries = self.credit_ledger.used(task_id)
++            delay = self.make_delay(message, retries)
++            _logger.info(
++                "Task %s failed. Retrying %d/%d from credit in %.2f seconds.",
++                message.task_name,
++                retries,
++                retries + self.credit_ledger.retries_left(task_id),
++                delay,
++            )
++            kicker: AsyncKicker[Any, Any] = (
++                AsyncKicker(
++                    task_name=message.task_name,
++                    broker=self.broker,
++                    labels=message.labels,
++                )
++                .with_task_id(message.task_id)
++                .with_labels(_retries=retries)
++            )
++            await self.on_send(kicker, message, delay)
++            sent.append(task_id)
++        return sent
++
++    async def startup(self) -> None:
++        """Pick the credit ledger up from the store and send what it releases."""
++        if self.credit_ledger is None or self.credit_store is None:
++            return
++        data = await self.credit_store.load()
++        if data is None:
++            _logger.warning("No retry credit ledger to pick up; starting afresh.")
++        else:
++            try:
++                self.credit_ledger = CreditLedger.read(data, self.credit)
++            except RetryCreditStateError as exc:
++                _logger.warning(
++                    "Cannot pick the retry credit ledger up: %s. Starting afresh.",
++                    exc,
++                )
++        await self.release_credit()
++
++    async def shutdown(self) -> None:
++        """Forget idle tasks, then write the credit ledger down into the store."""
++        if self.credit_ledger is None or self.credit_store is None:
++            return
++        self.credit_ledger.prune()
++        await self.credit_store.save(self.credit_ledger.write())
++
++    async def post_execute(
++        self,
++        message: TaskiqMessage,
++        result: TaskiqResult[Any],
++    ) -> None:
++        """
++        Report a successful run to the credit ledger.
++
++        :param message: executed message.
++        :param result: execution result.
++        """
++        if result.is_err:
++            return
++        pool = self.credit_pool_of(message)
++        if pool is None or self.credit_ledger is None:
++            return
++        self.credit_ledger.succeed(message.task_id, pool)
++        await self.release_credit()
++
+     async def on_error(
+         self,
+         message: TaskiqMessage,
+@@ -179,6 +303,26 @@ class SmartRetryMiddleware(TaskiqMiddleware):
+         if not retry_on_error:
+             return
+ 
++        pool = self.credit_pool_of(message)
++        if pool is not None and self.credit_ledger is not None:
++            admission = self.credit_ledger.fail(
++                message.task_id,
++                pool,
++                self.clock(),
++                payload=message.model_dump_json(),
++            )
++            if admission == Admission.QUEUED and self.no_result_on_retry:
++                result.error = NoResultError()
++            elif admission == Admission.ABANDONED:
++                _logger.warning(
++                    "Task '%s' invocation failed. Its retries from pool '%s' "
++                    "are used up.",
++                    message.task_name,
++                    pool,
++                )
++            await self.release_credit()
++            return
++
+         retries = int(message.labels.get("_retries", 0)) + 1
+         max_retries = int(message.labels.get("max_retries", self.default_retry_count))
+ 

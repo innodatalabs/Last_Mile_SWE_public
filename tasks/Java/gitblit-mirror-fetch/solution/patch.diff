@@ -1,0 +1,1694 @@
+diff --git a/releases.moxie b/releases.moxie
+index b0faa76..dccede6 100644
+--- a/releases.moxie
++++ b/releases.moxie
+@@ -10,8 +10,10 @@ r35: {
+     text: ~
+     security: ~
+     fixes: ~
+-    changes: ~
+-    additions: ~
++    changes:
++      - The mirror service fetches through a fetch plan. Failed fetches are retried after a doubling wait, an origin host is suspended after git.mirrorFailureLimit fetches without an answer, and the plan survives restarts (git.mirrorPlanFile).
++    additions:
++      - Limit concurrent mirror fetches, fetch one mirror of an origin host at a time, and block origin hosts (git.mirrorMaxConcurrentFetches, git.mirrorBlockedHosts, git.mirrorRetryDelay).
+     dependencyChanges: ~
+     contributors: ~
+ }
+diff --git a/src/main/distrib/data/defaults.properties b/src/main/distrib/data/defaults.properties
+index b34fea5..303f657 100644
+--- a/src/main/distrib/data/defaults.properties
++++ b/src/main/distrib/data/defaults.properties
+@@ -416,6 +416,43 @@ git.enableMirroring = false
+ # RESTART REQUIRED
+ git.mirrorPeriod = 30 mins
+ 
++# The most mirror fetches the mirror service runs at once. Mirrors of the same
++# origin host are always fetched one at a time.
++#
++# SINCE 1.10.1
++# RESTART REQUIRED
++git.mirrorMaxConcurrentFetches = 4
++
++# How many fetches the mirror service may start at an origin host without an
++# answer from that host. When the host has used them all, the mirror service
++# suspends the host (none of its mirrors is fetched) until an administrator
++# resumes it.
++#
++# SINCE 1.10.1
++# RESTART REQUIRED
++git.mirrorFailureLimit = 5
++
++# The wait after the first failed fetch from an origin host. Each further failed
++# fetch from that host doubles the wait, which never exceeds git.mirrorPeriod.
++#
++# SINCE 1.10.1
++# RESTART REQUIRED
++git.mirrorRetryDelay = 5 mins
++
++# Origin hosts the mirror service must not fetch from.
++# SPACE-DELIMITED list of host names.
++#
++# SINCE 1.10.1
++# RESTART REQUIRED
++git.mirrorBlockedHosts =
++
++# Where the mirror service keeps its fetch plan between restarts.
++#
++# SINCE 1.10.1
++# RESTART REQUIRED
++# BASEFOLDER
++git.mirrorPlanFile = ${baseFolder}/mirrors.plan
++
+ # Number of bytes of a pack file to load into memory in a single read operation.
+ # This is the "page size" of the JGit buffer cache, used for all pack access
+ # operations. All disk IO occurs as single window reads. Setting this too large
+diff --git a/src/main/java/com/gitblit/manager/RepositoryManager.java b/src/main/java/com/gitblit/manager/RepositoryManager.java
+index 8d18c81..2c387ae 100644
+--- a/src/main/java/com/gitblit/manager/RepositoryManager.java
++++ b/src/main/java/com/gitblit/manager/RepositoryManager.java
+@@ -78,7 +78,8 @@ import com.gitblit.models.TeamModel;
+ import com.gitblit.models.UserModel;
+ import com.gitblit.service.GarbageCollectorService;
+ import com.gitblit.service.LuceneService;
+-import com.gitblit.service.MirrorService;
++import com.gitblit.service.MirrorFetchService;
++import com.gitblit.service.fetchplan.FetchPolicy;
+ import com.gitblit.utils.ArrayUtils;
+ import com.gitblit.utils.ByteFormat;
+ import com.gitblit.utils.CommitCache;
+@@ -129,7 +130,7 @@ public class RepositoryManager implements IRepositoryManager {
+ 
+ 	private GarbageCollectorService gcExecutor;
+ 
+-	private MirrorService mirrorExecutor;
++	private MirrorFetchService mirrorExecutor;
+ 
+ 	@Inject
+ 	public RepositoryManager(
+@@ -1910,12 +1911,18 @@ public class RepositoryManager implements IRepositoryManager {
+ 	}
+ 
+ 	protected void configureMirrorExecutor() {
+-		mirrorExecutor = new MirrorService(settings, this);
++		File planFile = runtimeManager.getFileOrFolder(Keys.git.mirrorPlanFile, "${baseFolder}/mirrors.plan");
++		mirrorExecutor = new MirrorFetchService(settings, this, planFile);
+ 		if (mirrorExecutor.isReady()) {
+ 			int mins = TimeUtils.convertFrequencyToMinutes(settings.getString(Keys.git.mirrorPeriod, "30 mins"), 5);
++			// the fetch plan decides which mirrors are due; run often enough to honour retry waits
++			int retryMins = TimeUtils.convertFrequencyToMinutes(
++					settings.getString(Keys.git.mirrorRetryDelay, FetchPolicy.DEFAULT_RETRY_DELAY), 1);
++			int passMins = Math.min(mins, retryMins);
+ 			int delay = 1;
+-			scheduledExecutor.scheduleAtFixedRate(mirrorExecutor, delay, mins,  TimeUnit.MINUTES);
++			scheduledExecutor.scheduleAtFixedRate(mirrorExecutor, delay, passMins,  TimeUnit.MINUTES);
+ 			logger.info("Mirror service will fetch updates every {} minutes.", mins);
++			logger.info("Mirror service checks the fetch plan every {} minutes.", passMins);
+ 			logger.info("Next scheduled mirror fetch is in {} minutes", delay);
+ 		} else {
+ 			logger.info("Mirror service is disabled.");
+diff --git a/src/main/java/com/gitblit/service/MirrorFetchService.java b/src/main/java/com/gitblit/service/MirrorFetchService.java
+new file mode 100644
+index 0000000..833b55f
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/MirrorFetchService.java
+@@ -0,0 +1,391 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++import org.eclipse.jgit.api.Git;
++import org.eclipse.jgit.lib.RefUpdate.Result;
++import org.eclipse.jgit.lib.Repository;
++import org.eclipse.jgit.lib.StoredConfig;
++import org.eclipse.jgit.transport.CredentialsProvider;
++import org.eclipse.jgit.transport.FetchResult;
++import org.eclipse.jgit.transport.ReceiveCommand;
++import org.eclipse.jgit.transport.ReceiveCommand.Type;
++import org.eclipse.jgit.transport.RemoteConfig;
++import org.eclipse.jgit.transport.TrackingRefUpdate;
++import org.eclipse.jgit.transport.URIish;
++import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++
++import com.gitblit.IStoredSettings;
++import com.gitblit.Keys;
++import com.gitblit.git.ReceiveCommandEvent;
++import com.gitblit.manager.IRepositoryManager;
++import com.gitblit.models.RepositoryModel;
++import com.gitblit.models.UserModel;
++import com.gitblit.service.fetchplan.FetchOutcome;
++import com.gitblit.service.fetchplan.FetchPlanner;
++import com.gitblit.service.fetchplan.FetchPolicy;
++import com.gitblit.service.fetchplan.HostStatus;
++import com.gitblit.service.fetchplan.MirrorStatus;
++import com.gitblit.tickets.BranchTicketService;
++import com.gitblit.utils.JGitUtils;
++import com.gitblit.utils.StringUtils;
++
++/**
++ * Fetches mirrored repositories from their origins, like {@link MirrorService}, but paced by a fetch plan.
++ *
++ * Which mirrors are fetched on a pass, when a mirror is tried again after a failed fetch, and when an
++ * origin host that keeps failing is suspended, is decided by a {@link FetchPlanner}. The plan is written to the plan file after every pass and read
++ * back when the service is created, so retry waits and suspensions survive a restart.
++ */
++public class MirrorFetchService implements Runnable {
++
++	/** The host recorded for an origin URL without one (e.g. a local path). */
++	static final String LOCAL_HOST = "localhost";
++
++	private final Logger logger = LoggerFactory.getLogger(MirrorFetchService.class);
++
++	private final Set<String> repairAttempted = Collections.synchronizedSet(new HashSet<String>());
++
++	private final IStoredSettings settings;
++
++	private final IRepositoryManager repositoryManager;
++
++	private final File planFile;
++
++	private final FetchPlanner planner;
++
++	private AtomicBoolean running = new AtomicBoolean(false);
++
++	private AtomicBoolean forceClose = new AtomicBoolean(false);
++
++	private final UserModel gitblitUser;
++
++	public MirrorFetchService(
++			IStoredSettings settings,
++			IRepositoryManager repositoryManager) {
++		this(settings, repositoryManager, null);
++	}
++
++	public MirrorFetchService(
++			IStoredSettings settings,
++			IRepositoryManager repositoryManager,
++			File planFile) {
++
++		this.settings = settings;
++		this.repositoryManager = repositoryManager;
++		this.planFile = planFile;
++		this.planner = loadPlan(FetchPolicy.fromSettings(settings), System.currentTimeMillis());
++		this.gitblitUser = new UserModel("gitblit");
++		this.gitblitUser.displayName = "Gitblit";
++	}
++
++	public boolean isReady() {
++		return settings.getBoolean(Keys.git.enableMirroring, false);
++	}
++
++	public boolean isRunning() {
++		return running.get();
++	}
++
++	public void close() {
++		forceClose.set(true);
++	}
++
++	/**
++	 * @return the plan's view of a mirror, or null if the repository is not a known mirror
++	 */
++	public synchronized MirrorStatus getStatus(String repositoryName) {
++		return planner.status(repositoryName);
++	}
++
++	/**
++	 * @return the plan's view of an origin host, or null if no known mirror is on that host
++	 */
++	public synchronized HostStatus getHostStatus(String host) {
++		return planner.hostStatus(host);
++	}
++
++	/**
++	 * Lets a suspended origin host be fetched from again.
++	 *
++	 * @return true if the host was suspended
++	 */
++	public synchronized boolean resume(String host) {
++		if (planner.hostStatus(host) == null) {
++			return false;
++		}
++		boolean resumed = planner.resume(host, System.currentTimeMillis());
++		if (resumed) {
++			logger.info("mirror host {} resumed", host);
++			savePlan();
++		}
++		return resumed;
++	}
++
++	@Override
++	public void run() {
++		if (!isReady()) {
++			return;
++		}
++
++		running.set(true);
++		try {
++			synchronized (this) {
++				runPlan();
++			}
++		} finally {
++			running.set(false);
++		}
++	}
++
++	private void runPlan() {
++		long now = System.currentTimeMillis();
++		List<String> repositories = repositoryManager.getRepositoryList();
++
++		// enroll every mirror that has a mirror remote; forget repositories that are gone
++		Map<String, String> remotes = new LinkedHashMap<String, String>();
++		for (String repositoryName : repositories) {
++			if (forceClose.get()) {
++				return;
++			}
++			String remote = findMirrorRemote(repositoryName);
++			if (remote == null) {
++				continue;
++			}
++			remotes.put(repositoryName, remote);
++		}
++		for (Map.Entry<String, String> entry : remotes.entrySet()) {
++			String[] nameAndHost = entry.getValue().split("\n", 2);
++			if (planner.enroll(entry.getKey(), nameAndHost[1], now)) {
++				logger.debug("mirror {} added to the fetch plan ({})", entry.getKey(), nameAndHost[1]);
++			}
++		}
++		for (String known : planner.repositories()) {
++			if (!repositories.contains(known)) {
++				planner.withdraw(known);
++			}
++		}
++
++		for (String repositoryName : planner.ready(now)) {
++			if (forceClose.get()) {
++				// left fetching in the plan; the next start picks it up
++				break;
++			}
++			if (repositoryManager.isCollectingGarbage(repositoryName) || !remotes.containsKey(repositoryName)) {
++				logger.debug("mirror is skipping {} this pass", repositoryName);
++				planner.settle(repositoryName, FetchOutcome.FAILED, System.currentTimeMillis());
++				continue;
++			}
++			String remoteName = remotes.get(repositoryName).split("\n", 2)[0];
++			FetchOutcome outcome = fetch(repositoryName, remoteName);
++			planner.settle(repositoryName, outcome, System.currentTimeMillis());
++			MirrorStatus status = planner.status(repositoryName);
++			HostStatus host = status == null ? null : planner.hostStatus(status.host());
++			if (host != null && host.isClosed()) {
++				logger.warn("mirror host {} is {} after {} fetches without an answer", host.host(),
++						host.stage().label(), host.used());
++			}
++		}
++		savePlan();
++	}
++
++	/**
++	 * @return "remoteName\nhost" for the repository's mirror remote, or null if it has none
++	 */
++	private String findMirrorRemote(String repositoryName) {
++		if (repositoryManager.isCollectingGarbage(repositoryName)) {
++			logger.debug("mirror is skipping {} garbagecollection", repositoryName);
++			return null;
++		}
++		Repository repository = null;
++		try {
++			RepositoryModel model = repositoryManager.getRepositoryModel(repositoryName);
++			if (model == null || (!model.isMirror && !model.isBare)) {
++				// repository must be a valid bare git mirror
++				logger.debug("mirror is skipping {} !mirror !bare", repositoryName);
++				return null;
++			}
++
++			repository = repositoryManager.getRepository(repositoryName);
++			if (repository == null) {
++				logger.warn("MirrorExecutor is missing repository {}?!?", repositoryName);
++				return null;
++			}
++
++			// automatically repair (some) invalid fetch ref specs
++			if (!repairAttempted.contains(repositoryName)) {
++				repairAttempted.add(repositoryName);
++				JGitUtils.repairFetchSpecs(repository);
++			}
++
++			// find the first mirror remote - there should only be one
++			StoredConfig rc = repository.getConfig();
++			for (RemoteConfig config : RemoteConfig.getAllRemoteConfigs(rc)) {
++				if (config.isMirror() && !config.getURIs().isEmpty()) {
++					return config.getName() + "\n" + hostOf(config.getURIs().get(0));
++				}
++			}
++			// repository does not have a mirror remote
++			logger.debug("mirror is skipping {} no mirror remote found", repositoryName);
++			return null;
++		} catch (Exception e) {
++			logger.error("Error reading mirror remote of {}", repositoryName, e);
++			return null;
++		} finally {
++			if (repository != null) {
++				repository.close();
++			}
++		}
++	}
++
++	static String hostOf(URIish uri) {
++		String host = uri.getHost();
++		if (StringUtils.isEmpty(host)) {
++			return LOCAL_HOST;
++		}
++		return host.toLowerCase(Locale.ROOT);
++	}
++
++	private FetchOutcome fetch(String repositoryName, String remoteName) {
++		RepositoryModel model = null;
++		Repository repository = null;
++		try {
++			model = repositoryManager.getRepositoryModel(repositoryName);
++			repository = repositoryManager.getRepository(repositoryName);
++			if (model == null || repository == null) {
++				logger.warn("MirrorExecutor is missing repository {}?!?", repositoryName);
++				return FetchOutcome.FAILED;
++			}
++
++			RemoteConfig mirror = new RemoteConfig(repository.getConfig(), remoteName);
++			logger.debug("checking {} remote {} for ref updates", repositoryName, mirror.getName());
++			final boolean testing = false;
++			Git git = new Git(repository);
++			CredentialsProvider creds = null;
++			URIish fetchUri = mirror.getURIs().get(0);
++			if (fetchUri.getUser() != null && fetchUri.getPass() != null) {
++			    creds = new UsernamePasswordCredentialsProvider(fetchUri.getUser(), fetchUri.getPass());
++			}
++			FetchResult result = git.fetch().setCredentialsProvider(creds).setRemote(mirror.getName()).setDryRun(testing).call();
++			Collection<TrackingRefUpdate> refUpdates = result.getTrackingRefUpdates();
++			if (refUpdates.size() == 0) {
++				return FetchOutcome.UNCHANGED;
++			}
++			ReceiveCommand ticketBranchCmd = null;
++			for (TrackingRefUpdate ru : refUpdates) {
++				StringBuilder sb = new StringBuilder();
++				sb.append("updated mirror ");
++				sb.append(repositoryName);
++				sb.append(" ");
++				sb.append(ru.getRemoteName());
++				sb.append(" -> ");
++				sb.append(ru.getLocalName());
++				if (ru.getResult() == Result.FORCED) {
++					sb.append(" (forced)");
++				}
++				sb.append(" ");
++				sb.append(ru.getOldObjectId() == null ? "" : ru.getOldObjectId().abbreviate(7).name());
++				sb.append("..");
++				sb.append(ru.getNewObjectId() == null ? "" : ru.getNewObjectId().abbreviate(7).name());
++				logger.info(sb.toString());
++
++				if (BranchTicketService.BRANCH.equals(ru.getLocalName())) {
++					ReceiveCommand.Type type = null;
++					switch (ru.getResult()) {
++					case NEW:
++						type = Type.CREATE;
++						break;
++					case FAST_FORWARD:
++						type = Type.UPDATE;
++						break;
++					case FORCED:
++						type = Type.UPDATE_NONFASTFORWARD;
++						break;
++					default:
++						type = null;
++						break;
++					}
++
++					if (type != null) {
++						ticketBranchCmd = new ReceiveCommand(ru.getOldObjectId(),
++							ru.getNewObjectId(), ru.getLocalName(), type);
++					}
++				}
++			}
++
++			if (ticketBranchCmd != null) {
++				repository.fireEvent(new ReceiveCommandEvent(model, ticketBranchCmd));
++			}
++			return FetchOutcome.UPDATED;
++		} catch (Exception e) {
++			logger.error("Error updating mirror {}", repositoryName, e);
++			return FetchOutcome.FAILED;
++		} finally {
++			// cleanup
++			if (repository != null) {
++				repository.close();
++			}
++		}
++	}
++
++	private FetchPlanner loadPlan(FetchPolicy policy, long now) {
++		if (planFile != null && planFile.isFile()) {
++			try {
++				return FetchPlanner.read(Files.readAllBytes(planFile.toPath()), policy, now);
++			} catch (IOException | IllegalArgumentException e) {
++				logger.error("Unable to read the mirror fetch plan {}, starting a new one", planFile, e);
++			}
++		}
++		return new FetchPlanner(policy);
++	}
++
++	private void savePlan() {
++		if (planFile == null) {
++			return;
++		}
++		try {
++			File folder = planFile.getAbsoluteFile().getParentFile();
++			if (folder != null && !folder.exists()) {
++				folder.mkdirs();
++			}
++			File temp = new File(planFile.getPath() + ".tmp");
++			Files.write(temp.toPath(), planner.write());
++			if (planFile.exists() && !planFile.delete()) {
++				logger.warn("Unable to replace the mirror fetch plan {}", planFile);
++			}
++			if (!temp.renameTo(planFile)) {
++				logger.warn("Unable to write the mirror fetch plan {}", planFile);
++			}
++		} catch (IOException e) {
++			logger.error("Unable to write the mirror fetch plan {}", planFile, e);
++		}
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/FetchOutcome.java b/src/main/java/com/gitblit/service/fetchplan/FetchOutcome.java
+new file mode 100644
+index 0000000..15af267
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/FetchOutcome.java
+@@ -0,0 +1,50 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++/**
++ * How a mirror fetch ended.
++ *
++ * UPDATED and UNCHANGED mean the origin answered; FAILED means it did not.
++ */
++public enum FetchOutcome {
++
++	/** The origin answered and at least one ref was updated. */
++	UPDATED("updated"),
++
++	/** The origin answered and there was nothing new. */
++	UNCHANGED("unchanged"),
++
++	/** The fetch did not complete. */
++	FAILED("failed");
++
++	private final String label;
++
++	FetchOutcome(String label) {
++		this.label = label;
++	}
++
++	public String label() {
++		return label;
++	}
++
++	/**
++	 * @return true if the origin answered
++	 */
++	public boolean isAnswer() {
++		return this != FAILED;
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/FetchPlanner.java b/src/main/java/com/gitblit/service/fetchplan/FetchPlanner.java
+new file mode 100644
+index 0000000..1e25afc
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/FetchPlanner.java
+@@ -0,0 +1,294 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
++
++import com.gitblit.utils.StringUtils;
++
++/**
++ * Decides which mirrors the mirror service fetches, and when.
++ *
++ * Mirrors are grouped by origin host. A host is fetched one mirror at a time, and the attempts made
++ * at a host since it last answered are counted against the policy's failure limit.
++ *
++ * The planner keeps no clock: every call that depends on time is handed the current instant. It is not
++ * thread-safe; the mirror service drives it from a single thread.
++ */
++public final class FetchPlanner {
++
++	private final FetchPolicy policy;
++
++	private final Map<String, Mirror> mirrors = new TreeMap<String, Mirror>();
++
++	private final Map<String, Host> hosts = new TreeMap<String, Host>();
++
++	public FetchPlanner(FetchPolicy policy) {
++		if (policy == null) {
++			throw new IllegalArgumentException("policy must not be null");
++		}
++		this.policy = policy;
++	}
++
++	public FetchPolicy policy() {
++		return policy;
++	}
++
++	/**
++	 * Adds a mirror to the plan, and its host if the plan does not have it yet.
++	 *
++	 * @return true if the repository was added, false if the plan already knew it (nothing changes)
++	 */
++	public boolean enroll(String repository, String host, long now) {
++		if (StringUtils.isEmpty(repository)) {
++			throw new IllegalArgumentException("repository must not be empty");
++		}
++		if (StringUtils.isEmpty(host)) {
++			throw new IllegalArgumentException("host must not be empty");
++		}
++		if (mirrors.containsKey(repository)) {
++			return false;
++		}
++		if (!hosts.containsKey(host)) {
++			HostStage stage = policy.isBlocked(host) ? HostStage.BLOCKED : HostStage.ACTIVE;
++			hosts.put(host, new Host(host, stage, Series.NONE, -1L));
++		}
++		mirrors.put(repository, new Mirror(repository, host, MirrorStage.WAITING, now, -1L));
++		return true;
++	}
++
++	/**
++	 * Removes a mirror from the plan. A fetch it had in progress no longer counts against any limit.
++	 * A host left without mirrors leaves the plan.
++	 *
++	 * @return true if the plan knew the repository
++	 */
++	public boolean withdraw(String repository) {
++		Mirror m = mirrors.remove(repository);
++		if (m == null) {
++			return false;
++		}
++		if (mirrorsOn(m.host) == 0) {
++			hosts.remove(m.host);
++		}
++		return true;
++	}
++
++	/**
++	 * Starts every mirror that may be fetched at {@code now}.
++	 *
++	 * @return the repositories started, in the order they were started
++	 */
++	public List<String> ready(long now) {
++		List<Mirror> candidates = new ArrayList<Mirror>();
++		Set<String> busyHosts = new HashSet<String>();
++		int total = 0;
++		for (Mirror m : mirrors.values()) {
++			if (m.stage == MirrorStage.FETCHING) {
++				total++;
++				busyHosts.add(m.host);
++			} else if (m.eligibleAt <= now) {
++				candidates.add(m);
++			}
++		}
++		Collections.sort(candidates, Mirror.START_ORDER);
++
++		List<String> started = new ArrayList<String>();
++		for (Mirror m : candidates) {
++			if (total >= policy.maxConcurrent()) {
++				break;
++			}
++			Host host = hosts.get(m.host);
++			if (host.stage != HostStage.ACTIVE || busyHosts.contains(m.host)) {
++				continue;
++			}
++			hosts.put(host.name, host.with(host.series.started()));
++			mirrors.put(m.repository, m.at(MirrorStage.FETCHING));
++			busyHosts.add(m.host);
++			total++;
++			started.add(m.repository);
++		}
++		return started;
++	}
++
++	/**
++	 * Records how a fetch ended.
++	 *
++	 * @throws IllegalArgumentException
++	 *             if the repository is not in the plan or the outcome is null
++	 * @throws IllegalStateException
++	 *             if the mirror is not fetching
++	 */
++	public void settle(String repository, FetchOutcome outcome, long now) {
++		Mirror m = knownMirror(repository);
++		if (outcome == null) {
++			throw new IllegalArgumentException("outcome must not be null");
++		}
++		if (m.stage != MirrorStage.FETCHING) {
++			throw new IllegalStateException(repository + " is not fetching (" + m.stage.label() + ")");
++		}
++		Host host = hosts.get(m.host);
++		if (outcome.isAnswer()) {
++			hosts.put(host.name, host.with(host.series.answered()).answeredAt(now));
++			mirrors.put(repository, m.at(MirrorStage.WAITING).eligibleFrom(now + policy.period()).answeredAt(now));
++		} else if (host.series.isSpent(policy.failureLimit())) {
++			hosts.put(host.name, host.at(HostStage.SUSPENDED));
++			mirrors.put(repository, m.at(MirrorStage.WAITING));
++		} else {
++			mirrors.put(repository, m.at(MirrorStage.WAITING).eligibleFrom(now + policy.backoff(host.series.used())));
++		}
++	}
++
++	/**
++	 * Lets the plan fetch from a suspended host again, with a fresh allowance.
++	 *
++	 * @return true if the host was suspended and is now active; false (nothing changes) otherwise
++	 * @throws IllegalArgumentException
++	 *             if the host is not in the plan
++	 */
++	public boolean resume(String host, long now) {
++		Host h = knownHost(host);
++		if (h.stage != HostStage.SUSPENDED) {
++			return false;
++		}
++		hosts.put(host, h.with(Series.NONE).at(HostStage.ACTIVE));
++		for (Mirror m : new ArrayList<Mirror>(mirrors.values())) {
++			if (m.host.equals(host) && m.eligibleAt > now) {
++				mirrors.put(m.repository, m.eligibleFrom(now));
++			}
++		}
++		return true;
++	}
++
++	/**
++	 * @return the mirror's status, or null if the plan does not know the repository
++	 */
++	public MirrorStatus status(String repository) {
++		Mirror m = mirrors.get(repository);
++		return m == null ? null : m.status();
++	}
++
++	/**
++	 * @return the host's status, or null if the plan has no mirror on that host
++	 */
++	public HostStatus hostStatus(String host) {
++		Host h = hosts.get(host);
++		return h == null ? null : h.status(mirrorsOn(host));
++	}
++
++	/**
++	 * @return how many more fetches may be started at the host before it is suspended
++	 * @throws IllegalArgumentException
++	 *             if the host is not in the plan
++	 */
++	public int attemptsLeft(String host) {
++		Host h = knownHost(host);
++		if (h.stage.isClosed()) {
++			return 0;
++		}
++		return h.series.left(policy.failureLimit());
++	}
++
++	/**
++	 * @return every repository in the plan, sorted by name
++	 */
++	public List<String> repositories() {
++		return new ArrayList<String>(mirrors.keySet());
++	}
++
++	/**
++	 * @return every host in the plan, sorted by name
++	 */
++	public List<String> hosts() {
++		return new ArrayList<String>(hosts.keySet());
++	}
++
++	/**
++	 * @return the repositories being fetched, sorted by name
++	 */
++	public List<String> fetching() {
++		List<String> list = new ArrayList<String>();
++		for (Mirror m : mirrors.values()) {
++			if (m.stage == MirrorStage.FETCHING) {
++				list.add(m.repository);
++			}
++		}
++		return list;
++	}
++
++	public byte[] write() {
++		return PlanCodec.encode(hosts.values(), mirrors.values());
++	}
++
++	/**
++	 * Picks a plan back up from the bytes {@link #write()} produced, under the given policy.
++	 *
++	 * @throws IllegalArgumentException
++	 *             if the bytes are not a plan written by {@link #write()}
++	 */
++	public static FetchPlanner read(byte[] data, FetchPolicy policy, long now) {
++		FetchPlanner planner = new FetchPlanner(policy);
++		PlanCodec.Decoded decoded = PlanCodec.decode(data);
++		for (Mirror m : decoded.mirrors) {
++			if (m.stage == MirrorStage.FETCHING) {
++				m = m.at(MirrorStage.WAITING).eligibleFrom(now);
++			}
++			planner.mirrors.put(m.repository, m);
++		}
++		for (Host h : decoded.hosts) {
++			if (h.stage == HostStage.ACTIVE && policy.isBlocked(h.name)) {
++				h = h.at(HostStage.BLOCKED);
++			}
++			if (h.stage == HostStage.ACTIVE && h.series.isSpent(policy.failureLimit())) {
++				h = h.at(HostStage.SUSPENDED);
++			}
++			planner.hosts.put(h.name, h);
++		}
++		return planner;
++	}
++
++	private int mirrorsOn(String host) {
++		int n = 0;
++		for (Mirror m : mirrors.values()) {
++			if (m.host.equals(host)) {
++				n++;
++			}
++		}
++		return n;
++	}
++
++	private Mirror knownMirror(String repository) {
++		Mirror m = mirrors.get(repository);
++		if (m == null) {
++			throw new IllegalArgumentException("unknown repository " + repository);
++		}
++		return m;
++	}
++
++	private Host knownHost(String host) {
++		Host h = hosts.get(host);
++		if (h == null) {
++			throw new IllegalArgumentException("unknown host " + host);
++		}
++		return h;
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/FetchPolicy.java b/src/main/java/com/gitblit/service/fetchplan/FetchPolicy.java
+new file mode 100644
+index 0000000..989f748
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/FetchPolicy.java
+@@ -0,0 +1,139 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++import java.util.Collections;
++import java.util.Set;
++import java.util.TreeSet;
++
++import com.gitblit.IStoredSettings;
++import com.gitblit.Keys;
++import com.gitblit.utils.StringUtils;
++import com.gitblit.utils.TimeUtils;
++
++/**
++ * The limits a fetch plan works under. Immutable; {@link #withBlockedHost(String)} returns a copy.
++ */
++public final class FetchPolicy {
++
++	public static final int DEFAULT_MAX_CONCURRENT = 4;
++
++	public static final int DEFAULT_FAILURE_LIMIT = 5;
++
++	public static final String DEFAULT_RETRY_DELAY = "5 mins";
++
++	public static final String DEFAULT_PERIOD = "30 mins";
++
++	private final int maxConcurrent;
++
++	private final int failureLimit;
++
++	private final long retryDelay;
++
++	private final long period;
++
++	private final Set<String> blockedHosts;
++
++	public FetchPolicy(int maxConcurrent, int failureLimit, long retryDelay, long period) {
++		this(maxConcurrent, failureLimit, retryDelay, period, Collections.<String> emptySet());
++	}
++
++	private FetchPolicy(int maxConcurrent, int failureLimit, long retryDelay, long period, Set<String> blockedHosts) {
++		if (maxConcurrent < 1) {
++			throw new IllegalArgumentException("maxConcurrent must be at least 1: " + maxConcurrent);
++		}
++		if (failureLimit < 1) {
++			throw new IllegalArgumentException("failureLimit must be at least 1: " + failureLimit);
++		}
++		if (retryDelay < 0) {
++			throw new IllegalArgumentException("retryDelay must not be negative: " + retryDelay);
++		}
++		if (period < 1) {
++			throw new IllegalArgumentException("period must be at least 1: " + period);
++		}
++		this.maxConcurrent = maxConcurrent;
++		this.failureLimit = failureLimit;
++		this.retryDelay = retryDelay;
++		this.period = period;
++		this.blockedHosts = Collections.unmodifiableSet(new TreeSet<String>(blockedHosts));
++	}
++
++	/**
++	 * Reads the policy from the git.mirror* settings.
++	 *
++	 * @param settings
++	 * @return the policy those settings describe
++	 */
++	public static FetchPolicy fromSettings(IStoredSettings settings) {
++		int maxConcurrent = Math.max(1, settings.getInteger(Keys.git.mirrorMaxConcurrentFetches, DEFAULT_MAX_CONCURRENT));
++		int failureLimit = Math.max(1, settings.getInteger(Keys.git.mirrorFailureLimit, DEFAULT_FAILURE_LIMIT));
++		long retryDelay = TimeUtils.convertFrequencyToMinutes(
++				settings.getString(Keys.git.mirrorRetryDelay, DEFAULT_RETRY_DELAY), 1) * TimeUtils.MIN;
++		long period = TimeUtils.convertFrequencyToMinutes(
++				settings.getString(Keys.git.mirrorPeriod, DEFAULT_PERIOD), 5) * TimeUtils.MIN;
++		Set<String> blocked = new TreeSet<String>();
++		for (String host : settings.getStrings(Keys.git.mirrorBlockedHosts)) {
++			if (!StringUtils.isEmpty(host)) {
++				blocked.add(host.trim());
++			}
++		}
++		return new FetchPolicy(maxConcurrent, failureLimit, retryDelay, period, blocked);
++	}
++
++	public FetchPolicy withBlockedHost(String host) {
++		if (StringUtils.isEmpty(host)) {
++			throw new IllegalArgumentException("host must not be empty");
++		}
++		Set<String> copy = new TreeSet<String>(blockedHosts);
++		copy.add(host);
++		return new FetchPolicy(maxConcurrent, failureLimit, retryDelay, period, copy);
++	}
++
++	public int maxConcurrent() {
++		return maxConcurrent;
++	}
++
++	public int failureLimit() {
++		return failureLimit;
++	}
++
++	public long retryDelay() {
++		return retryDelay;
++	}
++
++	public long period() {
++		return period;
++	}
++
++	public boolean isBlocked(String host) {
++		return blockedHosts.contains(host);
++	}
++
++	/**
++	 * The wait before the next fetch from a host whose series has just failed.
++	 *
++	 * @param used
++	 *            the attempts the series has used, at least 1
++	 * @return retryDelay doubled for every attempt after the first, never more than the period
++	 */
++	long backoff(int used) {
++		long delay = Math.min(retryDelay, period);
++		for (int i = 1; i < used && delay < period; i++) {
++			delay = Math.min(period, delay * 2);
++		}
++		return delay;
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/Host.java b/src/main/java/com/gitblit/service/fetchplan/Host.java
+new file mode 100644
+index 0000000..aaa712a
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/Host.java
+@@ -0,0 +1,53 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++/**
++ * One origin host of the plan. Immutable; every change returns a copy.
++ */
++final class Host {
++
++	final String name;
++
++	final HostStage stage;
++
++	final Series series;
++
++	final long lastAnswered;
++
++	Host(String name, HostStage stage, Series series, long lastAnswered) {
++		this.name = name;
++		this.stage = stage;
++		this.series = series;
++		this.lastAnswered = lastAnswered;
++	}
++
++	Host at(HostStage newStage) {
++		return new Host(name, newStage, series, lastAnswered);
++	}
++
++	Host with(Series newSeries) {
++		return new Host(name, stage, newSeries, lastAnswered);
++	}
++
++	Host answeredAt(long instant) {
++		return new Host(name, stage, series, instant);
++	}
++
++	HostStatus status(int mirrors) {
++		return new HostStatus(name, stage, series.used(), lastAnswered, mirrors);
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/HostStage.java b/src/main/java/com/gitblit/service/fetchplan/HostStage.java
+new file mode 100644
+index 0000000..c84526c
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/HostStage.java
+@@ -0,0 +1,45 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++/**
++ * Whether the plan fetches from an origin host.
++ */
++public enum HostStage {
++
++	ACTIVE("active"),
++
++	SUSPENDED("suspended"),
++
++	BLOCKED("blocked");
++
++	private final String label;
++
++	HostStage(String label) {
++		this.label = label;
++	}
++
++	public String label() {
++		return label;
++	}
++
++	/**
++	 * @return true for the stages the plan never fetches from on its own
++	 */
++	public boolean isClosed() {
++		return this != ACTIVE;
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/HostStatus.java b/src/main/java/com/gitblit/service/fetchplan/HostStatus.java
+new file mode 100644
+index 0000000..a193cf4
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/HostStatus.java
+@@ -0,0 +1,77 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++/**
++ * A read-only picture of one origin host as the plan sees it at the moment it is asked.
++ */
++public final class HostStatus {
++
++	private final String host;
++
++	private final HostStage stage;
++
++	private final int used;
++
++	private final long lastAnswered;
++
++	private final int mirrors;
++
++	HostStatus(String host, HostStage stage, int used, long lastAnswered, int mirrors) {
++		this.host = host;
++		this.stage = stage;
++		this.used = used;
++		this.lastAnswered = lastAnswered;
++		this.mirrors = mirrors;
++	}
++
++	public String host() {
++		return host;
++	}
++
++	public HostStage stage() {
++		return stage;
++	}
++
++	/**
++	 * @return the attempts used by the host's latest series
++	 */
++	public int used() {
++		return used;
++	}
++
++	/**
++	 * @return the instant of the host's latest answer, or -1 if it never answered
++	 */
++	public long lastAnswered() {
++		return lastAnswered;
++	}
++
++	/**
++	 * @return the number of the plan's mirrors on this host
++	 */
++	public int mirrors() {
++		return mirrors;
++	}
++
++	public boolean isOpen() {
++		return !stage.isClosed();
++	}
++
++	public boolean isClosed() {
++		return stage.isClosed();
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/Mirror.java b/src/main/java/com/gitblit/service/fetchplan/Mirror.java
+new file mode 100644
+index 0000000..2118f7b
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/Mirror.java
+@@ -0,0 +1,67 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++import java.util.Comparator;
++
++/**
++ * One enrolled mirror. Immutable; every change returns a copy.
++ */
++final class Mirror {
++
++	/** The order in which waiting mirrors are considered: eligible instant, then repository name. */
++	static final Comparator<Mirror> START_ORDER = new Comparator<Mirror>() {
++		@Override
++		public int compare(Mirror a, Mirror b) {
++			int c = Long.compare(a.eligibleAt, b.eligibleAt);
++			return c != 0 ? c : a.repository.compareTo(b.repository);
++		}
++	};
++
++	final String repository;
++
++	final String host;
++
++	final MirrorStage stage;
++
++	final long eligibleAt;
++
++	final long lastAnswered;
++
++	Mirror(String repository, String host, MirrorStage stage, long eligibleAt, long lastAnswered) {
++		this.repository = repository;
++		this.host = host;
++		this.stage = stage;
++		this.eligibleAt = eligibleAt;
++		this.lastAnswered = lastAnswered;
++	}
++
++	Mirror at(MirrorStage newStage) {
++		return new Mirror(repository, host, newStage, eligibleAt, lastAnswered);
++	}
++
++	Mirror eligibleFrom(long instant) {
++		return new Mirror(repository, host, stage, instant, lastAnswered);
++	}
++
++	Mirror answeredAt(long instant) {
++		return new Mirror(repository, host, stage, eligibleAt, instant);
++	}
++
++	MirrorStatus status() {
++		return new MirrorStatus(repository, host, stage, eligibleAt, lastAnswered);
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/MirrorStage.java b/src/main/java/com/gitblit/service/fetchplan/MirrorStage.java
+new file mode 100644
+index 0000000..77702a3
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/MirrorStage.java
+@@ -0,0 +1,36 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++/**
++ * Where a mirror is in the fetch plan.
++ */
++public enum MirrorStage {
++
++	WAITING("waiting"),
++
++	FETCHING("fetching");
++
++	private final String label;
++
++	MirrorStage(String label) {
++		this.label = label;
++	}
++
++	public String label() {
++		return label;
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/MirrorStatus.java b/src/main/java/com/gitblit/service/fetchplan/MirrorStatus.java
+new file mode 100644
+index 0000000..8f5790f
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/MirrorStatus.java
+@@ -0,0 +1,63 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++/**
++ * A read-only picture of one mirror as the plan sees it at the moment it is asked.
++ */
++public final class MirrorStatus {
++
++	private final String repository;
++
++	private final String host;
++
++	private final MirrorStage stage;
++
++	private final long eligibleAt;
++
++	private final long lastAnswered;
++
++	MirrorStatus(String repository, String host, MirrorStage stage, long eligibleAt, long lastAnswered) {
++		this.repository = repository;
++		this.host = host;
++		this.stage = stage;
++		this.eligibleAt = eligibleAt;
++		this.lastAnswered = lastAnswered;
++	}
++
++	public String repository() {
++		return repository;
++	}
++
++	public String host() {
++		return host;
++	}
++
++	public MirrorStage stage() {
++		return stage;
++	}
++
++	public long eligibleAt() {
++		return eligibleAt;
++	}
++
++	/**
++	 * @return the instant of the latest answer to a fetch of this mirror, or -1 if there was none
++	 */
++	public long lastAnswered() {
++		return lastAnswered;
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/PlanCodec.java b/src/main/java/com/gitblit/service/fetchplan/PlanCodec.java
+new file mode 100644
+index 0000000..57b2056
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/PlanCodec.java
+@@ -0,0 +1,223 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++import java.nio.BufferUnderflowException;
++import java.nio.ByteBuffer;
++import java.nio.charset.CharacterCodingException;
++import java.nio.charset.CharsetDecoder;
++import java.nio.charset.CodingErrorAction;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * The byte form of a fetch plan.
++ *
++ * Layout: magic, version, host count, one record per host, mirror count, one record per mirror, then
++ * a 64-bit FNV-1a checksum of everything before it. Every field is validated on the way in; anything
++ * that does not add up is rejected with an IllegalArgumentException.
++ */
++final class PlanCodec {
++
++	private static final int MAGIC = 0x47424D46; // "GBMF"
++
++	private static final byte VERSION = 2;
++
++	/** Smallest host record: a 1-byte name, stage, used, open flag, last answer. */
++	private static final int MIN_HOST = 4 + 1 + 1 + 4 + 1 + 8;
++
++	/** Smallest mirror record: two 1-byte names, stage, eligible instant, last answer. */
++	private static final int MIN_MIRROR = 4 + 1 + 4 + 1 + 1 + 8 + 8;
++
++	private static final HostStage[] HOST_STAGES = HostStage.values();
++
++	private static final MirrorStage[] MIRROR_STAGES = MirrorStage.values();
++
++	/** What decode() found: hosts and mirrors, already checked against each other. */
++	static final class Decoded {
++
++		final List<Host> hosts = new ArrayList<Host>();
++
++		final List<Mirror> mirrors = new ArrayList<Mirror>();
++	}
++
++	private PlanCodec() {
++	}
++
++	static byte[] encode(Collection<Host> hosts, Collection<Mirror> mirrors) {
++		int size = 4 + 1 + 4 + 4 + 8;
++		for (Host h : hosts) {
++			size += 4 + utf8(h.name).length + 1 + 4 + 1 + 8;
++		}
++		for (Mirror m : mirrors) {
++			size += 4 + utf8(m.repository).length + 4 + utf8(m.host).length + 1 + 8 + 8;
++		}
++		ByteBuffer out = ByteBuffer.allocate(size);
++		out.putInt(MAGIC);
++		out.put(VERSION);
++		out.putInt(hosts.size());
++		for (Host h : hosts) {
++			putString(out, h.name);
++			out.put((byte) h.stage.ordinal());
++			out.putInt(h.series.used());
++			out.put((byte) (h.series.isOpen() ? 1 : 0));
++			out.putLong(h.lastAnswered);
++		}
++		out.putInt(mirrors.size());
++		for (Mirror m : mirrors) {
++			putString(out, m.repository);
++			putString(out, m.host);
++			out.put((byte) m.stage.ordinal());
++			out.putLong(m.eligibleAt);
++			out.putLong(m.lastAnswered);
++		}
++		out.putLong(checksum(out.array(), out.position()));
++		return out.array();
++	}
++
++	static Decoded decode(byte[] data) {
++		if (data == null) {
++			throw new IllegalArgumentException("no plan data");
++		}
++		if (data.length < 4 + 1 + 4 + 4 + 8) {
++			throw new IllegalArgumentException("plan data is too short: " + data.length + " bytes");
++		}
++		int body = data.length - 8;
++		long expected = ByteBuffer.wrap(data, body, 8).getLong();
++		if (checksum(data, body) != expected) {
++			throw new IllegalArgumentException("plan data checksum does not match");
++		}
++		ByteBuffer in = ByteBuffer.wrap(data, 0, body);
++		try {
++			if (in.getInt() != MAGIC) {
++				throw new IllegalArgumentException("not fetch plan data");
++			}
++			byte version = in.get();
++			if (version != VERSION) {
++				throw new IllegalArgumentException("unsupported fetch plan version " + version);
++			}
++			Decoded out = new Decoded();
++			Map<String, Host> byName = new HashMap<String, Host>();
++			int hostCount = count(in, MIN_HOST, "host");
++			for (int n = 0; n < hostCount; n++) {
++				String name = string(in, "host");
++				int stageIndex = in.get();
++				if (stageIndex < 0 || stageIndex >= HOST_STAGES.length) {
++					throw new IllegalArgumentException("unknown stage " + stageIndex + " for host " + name);
++				}
++				int used = in.getInt();
++				int open = in.get();
++				long lastAnswered = in.getLong();
++				if (used < 0 || (open != 0 && open != 1) || (open == 1 && used == 0) || lastAnswered < -1) {
++					throw new IllegalArgumentException("inconsistent record for host " + name);
++				}
++				if (byName.containsKey(name)) {
++					throw new IllegalArgumentException("host listed twice: " + name);
++				}
++				Host h = new Host(name, HOST_STAGES[stageIndex], new Series(used, open == 1), lastAnswered);
++				byName.put(name, h);
++				out.hosts.add(h);
++			}
++			Set<String> seen = new HashSet<String>();
++			Set<String> busy = new HashSet<String>();
++			Set<String> used = new HashSet<String>();
++			int mirrorCount = count(in, MIN_MIRROR, "mirror");
++			for (int n = 0; n < mirrorCount; n++) {
++				String repository = string(in, "repository");
++				String host = string(in, "host");
++				int stageIndex = in.get();
++				if (stageIndex < 0 || stageIndex >= MIRROR_STAGES.length) {
++					throw new IllegalArgumentException("unknown stage " + stageIndex + " for " + repository);
++				}
++				MirrorStage stage = MIRROR_STAGES[stageIndex];
++				long eligibleAt = in.getLong();
++				long lastAnswered = in.getLong();
++				Host h = byName.get(host);
++				if (h == null) {
++					throw new IllegalArgumentException(repository + " names an unknown host " + host);
++				}
++				if (lastAnswered < -1 || !seen.add(repository)) {
++					throw new IllegalArgumentException("inconsistent record for " + repository);
++				}
++				if (stage == MirrorStage.FETCHING
++						&& (!busy.add(host) || !h.series.isOpen() || h.stage != HostStage.ACTIVE)) {
++					throw new IllegalArgumentException("impossible fetch in progress for " + repository);
++				}
++				used.add(host);
++				out.mirrors.add(new Mirror(repository, host, stage, eligibleAt, lastAnswered));
++			}
++			if (used.size() != byName.size()) {
++				throw new IllegalArgumentException("a host without mirrors");
++			}
++			if (in.hasRemaining()) {
++				throw new IllegalArgumentException("unexpected bytes after the last mirror");
++			}
++			return out;
++		} catch (BufferUnderflowException e) {
++			throw new IllegalArgumentException("plan data ends early", e);
++		}
++	}
++
++	private static int count(ByteBuffer in, int minRecord, String what) {
++		int n = in.getInt();
++		if (n < 0 || (long) n * minRecord > in.remaining()) {
++			throw new IllegalArgumentException("implausible " + what + " count " + n);
++		}
++		return n;
++	}
++
++	private static byte[] utf8(String s) {
++		return s.getBytes(StandardCharsets.UTF_8);
++	}
++
++	private static void putString(ByteBuffer out, String s) {
++		byte[] bytes = utf8(s);
++		out.putInt(bytes.length);
++		out.put(bytes);
++	}
++
++	private static String string(ByteBuffer in, String what) {
++		int length = in.getInt();
++		if (length < 1 || length > in.remaining()) {
++			throw new IllegalArgumentException("bad " + what + " length " + length);
++		}
++		ByteBuffer slice = ByteBuffer.wrap(in.array(), in.position(), length);
++		in.position(in.position() + length);
++		CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
++				.onMalformedInput(CodingErrorAction.REPORT)
++				.onUnmappableCharacter(CodingErrorAction.REPORT);
++		try {
++			return decoder.decode(slice).toString();
++		} catch (CharacterCodingException e) {
++			throw new IllegalArgumentException(what + " is not valid UTF-8", e);
++		}
++	}
++
++	private static long checksum(byte[] data, int length) {
++		long hash = 0xcbf29ce484222325L;
++		for (int i = 0; i < length; i++) {
++			hash ^= data[i] & 0xff;
++			hash *= 0x100000001b3L;
++		}
++		return hash;
++	}
++}
+diff --git a/src/main/java/com/gitblit/service/fetchplan/Series.java b/src/main/java/com/gitblit/service/fetchplan/Series.java
+new file mode 100644
+index 0000000..6d40c90
+--- /dev/null
++++ b/src/main/java/com/gitblit/service/fetchplan/Series.java
+@@ -0,0 +1,75 @@
++/*
++ * Copyright 2026 gitblit.com.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.gitblit.service.fetchplan;
++
++/**
++ * The attempts made at an origin host since it last answered.
++ *
++ * A series opens with the first fetch after an answer and closes on the next answer. A closed series
++ * keeps its count until the next fetch opens a new one.
++ */
++final class Series {
++
++	static final Series NONE = new Series(0, false);
++
++	private final int used;
++
++	private final boolean open;
++
++	Series(int used, boolean open) {
++		this.used = used;
++		this.open = open;
++	}
++
++	int used() {
++		return used;
++	}
++
++	boolean isOpen() {
++		return open;
++	}
++
++	/**
++	 * @return the series after one more fetch has been started
++	 */
++	Series started() {
++		if (open) {
++			return new Series(used + 1, true);
++		}
++		return new Series(1, true);
++	}
++
++	/**
++	 * @return the series after the origin answered
++	 */
++	Series answered() {
++		return new Series(used, false);
++	}
++
++	/**
++	 * @return true when an open series has nothing left under the given limit
++	 */
++	boolean isSpent(int limit) {
++		return open && used >= limit;
++	}
++
++	int left(int limit) {
++		if (!open) {
++			return limit;
++		}
++		return Math.max(0, limit - used);
++	}
++}

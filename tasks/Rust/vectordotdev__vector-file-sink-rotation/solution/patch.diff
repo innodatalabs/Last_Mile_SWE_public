@@ -1,0 +1,1122 @@
+diff --git a/lib/vector-common/src/internal_event/metric_name.rs b/lib/vector-common/src/internal_event/metric_name.rs
+index b05ebb6..d9690cd 100644
+--- a/lib/vector-common/src/internal_event/metric_name.rs
++++ b/lib/vector-common/src/internal_event/metric_name.rs
+@@ -51,6 +51,8 @@ pub enum CounterName {
+     FilesUnwatchedBytesUnreadTotal,
+     FilesUnwatchedTotal,
+     FilesUnwatchedWithUnknownBytesTotal,
++    FileRotatedFilesDeletedTotal,
++    FileRotationsTotal,
+     GrpcServerMessagesReceivedTotal,
+     GrpcServerMessagesSentTotal,
+     HttpClientErrorsTotal,
+@@ -433,6 +435,8 @@ impl CounterName {
+             Self::FilesUnwatchedBytesUnreadTotal => "files_unwatched_bytes_unread_total",
+             Self::FilesUnwatchedTotal => "files_unwatched_total",
+             Self::FilesUnwatchedWithUnknownBytesTotal => "files_unwatched_with_unknown_bytes_total",
++            Self::FileRotatedFilesDeletedTotal => "file_rotated_files_deleted_total",
++            Self::FileRotationsTotal => "file_rotations_total",
+             Self::GrpcServerMessagesReceivedTotal => "grpc_server_messages_received_total",
+             Self::GrpcServerMessagesSentTotal => "grpc_server_messages_sent_total",
+             Self::HttpClientErrorsTotal => "http_client_errors_total",
+diff --git a/src/internal_events/file.rs b/src/internal_events/file.rs
+index 420b653..4c19d09 100644
+--- a/src/internal_events/file.rs
++++ b/src/internal_events/file.rs
+@@ -108,6 +108,68 @@ impl<P: std::fmt::Debug> InternalEvent for FileIoError<'_, P> {
+     }
+ }
+ 
++/// An output file of the `file` sink was rotated.
++#[derive(Debug, NamedInternalEvent)]
++pub struct FileRotated<'a> {
++    pub path: &'a std::path::Path,
++    /// Why the file was rotated: `size` or `age`.
++    pub reason: &'static str,
++}
++
++impl InternalEvent for FileRotated<'_> {
++    fn emit(self) {
++        debug!(
++            message = "Rotated output file.",
++            path = %self.path.display(),
++            reason = self.reason,
++        );
++        counter!(CounterName::FileRotationsTotal, "reason" => self.reason).increment(1);
++    }
++}
++
++/// A rotated output file of the `file` sink was deleted by retention.
++#[derive(Debug, NamedInternalEvent)]
++pub struct FileRotatedFileDeleted<'a> {
++    pub path: &'a std::path::Path,
++}
++
++impl InternalEvent for FileRotatedFileDeleted<'_> {
++    fn emit(self) {
++        debug!(message = "Deleted rotated output file.", path = %self.path.display());
++        counter!(CounterName::FileRotatedFilesDeletedTotal).increment(1);
++    }
++}
++
++/// A step of rotating an output file of the `file` sink failed.
++#[derive(Debug, NamedInternalEvent)]
++pub struct FileRotationError<'a> {
++    pub path: &'a std::path::Path,
++    /// The step that failed, such as `rename`, `shift`, `compress` or `delete`.
++    pub operation: &'static str,
++    pub error: &'a std::io::Error,
++}
++
++impl InternalEvent for FileRotationError<'_> {
++    fn emit(self) {
++        error!(
++            message = "Failed to rotate output file.",
++            path = %self.path.display(),
++            operation = self.operation,
++            error = %self.error,
++            error_code = "failed_rotating_file",
++            error_type = error_type::IO_FAILED,
++            stage = error_stage::SENDING,
++        );
++        counter!(
++            CounterName::ComponentErrorsTotal,
++            "error_code" => "failed_rotating_file",
++            "error_type" => error_type::IO_FAILED,
++            "stage" => error_stage::SENDING,
++        )
++        .increment(1);
++    }
++}
++
+ #[derive(Debug, NamedInternalEvent)]
+ pub struct FilePathOutsideBaseDirError<'a> {
+     pub path: &'a std::path::Path,
+diff --git a/src/sinks/file/mod.rs b/src/sinks/file/mod.rs
+index 13e6563..c060263 100644
+--- a/src/sinks/file/mod.rs
++++ b/src/sinks/file/mod.rs
+@@ -48,8 +48,11 @@ use crate::{
+ };
+ 
+ mod bytes_path;
++mod rotation;
+ 
+ use bytes_path::BytesPath;
++pub use rotation::{FileRotationConfig, RotationCompression, RotationNaming};
++use rotation::RotationReason;
+ 
+ /// Configuration for the `file` sink.
+ #[serde_as]
+@@ -116,6 +119,13 @@ pub struct FileSinkConfig {
+ 
+     #[serde(default)]
+     pub truncate: FileTruncateConfig,
++
++    /// Rotation of output files.
++    ///
++    /// When set, an output file that grows too large or too old is renamed to `<path>.1`, older rotated files are
++    /// shifted to `<path>.2`, `<path>.3` and so on, and rotated files beyond the retention limits are deleted.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub rotation: Option<FileRotationConfig>,
+ }
+ 
+ /// Configuration for truncating files.
+@@ -147,6 +157,7 @@ impl GenerateConfig for FileSinkConfig {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         })
+         .unwrap()
+     }
+@@ -180,6 +191,8 @@ pub enum Compression {
+ 
+ struct OutFile {
+     created_at: Instant,
++    /// Bytes of encoded event data in the file (its length on disk when it was opened, plus what the sink wrote).
++    written: u64,
+     inner: OutFileInner,
+ }
+ 
+@@ -193,6 +206,7 @@ impl OutFile {
+     fn new(file: File, compression: Compression) -> Self {
+         Self {
+             created_at: Instant::now(),
++            written: 0,
+             inner: match compression {
+                 Compression::None => OutFileInner::Regular(file),
+                 Compression::Gzip => OutFileInner::Gzip(GzipEncoder::new(file)),
+@@ -265,6 +279,9 @@ impl ValidatedSink for FileSinkConfig {
+     fn validate(&self) -> crate::Result<ValidatedFileSink> {
+         self.encoding.validate()?;
+         let transformer = self.encoding.transformer();
++        if let Some(rotation) = &self.rotation {
++            rotation.validate(self.compression).map_err(Box::new)?;
++        }
+ 
+         // Pure path-confinement checks. `PathConfinement` itself is not
+         // retained (it is not `Clone`), so `build` reconstructs it from the
+@@ -315,6 +332,7 @@ pub struct FileSink {
+     include_file_metric_tag: bool,
+     truncation_config: FileTruncateConfig,
+     confinement: Option<PathConfinement>,
++    rotation: Option<FileRotationConfig>,
+ }
+ 
+ impl FileSink {
+@@ -373,6 +391,7 @@ impl FileSink {
+             include_file_metric_tag: config.internal_metrics.include_file_tag,
+             truncation_config: config.truncate.clone(),
+             confinement,
++            rotation: config.rotation.clone(),
+         })
+     }
+ 
+@@ -416,6 +435,12 @@ impl FileSink {
+     }
+ 
+     async fn run(&mut self, mut input: BoxStream<'_, Event>) -> crate::Result<()> {
++        // Files older than `rotation.max_age_secs` are rotated within a second even without new events.
++        let age_rotation = self
++            .rotation
++            .as_ref()
++            .is_some_and(|rotation| rotation.max_age().is_some());
++        let mut age_check = tokio::time::interval(Duration::from_secs(1));
+         loop {
+             tokio::select! {
+                 event = input.next() => {
+@@ -461,6 +486,9 @@ impl FileSink {
+                         }
+                     }
+                 }
++                _ = age_check.tick(), if age_rotation => {
++                    self.rotate_aged_files().await;
++                }
+             }
+         }
+ 
+@@ -485,62 +513,59 @@ impl FileSink {
+ 
+         let bytes_path = BytesPath::new(path.clone());
+         let truncate = self.should_truncate(&bytes_path, &path).await;
+-        let file = if !truncate && let Some(file) = self.files.reset_at(&path, next_deadline) {
++        if !truncate && self.files.reset_at(&path, next_deadline).is_some() {
+             trace!(message = "Working with an already opened file.", path = ?path);
+-            file
+-        } else {
+-            trace!(message = "Opening new file.", ?path);
+-            let file = match open_file(bytes_path, truncate, self.confinement.as_mut()).await {
+-                Ok(file) => file,
+-                Err(OpenError::Io(error)) => {
+-                    // We couldn't open the file for this event.
+-                    // Maybe other events will work though! Just log
+-                    // the error and skip this event.
+-                    emit!(FileIoError {
+-                        code: "failed_opening_file",
+-                        message: "Unable to open the file.",
+-                        error,
+-                        path: &path,
+-                        dropped_events: 1,
+-                    });
+-                    event.metadata().update_status(EventStatus::Errored);
+-                    return;
+-                }
+-                Err(OpenError::Confine(error)) => {
+-                    let rendered = bytes_to_path(&path);
+-                    let base = self
+-                        .confinement
+-                        .as_ref()
+-                        .map(|c| c.base_dir().to_path_buf())
+-                        .unwrap_or_default();
+-                    emit!(FilePathOutsideBaseDirError {
+-                        path: &rendered,
+-                        base_dir: &base,
+-                        error,
+-                    });
+-                    event.metadata().update_status(EventStatus::Errored);
+-                    return;
+-                }
+-            };
+-
+-            let outfile = OutFile::new(file, self.compression);
+-
+-            self.files.insert_at(path.clone(), outfile, next_deadline);
+-            emit!(FileOpen {
+-                count: self.files.len()
+-            });
+-            self.files.get_mut(&path).unwrap()
+-        };
++        } else if !self.open_output(&path, truncate, next_deadline).await {
++            event.metadata().update_status(EventStatus::Errored);
++            return;
++        }
+ 
+         trace!(message = "Writing an event to file.", path = ?path);
+         let event_size = event.estimated_json_encoded_size_of();
+         let finalizers = event.take_finalizers();
+-        match write_event_to_file(file, event, &self.transformer, &mut self.encoder).await {
+-            Ok(byte_size) => {
++        let buffer = match encode_event(event, &self.transformer, &mut self.encoder) {
++            Ok(buffer) => buffer,
++            Err(error) => {
++                finalizers.update_status(EventStatus::Errored);
++                emit!(FileIoError {
++                    code: "failed_writing_file",
++                    message: "Failed to write the file.",
++                    error,
++                    path: &path,
++                    dropped_events: 1,
++                });
++                return;
++            }
++        };
++
++        // Rotate before the write if the file is too old or the event would make it too large.
++        let reason = match (&self.rotation, self.files.get(&path)) {
++            (Some(rotation), Some(file)) => rotation.should_rotate(
++                file.written,
++                buffer.len() as u64,
++                file.created_at().elapsed(),
++            ),
++            _ => None,
++        };
++        if let Some(reason) = reason
++            && !(self.rotate_file(&path, reason).await
++                && self.open_output(&path, false, next_deadline).await)
++        {
++            finalizers.update_status(EventStatus::Errored);
++            return;
++        }
++
++        let Some(file) = self.files.get_mut(&path) else {
++            finalizers.update_status(EventStatus::Errored);
++            return;
++        };
++        match file.write_all(&buffer).await {
++            Ok(()) => {
++                file.written = file.written.saturating_add(buffer.len() as u64);
+                 finalizers.update_status(EventStatus::Delivered);
+                 self.events_sent.emit(CountByteSize(1, event_size));
+                 emit!(FileBytesSent {
+-                    byte_size,
++                    byte_size: buffer.len(),
+                     file: String::from_utf8_lossy(&path),
+                     include_file_metric_tag: self.include_file_metric_tag,
+                 });
+@@ -558,6 +583,93 @@ impl FileSink {
+         }
+     }
+ 
++    /// Opens the output file `path` and registers it with the sink. Returns `false` if it could not be opened (the
++    /// error is reported).
++    async fn open_output(&mut self, path: &Bytes, truncate: bool, deadline: Instant) -> bool {
++        trace!(message = "Opening new file.", ?path);
++        let file = match open_file(
++            BytesPath::new(path.clone()),
++            truncate,
++            self.confinement.as_mut(),
++        )
++        .await
++        {
++            Ok(file) => file,
++            Err(OpenError::Io(error)) => {
++                // We couldn't open the file for this event.
++                // Maybe other events will work though! Just log
++                // the error and skip this event.
++                emit!(FileIoError {
++                    code: "failed_opening_file",
++                    message: "Unable to open the file.",
++                    error,
++                    path,
++                    dropped_events: 1,
++                });
++                return false;
++            }
++            Err(OpenError::Confine(error)) => {
++                let rendered = bytes_to_path(path);
++                let base = self
++                    .confinement
++                    .as_ref()
++                    .map(|c| c.base_dir().to_path_buf())
++                    .unwrap_or_default();
++                emit!(FilePathOutsideBaseDirError {
++                    path: &rendered,
++                    base_dir: &base,
++                    error,
++                });
++                return false;
++            }
++        };
++
++        // With rotation, what is already in the file counts towards `max_bytes`.
++        let written = if self.rotation.is_some() {
++            file.metadata().await.map_or(0, |metadata| metadata.len())
++        } else {
++            0
++        };
++        let mut outfile = OutFile::new(file, self.compression);
++        outfile.written = written;
++
++        self.files.insert_at(path.clone(), outfile, deadline);
++        emit!(FileOpen {
++            count: self.files.len()
++        });
++        true
++    }
++
++    /// Closes the open output file `path` (if any) and rotates it. Returns `false` if the file could not be renamed;
++    /// it then stays in place, closed, and the next event retries the rotation.
++    async fn rotate_file(&mut self, path: &Bytes, reason: RotationReason) -> bool {
++        if let Some((file, expired)) = self.files.remove(path) {
++            self.close_file(file, expired).await;
++        }
++        let Some(rotation) = self.rotation.as_ref() else {
++            return true;
++        };
++        rotation::rotate(&bytes_to_path(path), rotation, reason)
++            .await
++            .is_ok()
++    }
++
++    /// Rotates every open output file that is older than `rotation.max_age_secs`.
++    async fn rotate_aged_files(&mut self) {
++        let Some(max_age) = self.rotation.as_ref().and_then(FileRotationConfig::max_age) else {
++            return;
++        };
++        let aged: Vec<Bytes> = self
++            .files
++            .iter_mut()
++            .filter(|(_, file)| file.created_at().elapsed() > max_age)
++            .map(|(path, _)| path.clone())
++            .collect();
++        for path in aged {
++            self.rotate_file(&path, RotationReason::Age).await;
++        }
++    }
++
+     async fn should_truncate(&mut self, bytes_path: &BytesPath, path: &bytes::Bytes) -> bool {
+         let mut truncate = false;
+ 
+@@ -761,18 +873,17 @@ async fn open_file(
+     opts.open(open_path).await.map_err(OpenError::Io)
+ }
+ 
+-async fn write_event_to_file(
+-    file: &mut OutFile,
++fn encode_event(
+     mut event: Event,
+     transformer: &Transformer,
+     encoder: &mut Encoder<Framer>,
+-) -> Result<usize, std::io::Error> {
++) -> Result<BytesMut, std::io::Error> {
+     transformer.transform(&mut event);
+     let mut buffer = BytesMut::new();
+     encoder
+         .encode(event, &mut buffer)
+         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+-    file.write_all(&buffer).await.map(|()| buffer.len())
++    Ok(buffer)
+ }
+ 
+ #[async_trait]
+@@ -844,6 +955,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let (input, _events) = random_lines_with_stream(100, 64, None);
+@@ -873,6 +985,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let (input, _) = random_lines_with_stream(100, 64, None);
+@@ -902,6 +1015,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let (input, _) = random_lines_with_stream(100, 64, None);
+@@ -936,6 +1050,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let (mut input, _events) = random_events_with_stream(32, 8, None);
+@@ -1047,6 +1162,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let (mut input, _events) = random_lines_with_stream(10, 64, None);
+@@ -1106,6 +1222,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let (input, _events) = random_metrics_with_stream(100, None, None);
+@@ -1140,6 +1257,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let metric_count = 3;
+@@ -1194,6 +1312,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         };
+ 
+         let (input, _events) = random_lines_with_stream(100, 64, None);
+@@ -1218,6 +1337,7 @@ mod tests {
+             truncate: Default::default(),
+             base_dir: None,
+             confinement: ConfinementConfig::default(),
++            rotation: None,
+         }
+     }
+ 
+diff --git a/src/sinks/file/rotation.rs b/src/sinks/file/rotation.rs
+new file mode 100644
+index 0000000..2b0f9e0
+--- /dev/null
++++ b/src/sinks/file/rotation.rs
+@@ -0,0 +1,621 @@
++//! Rotation and retention of the `file` sink's output files.
++//!
++//! When an output file grows too large or too old it is closed and renamed. With `index` naming the active file
++//! becomes `<path>.1` and older rotated files are shifted to `<path>.2`, `<path>.3`, ...; with `timestamp` naming it
++//! is renamed to `<path>.<time of rotation>`. Rotated files may be compressed, and rotated files beyond the retention
++//! limits are deleted.
++
++use std::{
++    cmp::Ordering,
++    ffi::OsString,
++    path::{Path, PathBuf},
++    time::{Duration, SystemTime},
++};
++
++use async_compression::tokio::write::{GzipEncoder, ZstdEncoder};
++use chrono::{NaiveDate, NaiveDateTime, Utc};
++use snafu::Snafu;
++use tokio::{
++    fs::{self, File},
++    io::{self, AsyncWrite, AsyncWriteExt},
++};
++use vector_lib::configurable::configurable_component;
++
++use super::Compression;
++use crate::internal_events::{FileRotated, FileRotatedFileDeleted, FileRotationError};
++
++/// The default `timestamp_format`: UTC time of the rotation, to the second.
++const DEFAULT_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%S";
++
++/// Configuration for rotating output files.
++#[configurable_component]
++#[derive(Clone, Debug, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++pub struct FileRotationConfig {
++    /// The size, in bytes, that the active output file may reach.
++    ///
++    /// Before an event is written, the file is rotated if it is not empty and the event would make it larger than
++    /// this. Sizes count the bytes produced by the encoder (including framing), before the sink's `compression`.
++    #[configurable(metadata(docs::type_unit = "bytes"))]
++    #[configurable(metadata(docs::examples = 104857600))]
++    pub max_bytes: Option<u64>,
++
++    /// The age, in seconds, after which the active output file is rotated.
++    ///
++    /// The age is measured from when the sink opened the file.
++    #[configurable(metadata(docs::type_unit = "seconds"))]
++    #[configurable(metadata(docs::examples = 3600))]
++    pub max_age_secs: Option<u64>,
++
++    /// How rotated files are named.
++    #[serde(default)]
++    pub naming: RotationNaming,
++
++    /// With `timestamp` naming, the `strftime` format of the rotation time (UTC) in rotated file names.
++    ///
++    /// Defaults to `%Y%m%dT%H%M%S`.
++    #[configurable(metadata(docs::examples = "%Y-%m-%d-%H%M%S"))]
++    pub timestamp_format: Option<String>,
++
++    /// The number of rotated files kept for each output path.
++    #[serde(default = "default_max_files")]
++    pub max_files: u64,
++
++    /// The total size, in bytes, that the rotated files of one output path may take on disk.
++    ///
++    /// The most recently rotated file is always kept.
++    #[configurable(metadata(docs::type_unit = "bytes"))]
++    pub max_total_bytes: Option<u64>,
++
++    /// Rotated files last modified longer ago than this many seconds are deleted.
++    ///
++    /// The most recently rotated file is always kept.
++    #[configurable(metadata(docs::type_unit = "seconds"))]
++    pub delete_after_secs: Option<u64>,
++
++    /// How rotated files are compressed.
++    #[serde(default)]
++    pub compress: RotationCompression,
++}
++
++/// How rotated files are named.
++#[configurable_component]
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++#[serde(rename_all = "snake_case")]
++pub enum RotationNaming {
++    /// `<path>.1` is the most recently rotated file; older ones are shifted to `<path>.2`, `<path>.3`, ...
++    #[default]
++    Index,
++
++    /// `<path>.<time of rotation>`, formatted with `timestamp_format`.
++    Timestamp,
++}
++
++/// How rotated files are compressed.
++#[configurable_component]
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++#[serde(rename_all = "snake_case")]
++pub enum RotationCompression {
++    /// Rotated files are not compressed.
++    #[default]
++    None,
++
++    /// Rotated files are compressed with gzip and get the `.gz` suffix.
++    Gzip,
++
++    /// Rotated files are compressed with zstd and get the `.zst` suffix.
++    Zstd,
++}
++
++impl RotationCompression {
++    /// The file name suffix of a rotated file compressed this way.
++    const fn suffix(self) -> &'static str {
++        match self {
++            Self::None => "",
++            Self::Gzip => ".gz",
++            Self::Zstd => ".zst",
++        }
++    }
++
++    /// Splits a known compression suffix off a file name.
++    fn split(name: &str) -> (&str, Self) {
++        for compression in [Self::Gzip, Self::Zstd] {
++            if let Some(rest) = name.strip_suffix(compression.suffix()) {
++                return (rest, compression);
++            }
++        }
++        (name, Self::None)
++    }
++}
++
++const fn default_max_files() -> u64 {
++    5
++}
++
++/// An invalid `rotation` configuration.
++#[derive(Debug, Snafu)]
++pub enum RotationConfigError {
++    #[snafu(display("`rotation` needs `max_bytes` or `max_age_secs`"))]
++    NoTrigger,
++    #[snafu(display("`rotation.{option}` must be at least 1"))]
++    Zero { option: &'static str },
++    #[snafu(display(
++        "`rotation.compress` cannot be combined with the sink's `compression`: the data would be compressed twice"
++    ))]
++    DoubleCompression,
++    #[snafu(display("`rotation.timestamp_format` is only used with `naming = \"timestamp\"`"))]
++    FormatWithoutTimestampNaming,
++    #[snafu(display(
++        "`rotation.timestamp_format` {format:?} must produce a non-empty name without `/` that can be read back"
++    ))]
++    InvalidTimestampFormat { format: String },
++}
++
++impl FileRotationConfig {
++    /// Checks the configuration against the sink's own `compression`.
++    pub fn validate(&self, compression: Compression) -> Result<(), RotationConfigError> {
++        if self.max_bytes.is_none() && self.max_age_secs.is_none() {
++            return Err(RotationConfigError::NoTrigger);
++        }
++        for (option, value) in [
++            ("max_bytes", self.max_bytes),
++            ("max_age_secs", self.max_age_secs),
++            ("max_files", Some(self.max_files)),
++            ("max_total_bytes", self.max_total_bytes),
++            ("delete_after_secs", self.delete_after_secs),
++        ] {
++            if value == Some(0) {
++                return Err(RotationConfigError::Zero { option });
++            }
++        }
++        if self.compress != RotationCompression::None && compression != Compression::None {
++            return Err(RotationConfigError::DoubleCompression);
++        }
++        match (self.naming, &self.timestamp_format) {
++            (RotationNaming::Index, Some(_)) => {
++                return Err(RotationConfigError::FormatWithoutTimestampNaming);
++            }
++            (RotationNaming::Timestamp, _) => {
++                let format = self.format();
++                if !format_round_trips(format) {
++                    return Err(RotationConfigError::InvalidTimestampFormat {
++                        format: format.to_owned(),
++                    });
++                }
++            }
++            (RotationNaming::Index, None) => {}
++        }
++        Ok(())
++    }
++
++    /// The maximum age of the active file, if age-based rotation is enabled.
++    pub fn max_age(&self) -> Option<Duration> {
++        self.max_age_secs.map(Duration::from_secs)
++    }
++
++    /// The `strftime` format of timestamped rotated file names.
++    fn format(&self) -> &str {
++        self.timestamp_format
++            .as_deref()
++            .unwrap_or(DEFAULT_TIMESTAMP_FORMAT)
++    }
++
++    /// Whether an active file of `written` bytes and age `age` must be rotated before `incoming` more bytes are
++    /// written to it.
++    pub fn should_rotate(&self, written: u64, incoming: u64, age: Duration) -> Option<RotationReason> {
++        if self.max_age().is_some_and(|max_age| age > max_age) {
++            return Some(RotationReason::Age);
++        }
++        match self.max_bytes {
++            Some(max_bytes) if written > 0 && written.saturating_add(incoming) > max_bytes => {
++                Some(RotationReason::Size)
++            }
++            _ => None,
++        }
++    }
++}
++
++/// Whether `format` renders a non-empty file name component without `/` that parses back as a time.
++fn format_round_trips(format: &str) -> bool {
++    use std::fmt::Write as _;
++    let mut rendered = String::new();
++    if write!(rendered, "{}", Utc::now().format(format)).is_err() {
++        return false;
++    }
++    !rendered.is_empty() && !rendered.contains('/') && parse_timestamp(&rendered, format).is_some()
++}
++
++/// Parses a rendered rotation time back, as a full date-time or as a date (at midnight).
++fn parse_timestamp(text: &str, format: &str) -> Option<NaiveDateTime> {
++    NaiveDateTime::parse_from_str(text, format).ok().or_else(|| {
++        NaiveDate::parse_from_str(text, format)
++            .ok()
++            .and_then(|date| date.and_hms_opt(0, 0, 0))
++    })
++}
++
++/// Why a file was rotated.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum RotationReason {
++    /// The next event would have made the file too large.
++    Size,
++    /// The file was older than `max_age_secs`.
++    Age,
++}
++
++impl RotationReason {
++    /// The value of the `reason` tag of the rotation metric.
++    pub const fn as_str(self) -> &'static str {
++        match self {
++            Self::Size => "size",
++            Self::Age => "age",
++        }
++    }
++}
++
++/// Where a rotated file stands among the rotated files of its output path.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum Position {
++    /// `index` naming: 1 is the newest.
++    Index(u64),
++    /// `timestamp` naming: the rotation time, then the collision counter (0 for none).
++    Time(NaiveDateTime, u64),
++}
++
++impl Position {
++    /// Orders newest first.
++    fn newest_first(&self, other: &Self) -> Ordering {
++        match (self, other) {
++            (Self::Index(a), Self::Index(b)) => a.cmp(b),
++            (Self::Time(a, n), Self::Time(b, m)) => b.cmp(a).then(m.cmp(n)),
++            (Self::Index(_), Self::Time(..)) => Ordering::Less,
++            (Self::Time(..), Self::Index(_)) => Ordering::Greater,
++        }
++    }
++}
++
++/// A rotated file of an output path.
++#[derive(Clone, Debug)]
++struct RotatedFile {
++    position: Position,
++    compression: RotationCompression,
++    path: PathBuf,
++}
++
++/// Parses a decimal counter: a positive integer without leading zeros.
++fn parse_counter(text: &str) -> Option<u64> {
++    let valid = !text.is_empty()
++        && !text.starts_with('0')
++        && text.bytes().all(|byte| byte.is_ascii_digit());
++    valid.then(|| text.parse().ok()).flatten()
++}
++
++/// `<active><suffix>` in the same directory.
++fn with_suffix(active: &Path, suffix: &str) -> PathBuf {
++    let mut name: OsString = active.file_name().map(OsString::from).unwrap_or_default();
++    name.push(suffix);
++    active.with_file_name(name)
++}
++
++/// The directory that holds `active`.
++fn parent_dir(active: &Path) -> PathBuf {
++    match active.parent() {
++        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
++        _ => PathBuf::from("."),
++    }
++}
++
++/// Parses the part of a file name after `<active>.` (compression suffix removed) as a rotated-file position.
++fn parse_position(rest: &str, config: &FileRotationConfig) -> Option<Position> {
++    match config.naming {
++        RotationNaming::Index => parse_counter(rest).map(Position::Index),
++        RotationNaming::Timestamp => {
++            let format = config.format();
++            if let Some(time) = parse_timestamp(rest, format) {
++                return Some(Position::Time(time, 0));
++            }
++            let (stamp, counter) = rest.rsplit_once('.')?;
++            let counter = parse_counter(counter)?;
++            parse_timestamp(stamp, format).map(|time| Position::Time(time, counter))
++        }
++    }
++}
++
++/// The rotated files of `active` that exist on disk, newest first.
++async fn list_rotated(active: &Path, config: &FileRotationConfig) -> io::Result<Vec<RotatedFile>> {
++    let Some(file_name) = active.file_name().and_then(|name| name.to_str()) else {
++        return Ok(Vec::new());
++    };
++    let dir = parent_dir(active);
++    let prefix = format!("{file_name}.");
++
++    let mut rotated = Vec::new();
++    let mut entries = fs::read_dir(&dir).await?;
++    while let Some(entry) = entries.next_entry().await? {
++        let name = entry.file_name();
++        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
++            continue;
++        };
++        let (rest, compression) = RotationCompression::split(rest);
++        if let Some(position) = parse_position(rest, config) {
++            rotated.push(RotatedFile {
++                position,
++                compression,
++                path: dir.join(&name),
++            });
++        }
++    }
++    rotated.sort_by(|a, b| a.position.newest_first(&b.position));
++    Ok(rotated)
++}
++
++/// Rotates the (already closed) active file `active` and applies retention.
++///
++/// Only a failure to rename the active file stops the rotation (it is returned); every other failure is reported
++/// and skipped.
++pub async fn rotate(
++    active: &Path,
++    config: &FileRotationConfig,
++    reason: RotationReason,
++) -> io::Result<()> {
++    let target = match config.naming {
++        RotationNaming::Index => {
++            shift_rotated(active, config).await;
++            with_suffix(active, ".1")
++        }
++        RotationNaming::Timestamp => timestamped_target(active, config).await,
++    };
++
++    fs::rename(active, &target).await.inspect_err(|error| {
++        emit!(FileRotationError {
++            path: active,
++            operation: "rename",
++            error,
++        });
++    })?;
++    emit!(FileRotated {
++        path: active,
++        reason: reason.as_str(),
++    });
++
++    if config.compress != RotationCompression::None {
++        compress_rotated(&target, config.compress).await;
++    }
++
++    apply_retention(active, config).await;
++    Ok(())
++}
++
++/// Renames every rotated file `<path>.N[suffix]` to `<path>.(N+1)[suffix]`, highest index first.
++async fn shift_rotated(active: &Path, config: &FileRotationConfig) {
++    let rotated = match list_rotated(active, config).await {
++        Ok(rotated) => rotated,
++        Err(error) => {
++            emit!(FileRotationError {
++                path: active,
++                operation: "list",
++                error: &error,
++            });
++            return;
++        }
++    };
++    for file in rotated.iter().rev() {
++        let Position::Index(index) = file.position else {
++            continue;
++        };
++        let Some(next) = index.checked_add(1) else {
++            continue;
++        };
++        let target = with_suffix(active, &format!(".{next}{}", file.compression.suffix()));
++        if let Err(error) = fs::rename(&file.path, &target).await {
++            emit!(FileRotationError {
++                path: &file.path,
++                operation: "shift",
++                error: &error,
++            });
++        }
++    }
++}
++
++/// `<path>.<time>`, or `<path>.<time>.N` with the smallest N â‰¥ 1 that is not taken by any rotated file (compressed
++/// or not).
++async fn timestamped_target(active: &Path, config: &FileRotationConfig) -> PathBuf {
++    let stamp = Utc::now().format(config.format()).to_string();
++    let taken = |name: &str| {
++        let candidate = with_suffix(active, name);
++        [
++            RotationCompression::None,
++            RotationCompression::Gzip,
++            RotationCompression::Zstd,
++        ]
++        .iter()
++        .any(|compression| with_suffix(&candidate, compression.suffix()).exists())
++    };
++    let plain = format!(".{stamp}");
++    if !taken(&plain) {
++        return with_suffix(active, &plain);
++    }
++    (1u64..)
++        .map(|counter| format!(".{stamp}.{counter}"))
++        .find(|name| !taken(name))
++        .map(|name| with_suffix(active, &name))
++        .unwrap_or_else(|| with_suffix(active, &plain))
++}
++
++/// Compresses the rotated file `path` to `path<suffix>` and removes the uncompressed file. On failure the
++/// uncompressed file is kept.
++async fn compress_rotated(path: &Path, compression: RotationCompression) {
++    let target = with_suffix(path, compression.suffix());
++    let result = match compression {
++        RotationCompression::Gzip => compress_file(path, &target, GzipEncoder::new).await,
++        RotationCompression::Zstd => compress_file(path, &target, ZstdEncoder::new).await,
++        RotationCompression::None => return,
++    };
++    if let Err(error) = result {
++        emit!(FileRotationError {
++            path,
++            operation: "compress",
++            error: &error,
++        });
++        _ = fs::remove_file(&target).await;
++    } else if let Err(error) = fs::remove_file(path).await {
++        emit!(FileRotationError {
++            path,
++            operation: "delete",
++            error: &error,
++        });
++    }
++}
++
++/// Writes a compressed copy of `source` to `target` with the encoder built by `encoder`, and flushes it to disk.
++async fn compress_file<E>(source: &Path, target: &Path, encoder: fn(File) -> E) -> io::Result<()>
++where
++    E: AsyncWrite + Unpin + IntoInnerFile,
++{
++    let mut input = File::open(source).await?;
++    let mut output = encoder(File::create(target).await?);
++    io::copy(&mut input, &mut output).await?;
++    output.shutdown().await?;
++    output.into_file().sync_all().await
++}
++
++/// An encoder that writes into a file and can give it back.
++trait IntoInnerFile {
++    fn into_file(self) -> File;
++}
++
++impl IntoInnerFile for GzipEncoder<File> {
++    fn into_file(self) -> File {
++        self.into_inner()
++    }
++}
++
++impl IntoInnerFile for ZstdEncoder<File> {
++    fn into_file(self) -> File {
++        self.into_inner()
++    }
++}
++
++/// Applies the retention limits to the rotated files of `active`:
++/// - `index` naming: rotated files with an index above `max_files` are deleted; `timestamp` naming: all but the
++///   `max_files` newest are deleted;
++/// - with `delete_after_secs`, rotated files last modified longer ago are deleted;
++/// - with `max_total_bytes`, the oldest rotated files are deleted until the rest fits.
++///
++/// The newest rotated file is never deleted by the last two rules.
++async fn apply_retention(active: &Path, config: &FileRotationConfig) {
++    let rotated = match list_rotated(active, config).await {
++        Ok(rotated) => rotated,
++        Err(error) => {
++            emit!(FileRotationError {
++                path: active,
++                operation: "list",
++                error: &error,
++            });
++            return;
++        }
++    };
++
++    let mut kept = Vec::new();
++    for (rank, file) in rotated.into_iter().enumerate() {
++        let excess = match file.position {
++            Position::Index(index) => index > config.max_files,
++            Position::Time(..) => rank as u64 >= config.max_files,
++        };
++        if excess {
++            delete_rotated(&file.path).await;
++        } else {
++            kept.push(file);
++        }
++    }
++
++    if let Some(delete_after) = config.delete_after_secs.map(Duration::from_secs) {
++        let now = SystemTime::now();
++        let mut fresh = Vec::with_capacity(kept.len());
++        for (rank, file) in kept.into_iter().enumerate() {
++            let modified = fs::metadata(&file.path)
++                .await
++                .and_then(|metadata| metadata.modified())
++                .ok();
++            let expired = modified
++                .and_then(|modified| now.duration_since(modified).ok())
++                .is_some_and(|age| age > delete_after);
++            if rank > 0 && expired && delete_rotated(&file.path).await {
++                continue;
++            }
++            fresh.push(file);
++        }
++        kept = fresh;
++    }
++
++    let Some(max_total_bytes) = config.max_total_bytes else {
++        return;
++    };
++    let mut sizes = Vec::with_capacity(kept.len());
++    for file in &kept {
++        let size = fs::metadata(&file.path)
++            .await
++            .map(|metadata| metadata.len())
++            .unwrap_or(0);
++        sizes.push(size);
++    }
++    let mut total: u64 = sizes.iter().sum();
++    // Oldest first; the newest (rank 0) is never deleted.
++    for (rank, (file, size)) in kept.iter().zip(sizes).enumerate().rev() {
++        if total <= max_total_bytes || rank == 0 {
++            break;
++        }
++        if delete_rotated(&file.path).await {
++            total -= size;
++        }
++    }
++}
++
++/// Deletes a rotated file, reporting the outcome. Returns whether the file is gone.
++async fn delete_rotated(path: &Path) -> bool {
++    match fs::remove_file(path).await {
++        Ok(()) => {
++            emit!(FileRotatedFileDeleted { path });
++            true
++        }
++        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
++        Err(error) => {
++            emit!(FileRotationError {
++                path,
++                operation: "delete",
++                error: &error,
++            });
++            false
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_counters_without_leading_zeros() {
++        assert_eq!(parse_counter("1"), Some(1));
++        assert_eq!(parse_counter("12"), Some(12));
++        assert_eq!(parse_counter("01"), None);
++        assert_eq!(parse_counter("0"), None);
++        assert_eq!(parse_counter(""), None);
++        assert_eq!(parse_counter("1a"), None);
++    }
++
++    #[test]
++    fn suffixes_are_appended_to_the_whole_name() {
++        let active = Path::new("/var/log/app.log");
++        assert_eq!(with_suffix(active, ".2"), Path::new("/var/log/app.log.2"));
++        assert_eq!(with_suffix(active, ".3.gz"), Path::new("/var/log/app.log.3.gz"));
++    }
++
++    #[test]
++    fn timestamp_formats_must_round_trip() {
++        assert!(format_round_trips(DEFAULT_TIMESTAMP_FORMAT));
++        assert!(format_round_trips("%Y-%m-%d"));
++        assert!(!format_round_trips("%Y/%m/%d"));
++        assert!(!format_round_trips("static"));
++    }
++}

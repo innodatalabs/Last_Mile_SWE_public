@@ -1,0 +1,1262 @@
+diff --git a/upstream/renewer.go b/upstream/renewer.go
+new file mode 100755
+index 0000000..f53eb54
+--- /dev/null
++++ b/upstream/renewer.go
+@@ -0,0 +1,289 @@
++package upstream
++
++import (
++	"fmt"
++	"github.com/AdguardTeam/golibs/errors"
++	"github.com/miekg/dns"
++	"net/netip"
++	"slices"
++	"time"
++)
++
++// noteRcode appends the word for rcode to the host's log.
++func (h *renewedHost) noteRcode(rcode int) {
++	word := "NOREPLY"
++	if rcode != RcodeNoReply {
++		if w, ok := dns.RcodeToString[rcode]; ok {
++			word = w
++		} else {
++			word = fmt.Sprintf("RCODE%d", rcode)
++		}
++	}
++
++	h.rcodes = append(h.rcodes, word)
++	if extra := len(h.rcodes) - rcodeDepth; extra > 0 {
++		h.rcodes = slices.Clone(h.rcodes[extra:])
++	}
++}
++
++// resolving returns the host if it has a lookup in flight.
++func (r *Renewer) resolving(name string) (h *renewedHost, err error) {
++	h, err = r.host(name)
++	if err != nil {
++		return nil, err
++	}
++	if h.state != HostResolving {
++		return nil, fmt.Errorf("%w: %s is %s", ErrNotResolving, h.name, h.state)
++	}
++
++	return h, nil
++}
++
++// Disowns reports whether an answer code means the resolver will not resolve
++// the host at all: REFUSED or NXDOMAIN.
++func Disowns(rcode int) (ok bool) {
++	return rcode == dns.RcodeRefused || rcode == dns.RcodeNameError
++}
++
++// Track adds host, looked up through resolver.  The name is canonicalized; the
++// host starts unresolved, due at now.
++func (r *Renewer) Track(host, resolver string, now time.Time) (err error) {
++	if host == "" || resolver == "" {
++		return ErrHostName
++	}
++
++	name := dns.CanonicalName(host)
++	if _, ok := r.hosts[name]; ok {
++		return fmt.Errorf("%w: %s", ErrHostKnown, name)
++	}
++
++	r.hosts[name] = &renewedHost{name: name, resolver: resolver, due: now, rcodes: []string{}}
++
++	return nil
++}
++
++func clampDur(d, lo, hi time.Duration) time.Duration { return min(max(d, lo), hi) }
++
++// Renewer errors.  Most of them are returned wrapped with the host or resolver
++// they concern, so match them with [errors.Is].
++const (
++	ErrRenewPolicy  errors.Error = "upstream: renew policy cannot be used"
++	ErrHostName     errors.Error = "upstream: a host needs a name and a resolver"
++	ErrNoBootstrap  errors.Error = "upstream: address needs no bootstrap"
++	ErrHostKnown    errors.Error = "upstream: host already tracked"
++	ErrHostUnknown  errors.Error = "upstream: host not tracked"
++	ErrNotResolving errors.Error = "upstream: host has no lookup in flight"
++	ErrResolving    errors.Error = "upstream: host has a lookup in flight"
++	ErrHostRemoved  errors.Error = "upstream: host has been removed"
++	ErrNotStale     errors.Error = "upstream: host is not stale"
++	ErrNoAddrs      errors.Error = "upstream: answer carries no addresses for the host"
++	ErrRenewerSave  errors.Error = "upstream: renewer save cannot be read"
++)
++
++// RcodeNoReply stands for a lookup that got no answer at all.
++const RcodeNoReply = -1
++
++// rcodeDepth is how many answer codes a host keeps.
++const rcodeDepth = 4
++
++// addrSet returns addrs sorted and without repetitions.
++func addrSet(addrs []netip.Addr) (set []netip.Addr) {
++	set = slices.Clone(addrs)
++	slices.SortFunc(set, netip.Addr.Compare)
++
++	return slices.Compact(set)
++}
++
++// settled returns the host if it has no lookup in flight and is not removed.
++func (r *Renewer) settled(name string) (h *renewedHost, err error) {
++	h, err = r.host(name)
++	if err != nil {
++		return nil, err
++	}
++
++	switch h.state {
++	case HostResolving:
++		return nil, fmt.Errorf("%w: %s", ErrResolving, h.name)
++	case HostRemoved:
++		return nil, fmt.Errorf("%w: %s", ErrHostRemoved, h.name)
++	}
++
++	return h, nil
++}
++
++var hostStateWords = []string{"unresolved", "resolving", "resolved", "retrying", "stale", "removed"}
++
++// NewRenewer returns an empty renewer, or the Check error of p.
++func NewRenewer(p RenewPolicy) (r *Renewer, err error) {
++	if err = p.Check(); err != nil {
++		return nil, err
++	}
++
++	return &Renewer{
++		policy:  p,
++		hosts:   map[string]*renewedHost{},
++		snoozed: map[string]time.Time{},
++		barred:  map[string]string{},
++	}, nil
++}
++
++// RenewPolicy bounds how a [Renewer] keeps the bootstrapped addresses of its
++// upstream hosts fresh.
++type RenewPolicy struct {
++	// Attempts is how many lookups a host may make in one renewal round.
++	Attempts int
++
++	// MinRefresh and MaxRefresh clamp the TTL of an answer into the interval
++	// after which the host is looked up again.
++	MinRefresh, MaxRefresh time.Duration
++
++	// MinRetry and MaxRetry clamp a quarter of the answer's TTL into the pause
++	// after a failed lookup.  A host that has never been answered waits
++	// MinRetry.
++	MinRetry, MaxRetry time.Duration
++
++	// Grace is how long the addresses may still be dialled once their TTL has
++	// run out.
++	Grace time.Duration
++
++	// PerResolver is how many lookups may be in flight to one bootstrap
++	// resolver, Slots how many overall.
++	PerResolver, Slots int
++}
++
++// waiting reports whether h may be started once it is due.
++func waiting(h *renewedHost) (ok bool) {
++	return h.state == HostUnresolved || h.state == HostResolved || h.state == HostRetrying
++}
++
++// HostState is where an upstream host stands with its [Renewer].
++type HostState int
++
++// String implements the [fmt.Stringer] interface for HostState.
++func (s HostState) String() (str string) {
++	if s >= HostUnresolved && s <= HostRemoved {
++		return hostStateWords[s]
++	}
++
++	return fmt.Sprintf("HostState(%d)", int(s))
++}
++
++// Host states.  A stale host can be revived; only a removed one is final.
++const (
++	HostUnresolved HostState = iota
++	HostResolving
++	HostResolved
++	HostRetrying
++	HostStale
++	HostRemoved
++)
++
++// Renewer schedules the lookups that keep the bootstrapped addresses of
++// upstream hosts fresh: when each host is looked up through its bootstrap
++// resolver, what follows an answer or a failure, and when a resolver is barred.
++//
++// It sends no query and reads no clock; every time is an argument.  It is not
++// safe for concurrent use.
++type Renewer struct {
++	policy  RenewPolicy
++	hosts   map[string]*renewedHost
++	snoozed map[string]time.Time
++
++	// barred maps a resolver that is no longer queried to the host whose stale
++	// round barred it.
++	barred map[string]string
++}
++
++// host returns the tracked host named name.
++func (r *Renewer) host(name string) (h *renewedHost, err error) {
++	h, ok := r.hosts[dns.CanonicalName(name)]
++	if !ok {
++		return nil, fmt.Errorf("%w: %s", ErrHostUnknown, name)
++	}
++
++	return h, nil
++}
++
++// goStale ends a host's round without an answer; with bar set its resolver is
++// barred, keeping the first host that barred it.
++func (r *Renewer) goStale(h *renewedHost, bar bool) {
++	h.state = HostStale
++	if _, already := r.barred[h.resolver]; bar && !already {
++		r.barred[h.resolver] = h.name
++	}
++}
++
++// Adopt tracks the host that the upstream at addr has to bootstrap, see
++// [BootstrapHost], and returns its canonical name.
++func (r *Renewer) Adopt(addr, resolver string, now time.Time) (host string, err error) {
++	host, ok, err := BootstrapHost(addr)
++	if err != nil {
++		return "", fmt.Errorf("%w: %w", ErrHostName, err)
++	} else if !ok {
++		return "", fmt.Errorf("%w: %s", ErrNoBootstrap, addr)
++	}
++
++	if err = r.Track(host, resolver, now); err != nil {
++		return "", err
++	}
++
++	return host, nil
++}
++
++// Check returns an error when a renewer cannot work from p.
++func (p RenewPolicy) Check() (err error) {
++	var why string
++	switch {
++	case p.Attempts < 1:
++		why = fmt.Sprintf("%d attempts", p.Attempts)
++	case p.MinRefresh <= 0 || p.MaxRefresh < p.MinRefresh:
++		why = "refresh bounds out of order"
++	case p.MinRetry <= 0 || p.MaxRetry < p.MinRetry:
++		why = "retry bounds out of order"
++	case p.Grace < 0:
++		why = "negative grace"
++	case p.PerResolver < 1 || p.Slots < 1:
++		why = "no room for lookups"
++	}
++	if why != "" {
++		return fmt.Errorf("%w: %s", ErrRenewPolicy, why)
++	}
++
++	return nil
++}
++
++// retryWait is the pause after a failed lookup.
++func (r *Renewer) retryWait(h *renewedHost) (d time.Duration) {
++	if !h.answered {
++		return r.policy.MinRetry
++	}
++
++	return h.retry
++}
++
++// lookup is like host but reports absence with a boolean.
++func (r *Renewer) lookup(name string) (h *renewedHost, ok bool) {
++	h, ok = r.hosts[dns.CanonicalName(name)]
++
++	return h, ok
++}
++
++// renewedHost is the state of one upstream host.
++type renewedHost struct {
++	name, resolver string
++	state          HostState
++
++	// lookups counts the lookups of the current round; misses and changes
++	// count over the host's whole life.
++	lookups, misses, changes int
++
++	addrs          []netip.Addr
++	answered       bool
++	refresh, retry time.Duration
++
++	// expires is when the addresses may no longer be dialled unless a lookup
++	// succeeds first.
++	expires time.Time
++	due     time.Time
++	rcodes  []string
++}
+diff --git a/upstream/renewer_round.go b/upstream/renewer_round.go
+new file mode 100755
+index 0000000..bccd098
+--- /dev/null
++++ b/upstream/renewer_round.go
+@@ -0,0 +1,245 @@
++package upstream
++
++import (
++	"cmp"
++	"fmt"
++	"github.com/miekg/dns"
++	"slices"
++	"time"
++)
++
++// Wake lifts a host's deferral and reports whether it had one.
++func (r *Renewer) Wake(host string) (ok bool) {
++	name := dns.CanonicalName(host)
++	_, ok = r.snoozed[name]
++	delete(r.snoozed, name)
++
++	return ok
++}
++
++// Purge deletes the removed hosts together with their deferrals and returns how
++// many there were.
++func (r *Renewer) Purge() (n int) {
++	for name, h := range r.hosts {
++		if h.state == HostRemoved {
++			delete(r.hosts, name)
++			delete(r.snoozed, name)
++			n++
++		}
++	}
++
++	return n
++}
++
++// Rehome points a host with no lookup in flight at another bootstrap resolver.
++// That is a new round there: its lookups go back to zero, while its state, due
++// time and history stay.
++func (r *Renewer) Rehome(host, resolver string) (err error) {
++	if resolver == "" {
++		return ErrHostName
++	}
++
++	h, err := r.settled(host)
++	if err != nil {
++		return err
++	}
++
++	h.resolver = resolver
++	h.lookups = 0
++
++	return nil
++}
++
++// Revive gives a stale host a fresh round: retrying, no lookups, due at now.
++// Its resolver stays barred if it is.
++func (r *Renewer) Revive(host string, now time.Time) (err error) {
++	h, err := r.host(host)
++	if err != nil {
++		return err
++	}
++
++	if h.state != HostStale {
++		return fmt.Errorf("%w: %s is %s", ErrNotStale, h.name, h.state)
++	}
++
++	h.state = HostRetrying
++	h.lookups = 0
++	h.due = now
++
++	return nil
++}
++
++// Learned records the response the host's resolver gave to its lookup.  The
++// round is over: the host is resolved, its lookups go back to zero, its
++// addresses are the ones in the answer, its refresh interval is the answer's
++// TTL and its retry interval a quarter of it, both clamped by the policy, and it
++// is next due at now plus the refresh interval.  An address set that differs
++// from the one held counts as a change.
++func (r *Renewer) Learned(host string, now time.Time, resp *dns.Msg) (err error) {
++	h, err := r.resolving(host)
++	if err != nil {
++		return err
++	}
++
++	if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Question) != 1 ||
++		dns.CanonicalName(resp.Question[0].Name) != h.name {
++		return fmt.Errorf("%w: %s", ErrNoAddrs, h.name)
++	}
++
++	addrs, ttl := AnswerAddrs(resp)
++	if addrs == nil {
++		return fmt.Errorf("%w: %s", ErrNoAddrs, h.name)
++	}
++
++	set := addrSet(addrs)
++	if !h.answered || !slices.Equal(set, h.addrs) {
++		h.changes++
++	}
++
++	h.addrs, h.answered = set, true
++	h.refresh = clampDur(ttl, r.policy.MinRefresh, r.policy.MaxRefresh)
++	h.retry = clampDur(ttl/4, r.policy.MinRetry, r.policy.MaxRetry)
++	h.expires = now.Add(ttl + r.policy.Grace)
++	h.state = HostResolved
++	h.lookups = 0
++	h.due = now.Add(h.refresh)
++	h.noteRcode(dns.RcodeSuccess)
++
++	return nil
++}
++
++// Missed records that the host's lookup failed with rcode, or [RcodeNoReply]
++// when no answer came.
++func (r *Renewer) Missed(host string, now time.Time, rcode int) (err error) {
++	h, err := r.resolving(host)
++	if err != nil {
++		return err
++	}
++
++	h.misses++
++	h.noteRcode(rcode)
++
++	switch {
++	case Disowns(rcode):
++		// The resolver will never resolve this host, but its other hosts are
++		// not affected.
++		r.goStale(h, false)
++	case h.lookups >= r.policy.Attempts:
++		r.goStale(h, true)
++	default:
++		h.state = HostRetrying
++		h.due = now.Add(r.retryWait(h))
++	}
++
++	return nil
++}
++
++// Nudge makes a resolved or retrying host due at now, for example after an
++// exchange through its upstream could not connect to any of its addresses.  Its
++// lookups this round stay as they are.  It reports whether the host became due;
++// a host in any other state is left alone.
++func (r *Renewer) Nudge(host string, now time.Time) (ok bool, err error) {
++	h, err := r.host(host)
++	if err != nil {
++		return false, err
++	}
++
++	if h.state != HostResolved && h.state != HostRetrying {
++		return false, nil
++	}
++
++	h.due = now
++
++	return true, nil
++}
++
++// Drop removes a host with no lookup in flight for good.
++func (r *Renewer) Drop(host string) (err error) {
++	h, err := r.settled(host)
++	if err != nil {
++		return err
++	}
++
++	h.state = HostRemoved
++
++	return nil
++}
++
++// Start begins the lookups that may go out at now and returns the host names in
++// the order started, never nil.
++//
++// A host may be looked up when it is unresolved, resolved or retrying, its due
++// time is not after now, it is not deferred beyond now and its resolver is not
++// barred.  Such hosts go earliest due first, ties by name; one is passed over
++// while its resolver already has PerResolver lookups in flight, and Start stops
++// once Slots lookups are in flight.  Each host started is resolving and has made
++// one more lookup this round.
++func (r *Renewer) Start(now time.Time) (started []string) {
++	inFlight := map[string]int{}
++	total := 0
++
++	var ready []*renewedHost
++	for _, h := range r.hosts {
++		if h.state == HostResolving {
++			inFlight[h.resolver]++
++			total++
++
++			continue
++		}
++
++		if !waiting(h) || h.due.After(now) || r.Barred(h.resolver) {
++			continue
++		}
++
++		if until, ok := r.snoozed[h.name]; ok && until.After(now) {
++			continue
++		}
++
++		ready = append(ready, h)
++	}
++
++	slices.SortFunc(ready, func(a, b *renewedHost) int {
++		return cmp.Or(a.due.Compare(b.due), cmp.Compare(a.name, b.name))
++	})
++
++	started = []string{}
++	for _, h := range ready {
++		if total >= r.policy.Slots {
++			break
++		}
++
++		if inFlight[h.resolver] >= r.policy.PerResolver {
++			continue
++		}
++
++		inFlight[h.resolver]++
++		total++
++		h.state = HostResolving
++		h.lookups++
++		started = append(started, h.name)
++	}
++
++	return started
++}
++
++// Unbar lets a barred resolver be queried again and reports whether it was
++// barred.  Stale hosts stay stale.
++func (r *Renewer) Unbar(resolver string) (ok bool) {
++	_, ok = r.barred[resolver]
++	delete(r.barred, resolver)
++
++	return ok
++}
++
++// Defer keeps a host from being looked up before until.  A later deferral
++// replaces an earlier one, and a lookup in flight is not affected.
++func (r *Renewer) Defer(host string, until time.Time) (err error) {
++	h, err := r.host(host)
++	if err != nil {
++		return err
++	}
++
++	r.snoozed[h.name] = until
++
++	return nil
++}
+diff --git a/upstream/renewer_save.go b/upstream/renewer_save.go
+new file mode 100755
+index 0000000..c35dcb5
+--- /dev/null
++++ b/upstream/renewer_save.go
+@@ -0,0 +1,253 @@
++package upstream
++
++import (
++	"bytes"
++	"fmt"
++	"github.com/miekg/dns"
++	"net/netip"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// saveRecord returns one TXT record of a save as a zone-file line.
++func saveRecord(owner string, fields ...string) (line string) {
++	rr := &dns.TXT{
++		Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
++		Txt: fields,
++	}
++
++	return rr.String() + "\n"
++}
++
++// LoadRenewer rebuilds a renewer from [Renewer.Save] output under policy p,
++// which may differ from the policy the saved renewer had.
++//
++// The rebuilt renewer carries on where the saved one stopped: the same hosts
++// and resolvers, states, addresses, intervals, lookups, misses, changes, answer
++// codes, due times, deferrals and bars.  A lookup that was in flight belonged to
++// a process that has gone, so its answer will never be recorded: the host is
++// retrying, still due when it was, and the lookups it made this round stay
++// made.
++func LoadRenewer(data []byte, p RenewPolicy) (r *Renewer, err error) {
++	r, err = NewRenewer(p)
++	if err != nil {
++		return nil, err
++	}
++
++	zp := dns.NewZoneParser(bytes.NewReader(data), "", "")
++	ended := false
++	for rr, ok := zp.Next(); ok; rr, ok = zp.Next() {
++		txt, isTXT := rr.(*dns.TXT)
++		if !isTXT || len(txt.Txt) == 0 || ended {
++			return nil, fmt.Errorf("%w: unexpected record %s", ErrRenewerSave, rr.Header().Name)
++		}
++
++		kv := map[string]string{}
++		for _, f := range txt.Txt[1:] {
++			k, v, found := strings.Cut(f, "=")
++			if !found {
++				return nil, fmt.Errorf("%w: field %q", ErrRenewerSave, f)
++			}
++
++			kv[k] = v
++		}
++
++		switch txt.Txt[0] {
++		case saveHostTag:
++			err = r.loadHost(txt.Hdr.Name, kv)
++		case saveBarTag:
++			err = r.loadBar(kv)
++		case saveEndTag:
++			if kv["hosts"] != strconv.Itoa(len(r.hosts)) {
++				err = fmt.Errorf("%w: %s hosts promised, %d read", ErrRenewerSave, kv["hosts"], len(r.hosts))
++			}
++			ended = true
++		default:
++			err = fmt.Errorf("%w: record kind %q", ErrRenewerSave, txt.Txt[0])
++		}
++
++		if err != nil {
++			return nil, err
++		}
++	}
++
++	if err = zp.Err(); err != nil {
++		return nil, fmt.Errorf("%w: %w", ErrRenewerSave, err)
++	} else if !ended {
++		return nil, fmt.Errorf("%w: no closing record", ErrRenewerSave)
++	}
++
++	for _, name := range r.Hosts() {
++		h := r.hosts[name]
++		if h.state == HostResolving {
++			h.state = HostRetrying
++		}
++
++		// A round with no lookup left is over, as after a failed last lookup.
++		if waiting(h) && h.lookups >= r.policy.Attempts {
++			r.goStale(h, true)
++		}
++	}
++
++	return r, nil
++}
++
++// loadBar restores one barred resolver.
++func (r *Renewer) loadBar(kv map[string]string) (err error) {
++	if kv["resolver"] == "" || kv["by"] == "" {
++		return fmt.Errorf("%w: bar", ErrRenewerSave)
++	}
++
++	r.barred[kv["resolver"]] = kv["by"]
++
++	return nil
++}
++
++// Save writes the renewer out as zone-file text: one TXT record per host, owned
++// by the host itself and carrying its state, one per barred resolver, and a
++// closing record with the host count.
++func (r *Renewer) Save() (data []byte, err error) {
++	var b bytes.Buffer
++	for _, name := range r.Hosts() {
++		h := r.hosts[name]
++		fields := []string{
++			saveHostTag,
++			"resolver=" + h.resolver,
++			"state=" + h.state.String(),
++			"lookups=" + strconv.Itoa(h.lookups),
++			"misses=" + strconv.Itoa(h.misses),
++			"changes=" + strconv.Itoa(h.changes),
++			"due=" + h.due.Format(time.RFC3339Nano),
++			"rcodes=" + strings.Join(h.rcodes, ","),
++		}
++
++		if h.answered {
++			fields = append(
++				fields,
++				"addrs="+joinAddrs(h.addrs, ","),
++				"refresh="+strconv.FormatInt(int64(h.refresh), 10),
++				"retry="+strconv.FormatInt(int64(h.retry), 10),
++				"expires="+h.expires.Format(time.RFC3339Nano),
++			)
++		}
++
++		if until, ok := r.snoozed[name]; ok {
++			fields = append(fields, "snooze="+until.Format(time.RFC3339Nano))
++		}
++
++		b.WriteString(saveRecord(name, fields...))
++	}
++
++	for _, res := range r.BarredResolvers() {
++		b.WriteString(saveRecord("_bar."+saveMeta, saveBarTag, "resolver="+res, "by="+r.barred[res]))
++	}
++
++	b.WriteString(saveRecord("_end."+saveMeta, saveEndTag, "hosts="+strconv.Itoa(len(r.hosts))))
++
++	return b.Bytes(), nil
++}
++
++// loadHost restores one host from the fields of its record.
++func (r *Renewer) loadHost(owner string, kv map[string]string) (err error) {
++	bad := func(what string) error {
++		return fmt.Errorf("%w: host %s: %s", ErrRenewerSave, owner, what)
++	}
++
++	state := -1
++	for i, w := range hostStateWords {
++		if w == kv["state"] {
++			state = i
++		}
++	}
++
++	var counts [3]int
++	for i, key := range []string{"lookups", "misses", "changes"} {
++		n, aErr := strconv.Atoi(kv[key])
++		if aErr != nil || n < 0 {
++			return bad(key)
++		}
++
++		counts[i] = n
++	}
++
++	due, err := time.Parse(time.RFC3339Nano, kv["due"])
++	if state < 0 || err != nil {
++		return bad("state or due time")
++	}
++
++	if err = r.Track(owner, kv["resolver"], due); err != nil {
++		return bad(err.Error())
++	}
++
++	h := r.hosts[dns.CanonicalName(owner)]
++	h.state = HostState(state)
++	h.lookups, h.misses, h.changes = counts[0], counts[1], counts[2]
++	if codes := kv["rcodes"]; codes != "" {
++		h.rcodes = strings.Split(codes, ",")
++	}
++
++	if list, ok := kv["addrs"]; ok {
++		if err = r.loadAnswer(h, list, kv); err != nil {
++			return bad(err.Error())
++		}
++	}
++
++	if s, ok := kv["snooze"]; ok {
++		until, pErr := time.Parse(time.RFC3339Nano, s)
++		if pErr != nil {
++			return bad("snooze")
++		}
++
++		r.snoozed[h.name] = until
++	}
++
++	return nil
++}
++
++// joinAddrs writes addrs separated by sep.
++func joinAddrs(addrs []netip.Addr, sep string) (s string) {
++	strs := make([]string, 0, len(addrs))
++	for _, a := range addrs {
++		strs = append(strs, a.String())
++	}
++
++	return strings.Join(strs, sep)
++}
++
++// Record kinds of a save and the owner name of the records that belong to no
++// host.
++const (
++	saveHostTag = "renewer-host/1"
++	saveBarTag  = "renewer-bar/1"
++	saveEndTag  = "renewer-end/1"
++	saveMeta    = "renewer.invalid."
++)
++
++// loadAnswer restores the addresses and timers of an answered host.
++func (r *Renewer) loadAnswer(h *renewedHost, list string, kv map[string]string) (err error) {
++	var parsed []netip.Addr
++	for _, s := range strings.Split(list, ",") {
++		a, pErr := netip.ParseAddr(s)
++		if pErr != nil {
++			return fmt.Errorf("address %q", s)
++		}
++
++		parsed = append(parsed, a)
++	}
++
++	refresh, err1 := strconv.ParseInt(kv["refresh"], 10, 64)
++	retry, err2 := strconv.ParseInt(kv["retry"], 10, 64)
++	expires, err3 := time.Parse(time.RFC3339Nano, kv["expires"])
++	if err1 != nil || err2 != nil || err3 != nil || len(parsed) == 0 {
++		return fmt.Errorf("answer fields")
++	}
++
++	h.addrs, h.answered, h.expires = addrSet(parsed), true, expires
++
++	// The intervals are clamped again by the policy now in force.
++	h.refresh = clampDur(time.Duration(refresh), r.policy.MinRefresh, r.policy.MaxRefresh)
++	h.retry = clampDur(time.Duration(retry), r.policy.MinRetry, r.policy.MaxRetry)
++
++	return nil
++}
+diff --git a/upstream/renewer_view.go b/upstream/renewer_view.go
+new file mode 100755
+index 0000000..5641c67
+--- /dev/null
++++ b/upstream/renewer_view.go
+@@ -0,0 +1,334 @@
++package upstream
++
++import (
++	"fmt"
++	"net/netip"
++	"slices"
++	"strings"
++	"time"
++)
++
++// Rcodes reports the answer codes of the host's latest lookups, oldest first:
++// [dns.RcodeToString] names, "NOREPLY" for no answer, "RCODE<n>" for unnamed
++// codes.
++func (r *Renewer) Rcodes(host string) (words []string, ok bool) {
++	if h, found := r.lookup(host); found {
++		return slices.Clone(h.rcodes), true
++	}
++
++	return nil, false
++}
++
++// Census counts the renewer's hosts.
++func (r *Renewer) Census() (c HostCensus) {
++	c.Hosts = len(r.hosts)
++	slot := map[HostState]*int{
++		HostUnresolved: &c.Unresolved,
++		HostResolving:  &c.Resolving,
++		HostResolved:   &c.Resolved,
++		HostRetrying:   &c.Retrying,
++		HostStale:      &c.Stale,
++		HostRemoved:    &c.Removed,
++	}
++
++	for _, h := range r.hosts {
++		*slot[h.state]++
++		c.Misses += h.misses
++		c.Changes += h.changes
++	}
++
++	return c
++}
++
++// ResolverLoad is the renewer's view of one bootstrap resolver.
++type ResolverLoad struct {
++	Resolver                string
++	Hosts, Resolving, Stale int
++	Barred                  bool
++}
++
++// HostStateOf reports where a host stands; false when it is not tracked.
++func (r *Renewer) HostStateOf(host string) (s HostState, ok bool) {
++	if h, found := r.lookup(host); found {
++		return h.state, true
++	}
++
++	return 0, false
++}
++
++// Row writes one host as
++//
++//	<host> via <resolver> <state> addrs=<addrs|-> lookups=<n>/<allowed> misses=<n> due=<due>
++//
++// with the addresses comma-separated in order and the due time in RFC 3339 and
++// UTC; "" for an untracked host.
++func (r *Renewer) Row(host string) (row string) {
++	h, ok := r.lookup(host)
++	if !ok {
++		return ""
++	}
++
++	addrs := "-"
++	if h.answered {
++		addrs = joinAddrs(h.addrs, ",")
++	}
++
++	return fmt.Sprintf(
++		"%s via %s %s addrs=%s lookups=%d/%d misses=%d due=%s",
++		h.name, h.resolver, h.state, addrs, h.lookups, r.policy.Attempts, h.misses,
++		h.due.UTC().Format(time.RFC3339),
++	)
++}
++
++// Lookups reports the lookups of the host's current round.
++func (r *Renewer) Lookups(host string) (n int, ok bool) {
++	if h, found := r.lookup(host); found {
++		return h.lookups, true
++	}
++
++	return 0, false
++}
++
++// BarredBy names the host whose stale round first barred a resolver.
++func (r *Renewer) BarredBy(resolver string) (host string, ok bool) {
++	host, ok = r.barred[resolver]
++
++	return host, ok
++}
++
++// Resolvers returns a ResolverLoad for every resolver that serves a host that is
++// not removed, or that is barred, sorted by resolver.
++func (r *Renewer) Resolvers() (loads []ResolverLoad) {
++	byRes := map[string]*ResolverLoad{}
++	get := func(res string) *ResolverLoad {
++		if byRes[res] == nil {
++			byRes[res] = &ResolverLoad{Resolver: res, Barred: r.Barred(res)}
++		}
++
++		return byRes[res]
++	}
++
++	for _, h := range r.hosts {
++		if h.state == HostRemoved {
++			continue
++		}
++
++		l := get(h.resolver)
++		l.Hosts++
++		switch h.state {
++		case HostResolving:
++			l.Resolving++
++		case HostStale:
++			l.Stale++
++		}
++	}
++
++	for res := range r.barred {
++		get(res)
++	}
++
++	loads = make([]ResolverLoad, 0, len(byRes))
++	for _, l := range byRes {
++		loads = append(loads, *l)
++	}
++	slices.SortFunc(loads, func(a, b ResolverLoad) int { return strings.Compare(a.Resolver, b.Resolver) })
++
++	return loads
++}
++
++// DueAt reports when the host is, or last was, due.
++func (r *Renewer) DueAt(host string) (at time.Time, ok bool) {
++	if h, found := r.lookup(host); found {
++		return h.due, true
++	}
++
++	return time.Time{}, false
++}
++
++// ResolverOf reports the bootstrap resolver a host is looked up through.
++func (r *Renewer) ResolverOf(host string) (resolver string, ok bool) {
++	if h, found := r.lookup(host); found {
++		return h.resolver, true
++	}
++
++	return "", false
++}
++
++// LookupsLeft reports how many more lookups the policy allows the host in this
++// round, never below zero.
++func (r *Renewer) LookupsLeft(host string) (n int, ok bool) {
++	if h, found := r.lookup(host); found {
++		return max(r.policy.Attempts-h.lookups, 0), true
++	}
++
++	return 0, false
++}
++
++// HostsIn lists the hosts in one state, sorted.
++func (r *Renewer) HostsIn(s HostState) (names []string) {
++	return slices.DeleteFunc(r.Hosts(), func(n string) bool { return r.hosts[n].state != s })
++}
++
++// AddrsOf reports the addresses of the host's latest answer, sorted; false as
++// well before the first answer.
++func (r *Renewer) AddrsOf(host string) (addrs []netip.Addr, ok bool) {
++	if h, found := r.lookup(host); found && h.answered {
++		return slices.Clone(h.addrs), true
++	}
++
++	return nil, false
++}
++
++// Misses reports the host's failed lookups over its life.
++func (r *Renewer) Misses(host string) (n int, ok bool) {
++	if h, found := r.lookup(host); found {
++		return h.misses, true
++	}
++
++	return 0, false
++}
++
++// Report writes Row for every host in name order, each followed by a newline.
++func (r *Renewer) Report() (s string) {
++	var b strings.Builder
++	for _, name := range r.Hosts() {
++		b.WriteString(r.Row(name))
++		b.WriteByte('\n')
++	}
++
++	return b.String()
++}
++
++// HostCensus counts hosts by state, with lifetime misses and changes.
++type HostCensus struct {
++	Hosts                                                     int
++	Unresolved, Resolving, Resolved, Retrying, Stale, Removed int
++	Misses, Changes                                           int
++}
++
++// Changes reports how many times the host's address set has changed, the
++// first answer included.
++func (r *Renewer) Changes(host string) (n int, ok bool) {
++	if h, found := r.lookup(host); found {
++		return h.changes, true
++	}
++
++	return 0, false
++}
++
++// Policy returns the policy the renewer works from.
++func (r *Renewer) Policy() (p RenewPolicy) { return r.policy }
++
++// Lapsed lists, sorted and never nil, the hosts that are not removed and whose
++// addresses have stopped being usable by now: the upstream must not dial them.
++func (r *Renewer) Lapsed(now time.Time) (names []string) {
++	return slices.DeleteFunc(r.Hosts(), func(n string) bool {
++		h := r.hosts[n]
++
++		return h.state == HostRemoved || !h.answered || h.expires.After(now)
++	})
++}
++
++// String implements the [fmt.Stringer] interface for HostCensus.
++func (c HostCensus) String() (s string) {
++	return fmt.Sprintf(
++		"hosts=%d unresolved=%d resolving=%d resolved=%d retrying=%d stale=%d removed=%d misses=%d changes=%d",
++		c.Hosts, c.Unresolved, c.Resolving, c.Resolved, c.Retrying, c.Stale, c.Removed, c.Misses, c.Changes,
++	)
++}
++
++// NextStart reports the first moment a host whose resolver is not barred could
++// be started: over unresolved, resolved and retrying hosts, the later of the due
++// time and the end of the deferral.  False when there is none.
++func (r *Renewer) NextStart() (at time.Time, ok bool) {
++	for _, h := range r.hosts {
++		if !waiting(h) || r.Barred(h.resolver) {
++			continue
++		}
++
++		when := h.due
++		if until, snoozed := r.snoozed[h.name]; snoozed && until.After(when) {
++			when = until
++		}
++
++		if !ok || when.Before(at) {
++			at, ok = when, true
++		}
++	}
++
++	return at, ok
++}
++
++// Barred reports whether a resolver is barred.
++func (r *Renewer) Barred(resolver string) (ok bool) {
++	_, ok = r.barred[resolver]
++
++	return ok
++}
++
++// Hosts lists every tracked host, removed ones included, sorted.
++func (r *Renewer) Hosts() (names []string) {
++	names = make([]string, 0, len(r.hosts))
++	for name := range r.hosts {
++		names = append(names, name)
++	}
++	slices.Sort(names)
++
++	return names
++}
++
++// Usable counts the resolved hosts.
++func (c HostCensus) Usable() (n int) { return c.Resolved }
++
++// HostsOn lists the hosts looked up through resolver that are not removed,
++// sorted.
++func (r *Renewer) HostsOn(resolver string) (names []string) {
++	return slices.DeleteFunc(r.Hosts(), func(n string) bool {
++		h := r.hosts[n]
++
++		return h.resolver != resolver || h.state == HostRemoved
++	})
++}
++
++// InFlight counts the lookups in flight to a resolver.
++func (r *Renewer) InFlight(resolver string) (n int) {
++	for _, h := range r.hosts {
++		if h.resolver == resolver && h.state == HostResolving {
++			n++
++		}
++	}
++
++	return n
++}
++
++// ExpiresAt reports when the host's addresses stop being usable: the time of
++// the latest answer plus its TTL and the policy's grace.  False before the
++// first answer.
++func (r *Renewer) ExpiresAt(host string) (at time.Time, ok bool) {
++	if h, found := r.lookup(host); found && h.answered {
++		return h.expires, true
++	}
++
++	return time.Time{}, false
++}
++
++// Intervals reports the host's clamped refresh and retry intervals; false
++// before the first answer.
++func (r *Renewer) Intervals(host string) (refresh, retry time.Duration, ok bool) {
++	if h, found := r.lookup(host); found && h.answered {
++		return h.refresh, h.retry, true
++	}
++
++	return 0, 0, false
++}
++
++// BarredResolvers lists the barred resolvers, sorted.
++func (r *Renewer) BarredResolvers() (resolvers []string) {
++	resolvers = make([]string, 0, len(r.barred))
++	for res := range r.barred {
++		resolvers = append(resolvers, res)
++	}
++	slices.Sort(resolvers)
++
++	return resolvers
++}
+diff --git a/upstream/resolver.go b/upstream/resolver.go
+old mode 100644
+new mode 100755
+index d084d10..4f64a32
+--- a/upstream/resolver.go
++++ b/upstream/resolver.go
+@@ -229,24 +229,36 @@ func (r *UpstreamResolver) request(
+ 		return res, err
+ 	}
+ 
+-	res = &ipResult{
+-		expire: time.Now(),
+-		addrs:  make([]netip.Addr, 0, len(resp.Answer)),
++	addrs, ttl := AnswerAddrs(resp)
++	if len(addrs) == 0 {
++		// Keep the empty result for as long as possible, as before.
++		addrs, ttl = make([]netip.Addr, 0, len(resp.Answer)), time.Duration(math.MaxUint32)*time.Second
+ 	}
+-	var minTTL uint32 = math.MaxUint32
+ 
++	return &ipResult{expire: time.Now().Add(ttl), addrs: addrs}, nil
++}
++
++// AnswerAddrs returns every valid IP address from the A and AAAA records of the
++// answer section of resp, in the order of the records, and the smallest TTL
++// among those records.  It returns nil and zero when there is no such record.
++// resp must not be nil.
++func AnswerAddrs(resp *dns.Msg) (addrs []netip.Addr, ttl time.Duration) {
++	var minTTL uint32 = math.MaxUint32
+ 	for _, rr := range resp.Answer {
+ 		ip := proxyutil.IPFromRR(rr)
+ 		if !ip.IsValid() {
+ 			continue
+ 		}
+ 
+-		res.addrs = append(res.addrs, ip)
++		addrs = append(addrs, ip)
+ 		minTTL = min(minTTL, rr.Header().Ttl)
+ 	}
+-	res.expire = res.expire.Add(time.Duration(minTTL) * time.Second)
+ 
+-	return res, nil
++	if len(addrs) == 0 {
++		return nil, 0
++	}
++
++	return addrs, time.Duration(minTTL) * time.Second
+ }
+ 
+ // resolveAsync performs a single DNS lookup and sends the result to ch.  It's
+diff --git a/upstream/upstream.go b/upstream/upstream.go
+old mode 100644
+new mode 100755
+index a473058..2dc82c2
+--- a/upstream/upstream.go
++++ b/upstream/upstream.go
+@@ -194,7 +194,18 @@ func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+ 		opts.Logger = slog.Default()
+ 	}
+ 
+-	var uu *url.URL
++	uu, err := parseAddress(addr)
++	if err != nil {
++		// Don't wrap the error, because it's informative enough as is.
++		return nil, err
++	}
++
++	return urlToUpstream(uu, opts)
++}
++
++// parseAddress converts addr, in any of the forms [AddressToUpstream] accepts,
++// to a validated URL.  An address without a scheme is plain DNS over UDP.
++func parseAddress(addr string) (uu *url.URL, err error) {
+ 	if strings.Contains(addr, "://") {
+ 		uu, err = url.Parse(addr)
+ 		if err != nil {
+@@ -209,11 +220,38 @@ func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
+ 
+ 	err = validateUpstreamURL(uu)
+ 	if err != nil {
+-		// Don't wrap the error, because it's informative enough as is.
+ 		return nil, err
+ 	}
+ 
+-	return urlToUpstream(uu, opts)
++	return uu, nil
++}
++
++// BootstrapHost returns the hostname that the upstream at addr has to resolve
++// through its bootstrap before it can dial, in the lower-case FQDN form.  ok is
++// false when addr carries an IP address or is a DNS stamp, which never need
++// bootstrapping.  addr is accepted in the same forms as by [AddressToUpstream],
++// and an address that function would reject is an error here too.
++func BootstrapHost(addr string) (host string, ok bool, err error) {
++	uu, err := parseAddress(addr)
++	if err != nil {
++		return "", false, err
++	}
++
++	switch uu.Scheme {
++	case "sdns":
++		return "", false, nil
++	case "udp", "tcp", "quic", "tls", "h3", "https":
++		// Go on.
++	default:
++		return "", false, fmt.Errorf("unsupported url scheme: %s", uu.Scheme)
++	}
++
++	h := uu.Hostname()
++	if _, pErr := netip.ParseAddr(h); pErr == nil {
++		return "", false, nil
++	}
++
++	return dns.CanonicalName(h), true, nil
+ }
+ 
+ // validateUpstreamURL returns an error if the upstream URL is not valid.

@@ -1,0 +1,1008 @@
+diff --git a/src/common/metrics/src/alerts.rs b/src/common/metrics/src/alerts.rs
+new file mode 100644
+index 0000000..238c5f1
+--- /dev/null
++++ b/src/common/metrics/src/alerts.rs
+@@ -0,0 +1,973 @@
++// Copyright 2025 RisingWave Labs
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! A book of the alerts a node raises from its metrics.
++//!
++//! A receiver the operator lists has an alert raised to it under a fingerprint, for a check, at a
++//! severity, and the alert stays firing only through the receiver's horizon, counted in slots,
++//! after it was raised; a sweep lapses what has run past it. Each receiver holds only so many alerts
++//! at once and sends only so many notifications between resets, and the book as a whole holds only
++//! so many. A receiver can be silenced. An alert can be rerouted, and a reroute that leaves no
++//! severity resolves it. The book reads no clock: instants are given to it. It can be written down
++//! and picked back up against terms that need not be the ones it was written under.
++
++use std::collections::{BTreeMap, HashMap};
++use std::fmt::Display;
++
++/// The value of the label called `name` among `labels` (name, value pairs, in order): the first one
++/// with that name, or none.
++pub fn label_value<'a>(
++    labels: impl IntoIterator<Item = (&'a str, &'a str)>,
++    name: &str,
++) -> Option<&'a str> {
++    labels
++        .into_iter()
++        .find(|(label, _)| *label == name)
++        .map(|(_, value)| value)
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Severity {
++    Critical,
++    Warning,
++    None,
++}
++
++impl Severity {
++    const ALL: [Severity; 3] = [Severity::Critical, Severity::Warning, Severity::None];
++
++    pub const fn as_str(&self) -> &'static str {
++        match self {
++            Severity::Critical => "critical",
++            Severity::Warning => "warning",
++            Severity::None => "none",
++        }
++    }
++
++    fn from_name(value: &str) -> Option<Severity> {
++        Severity::ALL
++            .into_iter()
++            .find(|severity| severity.as_str() == value)
++    }
++}
++
++impl Display for Severity {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(self.as_str())
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum AlertState {
++    Raised,
++    Rerouting,
++    Lapsed,
++    Resolved,
++    Abandoned,
++    Orphaned,
++}
++
++impl AlertState {
++    const ALL: [AlertState; 6] = [
++        AlertState::Raised,
++        AlertState::Rerouting,
++        AlertState::Lapsed,
++        AlertState::Resolved,
++        AlertState::Abandoned,
++        AlertState::Orphaned,
++    ];
++
++    pub const fn is_raised(&self) -> bool {
++        matches!(self, AlertState::Raised)
++    }
++
++    pub const fn is_rerouting(&self) -> bool {
++        matches!(self, AlertState::Rerouting)
++    }
++
++    pub const fn is_open(&self) -> bool {
++        matches!(self, AlertState::Raised | AlertState::Rerouting)
++    }
++
++    pub const fn is_closed(&self) -> bool {
++        !self.is_open()
++    }
++
++    pub const fn as_str(&self) -> &'static str {
++        match self {
++            AlertState::Raised => "raised",
++            AlertState::Rerouting => "rerouting",
++            AlertState::Lapsed => "lapsed",
++            AlertState::Resolved => "resolved",
++            AlertState::Abandoned => "abandoned",
++            AlertState::Orphaned => "orphaned",
++        }
++    }
++
++    fn from_name(value: &str) -> Option<AlertState> {
++        AlertState::ALL
++            .into_iter()
++            .find(|state| state.as_str() == value)
++    }
++}
++
++impl Display for AlertState {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(self.as_str())
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Receiver {
++    horizon: u32,
++    notifications: u32,
++    cap: u32,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct AlertTerms {
++    slot_secs: u64,
++    capacity: u32,
++    receivers: Vec<(Box<str>, Receiver)>,
++}
++
++impl AlertTerms {
++    pub fn new(slot_secs: u64, capacity: u32) -> AlertTerms {
++        AlertTerms {
++            slot_secs,
++            capacity,
++            receivers: Vec::new(),
++        }
++    }
++
++    pub fn receiver(
++        mut self,
++        name: &str,
++        horizon: u32,
++        notifications: u32,
++        cap: u32,
++    ) -> AlertTerms {
++        self.receivers.push((
++            name.into(),
++            Receiver {
++                horizon,
++                notifications,
++                cap,
++            },
++        ));
++        self
++    }
++
++    pub fn slot_secs(&self) -> u64 {
++        self.slot_secs
++    }
++
++    pub fn capacity(&self) -> u32 {
++        self.capacity
++    }
++
++    pub fn receivers(&self) -> Vec<String> {
++        self.receivers
++            .iter()
++            .map(|(name, _)| name.to_string())
++            .collect()
++    }
++
++    pub fn horizon_of(&self, receiver: &str) -> Option<u32> {
++        self.get(receiver).map(|receiver| receiver.horizon)
++    }
++
++    pub fn notifications_of(&self, receiver: &str) -> Option<u32> {
++        self.get(receiver).map(|receiver| receiver.notifications)
++    }
++
++    pub fn cap_of(&self, receiver: &str) -> Option<u32> {
++        self.get(receiver).map(|receiver| receiver.cap)
++    }
++
++    fn get(&self, receiver: &str) -> Option<&Receiver> {
++        self.receivers
++            .iter()
++            .find(|(name, _)| &**name == receiver)
++            .map(|(_, receiver)| receiver)
++    }
++
++    fn check(&self) -> Result<(), AlertError> {
++        if self.slot_secs == 0 {
++            return Err(AlertError::ZeroSlot);
++        }
++        if self.capacity == 0 {
++            return Err(AlertError::ZeroCapacity);
++        }
++        for (pos, (name, receiver)) in self.receivers.iter().enumerate() {
++            if self.receivers[..pos].iter().any(|(seen, _)| seen == name) {
++                return Err(AlertError::ReceiverTwice(name.to_string()));
++            }
++            if receiver.notifications == 0 {
++                return Err(AlertError::ZeroNotifications(name.to_string()));
++            }
++            if receiver.cap == 0 {
++                return Err(AlertError::ZeroCap(name.to_string()));
++            }
++        }
++        Ok(())
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Alert {
++    fingerprint: Box<str>,
++    receiver: Box<str>,
++    check: Box<str>,
++    severity: Severity,
++    state: AlertState,
++    since: u64,
++}
++
++impl Alert {
++    pub fn fingerprint(&self) -> &str {
++        &self.fingerprint
++    }
++
++    pub fn receiver(&self) -> &str {
++        &self.receiver
++    }
++
++    pub fn check(&self) -> &str {
++        &self.check
++    }
++
++    pub fn severity(&self) -> Severity {
++        self.severity
++    }
++
++    pub fn state(&self) -> AlertState {
++        self.state
++    }
++
++    pub fn since(&self) -> u64 {
++        self.since
++    }
++
++    pub fn is_open(&self) -> bool {
++        self.state.is_open()
++    }
++
++    pub fn is_closed(&self) -> bool {
++        self.state.is_closed()
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct Tally {
++    alerts: u32,
++    raised: u32,
++    rerouting: u32,
++    lapsed: u32,
++    resolved: u32,
++    abandoned: u32,
++    orphaned: u32,
++    critical: u32,
++}
++
++impl Tally {
++    pub fn alerts(&self) -> u32 {
++        self.alerts
++    }
++
++    pub fn raised(&self) -> u32 {
++        self.raised
++    }
++
++    pub fn rerouting(&self) -> u32 {
++        self.rerouting
++    }
++
++    pub fn lapsed(&self) -> u32 {
++        self.lapsed
++    }
++
++    pub fn resolved(&self) -> u32 {
++        self.resolved
++    }
++
++    pub fn abandoned(&self) -> u32 {
++        self.abandoned
++    }
++
++    pub fn orphaned(&self) -> u32 {
++        self.orphaned
++    }
++
++    pub fn critical(&self) -> u32 {
++        self.critical
++    }
++
++    pub fn open(&self) -> u32 {
++        self.raised + self.rerouting
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.alerts == 0
++    }
++
++    fn count(&mut self, alert: &Alert) {
++        self.alerts += 1;
++        let slot = match alert.state {
++            AlertState::Raised => &mut self.raised,
++            AlertState::Rerouting => &mut self.rerouting,
++            AlertState::Lapsed => &mut self.lapsed,
++            AlertState::Resolved => &mut self.resolved,
++            AlertState::Abandoned => &mut self.abandoned,
++            AlertState::Orphaned => &mut self.orphaned,
++        };
++        *slot += 1;
++        if alert.state.is_open() && alert.severity == Severity::Critical {
++            self.critical += 1;
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ReceiverTally {
++    receiver: Box<str>,
++    tally: Tally,
++}
++
++impl ReceiverTally {
++    pub fn receiver(&self) -> &str {
++        &self.receiver
++    }
++
++    pub fn tally(&self) -> Tally {
++        self.tally
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum AlertError {
++    ZeroSlot,
++    ZeroCapacity,
++    ReceiverTwice(String),
++    ZeroNotifications(String),
++    ZeroCap(String),
++    UnknownReceiver(String),
++    ReceiverSilenced(String),
++    AlreadyRaised(String),
++    BeforeMark { slot: u64, mark: u64 },
++    NothingToRaise(String),
++    Full,
++    ReceiverFull(String),
++    NoNotifications(String),
++    NoSuchAlert(String),
++    NotRaised(String),
++    NotRerouting(String),
++    NotOpen(String),
++    Unreadable,
++}
++
++impl Display for AlertError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            AlertError::ZeroSlot => f.write_str("a slot must have a length"),
++            AlertError::ZeroCapacity => f.write_str("the book must hold at least one alert"),
++            AlertError::ReceiverTwice(name) => write!(f, "receiver {name} is on the terms twice"),
++            AlertError::ZeroNotifications(name) => write!(f, "receiver {name} may raise nothing"),
++            AlertError::ZeroCap(name) => write!(f, "receiver {name} may hold nothing at once"),
++            AlertError::UnknownReceiver(name) => write!(f, "receiver {name} is not on the terms"),
++            AlertError::ReceiverSilenced(name) => write!(f, "receiver {name} is silenced"),
++            AlertError::AlreadyRaised(fingerprint) => {
++                write!(f, "{fingerprint} already has a alert firing")
++            }
++            AlertError::BeforeMark { slot, mark } => {
++                write!(f, "slot {slot} is earlier than the mark, slot {mark}")
++            }
++            AlertError::NothingToRaise(fingerprint) => {
++                write!(f, "a alert for {fingerprint} would allow nothing")
++            }
++            AlertError::Full => f.write_str("the book is full"),
++            AlertError::ReceiverFull(name) => {
++                write!(f, "receiver {name} holds as many alerts as it may")
++            }
++            AlertError::NoNotifications(name) => {
++                write!(f, "receiver {name} has no notifications left")
++            }
++            AlertError::NoSuchAlert(fingerprint) => write!(f, "no alert for {fingerprint}"),
++            AlertError::NotRaised(fingerprint) => {
++                write!(f, "the alert for {fingerprint} is not raised")
++            }
++            AlertError::NotRerouting(fingerprint) => {
++                write!(f, "the alert for {fingerprint} is not being rerouted")
++            }
++            AlertError::NotOpen(fingerprint) => {
++                write!(f, "the alert for {fingerprint} is not firing")
++            }
++            AlertError::Unreadable => f.write_str("the record cannot be read"),
++        }
++    }
++}
++
++impl std::error::Error for AlertError {}
++
++/// What the book knows of a receiver beyond its terms. Kept only while it differs from a receiver the
++/// book has never touched.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++struct Standing {
++    /// Notifications used since the receiver was last reset.
++    sent: u32,
++    /// The slot the receiver was last reset in.
++    last_reset: Option<u64>,
++    silenced: bool,
++}
++
++impl Standing {
++    fn is_untouched(&self) -> bool {
++        *self == Standing::default()
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct AlertBook {
++    terms: AlertTerms,
++    mark: u64,
++    alerts: Vec<Alert>,
++    index: HashMap<Box<str>, usize>,
++    // The standing of every receiver the book has touched, on the terms or not.
++    standing: BTreeMap<Box<str>, Standing>,
++}
++
++impl AlertBook {
++    pub fn open(terms: AlertTerms) -> Result<AlertBook, AlertError> {
++        terms.check()?;
++        Ok(AlertBook {
++            terms,
++            mark: 0,
++            alerts: Vec::new(),
++            index: HashMap::new(),
++            standing: BTreeMap::new(),
++        })
++    }
++
++    pub fn terms(&self) -> &AlertTerms {
++        &self.terms
++    }
++
++    pub fn mark(&self) -> u64 {
++        self.mark
++    }
++
++    fn slot_of(&self, at: u64) -> Result<u64, AlertError> {
++        let slot = at / self.terms.slot_secs;
++        if slot < self.mark {
++            Err(AlertError::BeforeMark {
++                slot,
++                mark: self.mark,
++            })
++        } else {
++            Ok(slot)
++        }
++    }
++
++    fn get(&self, fingerprint: &str) -> Option<&Alert> {
++        self.index.get(fingerprint).map(|&pos| &self.alerts[pos])
++    }
++
++    fn pos_of(&self, fingerprint: &str) -> Result<usize, AlertError> {
++        self.index
++            .get(fingerprint)
++            .copied()
++            .ok_or_else(|| AlertError::NoSuchAlert(fingerprint.to_string()))
++    }
++
++    fn standing_of(&self, receiver: &str) -> Standing {
++        self.standing.get(receiver).copied().unwrap_or_default()
++    }
++
++    fn sent_of(&self, receiver: &str) -> u32 {
++        self.standing_of(receiver).sent
++    }
++
++    fn set_standing(&mut self, receiver: &str, standing: Standing) {
++        if standing.is_untouched() {
++            self.standing.remove(receiver);
++        } else {
++            self.standing.insert(receiver.into(), standing);
++        }
++    }
++
++    fn use_notification(&mut self, receiver: &str) {
++        let mut standing = self.standing_of(receiver);
++        standing.sent += 1;
++        self.set_standing(receiver, standing);
++    }
++
++    fn known_receiver(&self, receiver: &str) -> Result<(), AlertError> {
++        match self.terms.get(receiver) {
++            Some(_) => Ok(()),
++            None => Err(AlertError::UnknownReceiver(receiver.to_string())),
++        }
++    }
++
++    fn open_in(&self, receiver: &str) -> u32 {
++        self.alerts
++            .iter()
++            .filter(|alert| &*alert.receiver == receiver && alert.state.is_open())
++            .count() as u32
++    }
++
++    pub fn open_count(&self) -> u32 {
++        self.alerts
++            .iter()
++            .filter(|alert| alert.state.is_open())
++            .count() as u32
++    }
++
++    pub fn raise(
++        &mut self,
++        fingerprint: &str,
++        receiver: &str,
++        check: &str,
++        severity: Severity,
++        at: u64,
++    ) -> Result<(), AlertError> {
++        let terms = *self
++            .terms
++            .get(receiver)
++            .ok_or_else(|| AlertError::UnknownReceiver(receiver.to_string()))?;
++        if self.standing_of(receiver).silenced {
++            return Err(AlertError::ReceiverSilenced(receiver.to_string()));
++        }
++        if self
++            .get(fingerprint)
++            .is_some_and(|alert| alert.state.is_open())
++        {
++            return Err(AlertError::AlreadyRaised(fingerprint.to_string()));
++        }
++        let slot = self.slot_of(at)?;
++        if severity == Severity::None {
++            return Err(AlertError::NothingToRaise(fingerprint.to_string()));
++        }
++        if self.open_count() >= self.terms.capacity {
++            return Err(AlertError::Full);
++        }
++        if self.open_in(receiver) >= terms.cap {
++            return Err(AlertError::ReceiverFull(receiver.to_string()));
++        }
++        if self.sent_of(receiver) >= terms.notifications {
++            return Err(AlertError::NoNotifications(receiver.to_string()));
++        }
++
++        // A closed alert for the same fingerprint is replaced, and the new one goes last.
++        if let Some(pos) = self.index.remove(fingerprint) {
++            self.alerts.remove(pos);
++            for (pos, alert) in self.alerts.iter().enumerate().skip(pos) {
++                self.index.insert(alert.fingerprint.clone(), pos);
++            }
++        }
++        self.index.insert(fingerprint.into(), self.alerts.len());
++        self.alerts.push(Alert {
++            fingerprint: fingerprint.into(),
++            receiver: receiver.into(),
++            check: check.into(),
++            severity,
++            state: AlertState::Raised,
++            since: slot,
++        });
++        self.use_notification(receiver);
++        Ok(())
++    }
++
++    pub fn begin_reroute(&mut self, fingerprint: &str) -> Result<(), AlertError> {
++        let pos = self.pos_of(fingerprint)?;
++        if !self.alerts[pos].state.is_raised() {
++            return Err(AlertError::NotRaised(fingerprint.to_string()));
++        }
++        self.alerts[pos].state = AlertState::Rerouting;
++        Ok(())
++    }
++
++    pub fn rerouted(
++        &mut self,
++        fingerprint: &str,
++        check: &str,
++        severity: Severity,
++        at: u64,
++    ) -> Result<(), AlertError> {
++        let pos = self.pos_of(fingerprint)?;
++        if !self.alerts[pos].state.is_rerouting() {
++            return Err(AlertError::NotRerouting(fingerprint.to_string()));
++        }
++        let slot = self.slot_of(at)?;
++        let receiver = self.alerts[pos].receiver.clone();
++        let notifications = self
++            .terms
++            .get(&receiver)
++            .map_or(0, |receiver| receiver.notifications);
++        if self.sent_of(&receiver) >= notifications {
++            return Err(AlertError::NoNotifications(receiver.to_string()));
++        }
++        self.use_notification(&receiver);
++        let alert = &mut self.alerts[pos];
++        if severity == Severity::None {
++            alert.state = AlertState::Resolved;
++        } else {
++            alert.check = check.into();
++            alert.severity = severity;
++            alert.since = slot;
++            alert.state = AlertState::Raised;
++        }
++        Ok(())
++    }
++
++    pub fn resolve(&mut self, fingerprint: &str) -> Result<(), AlertError> {
++        let pos = self.pos_of(fingerprint)?;
++        if !self.alerts[pos].state.is_open() {
++            return Err(AlertError::NotOpen(fingerprint.to_string()));
++        }
++        self.alerts[pos].state = AlertState::Resolved;
++        Ok(())
++    }
++
++    pub fn reset(&mut self, receiver: &str, at: u64) -> Result<(), AlertError> {
++        self.known_receiver(receiver)?;
++        let slot = self.slot_of(at)?;
++        let standing = Standing {
++            sent: 0,
++            last_reset: Some(slot),
++            ..self.standing_of(receiver)
++        };
++        self.set_standing(receiver, standing);
++        Ok(())
++    }
++
++    pub fn unsilence(&mut self, receiver: &str) -> Result<(), AlertError> {
++        self.set_silenced(receiver, false)
++    }
++
++    pub fn silence(&mut self, receiver: &str) -> Result<(), AlertError> {
++        self.set_silenced(receiver, true)
++    }
++
++    fn set_silenced(&mut self, receiver: &str, silenced: bool) -> Result<(), AlertError> {
++        self.known_receiver(receiver)?;
++        let standing = Standing {
++            silenced,
++            ..self.standing_of(receiver)
++        };
++        self.set_standing(receiver, standing);
++        Ok(())
++    }
++
++    pub fn sweep(&mut self, at: u64) -> Result<Vec<String>, AlertError> {
++        self.mark = self.slot_of(at)?;
++        Ok(self.lapse_stale())
++    }
++
++    /// Lapses every raised alert the mark has moved past.
++    fn lapse_stale(&mut self) -> Vec<String> {
++        let mut lapsed = Vec::new();
++        for alert in &mut self.alerts {
++            if !alert.state.is_raised() {
++                continue;
++            }
++            if let Some(receiver) = self.terms.get(&alert.receiver)
++                && alert.since.saturating_add(receiver.horizon as u64) < self.mark
++            {
++                alert.state = AlertState::Lapsed;
++                lapsed.push(alert.fingerprint.to_string());
++            }
++        }
++        lapsed
++    }
++
++    pub fn alert_of(&self, fingerprint: &str) -> Option<Alert> {
++        self.get(fingerprint).cloned()
++    }
++
++    pub fn state(&self, fingerprint: &str) -> Option<AlertState> {
++        self.get(fingerprint).map(|alert| alert.state)
++    }
++
++    /// What is in effect for `fingerprint` now: the check and severity of its alert, while the alert is open.
++    pub fn firing_as(&self, fingerprint: &str) -> Option<(String, Severity)> {
++        self.get(fingerprint)
++            .filter(|alert| alert.state.is_open())
++            .map(|alert| (alert.check.to_string(), alert.severity))
++    }
++
++    pub fn fresh_through(&self, fingerprint: &str) -> Option<u64> {
++        self.get(fingerprint)
++            .map(|alert| self.fresh_through_of(alert))
++    }
++
++    fn fresh_through_of(&self, alert: &Alert) -> u64 {
++        match self.terms.get(&alert.receiver) {
++            Some(receiver) => alert.since.saturating_add(receiver.horizon as u64),
++            None => alert.since,
++        }
++    }
++
++    pub fn fingerprints(&self) -> Vec<String> {
++        self.alerts
++            .iter()
++            .map(|alert| alert.fingerprint.to_string())
++            .collect()
++    }
++
++    pub fn raised(&self, receiver: &str) -> Vec<String> {
++        self.alerts
++            .iter()
++            .filter(|alert| &*alert.receiver == receiver && alert.state.is_raised())
++            .map(|alert| alert.fingerprint.to_string())
++            .collect()
++    }
++
++    pub fn rerouting(&self) -> Vec<String> {
++        self.alerts
++            .iter()
++            .filter(|alert| alert.state.is_rerouting())
++            .map(|alert| alert.fingerprint.to_string())
++            .collect()
++    }
++
++    pub fn critical(&self) -> Vec<String> {
++        self.alerts
++            .iter()
++            .filter(|alert| alert.state.is_open() && alert.severity == Severity::Critical)
++            .map(|alert| alert.fingerprint.to_string())
++            .collect()
++    }
++
++    pub fn next_lapse(&self, receiver: &str) -> Option<(String, u64)> {
++        self.terms.get(receiver)?;
++        self.alerts
++            .iter()
++            .filter(|alert| &*alert.receiver == receiver && alert.state.is_raised())
++            .map(|alert| (alert.fingerprint.to_string(), self.fresh_through_of(alert)))
++            .min_by_key(|(_, through)| *through)
++    }
++
++    pub fn lapsing_by(&self, slot: u64) -> Vec<String> {
++        self.alerts
++            .iter()
++            .filter(|alert| {
++                alert.state.is_raised()
++                    && self.terms.get(&alert.receiver).is_some()
++                    && self.fresh_through_of(alert) <= slot
++            })
++            .map(|alert| alert.fingerprint.to_string())
++            .collect()
++    }
++
++    pub fn open_of(&self, receiver: &str) -> Option<u32> {
++        self.terms.get(receiver).map(|_| self.open_in(receiver))
++    }
++
++    pub fn is_silenced(&self, receiver: &str) -> Option<bool> {
++        self.terms
++            .get(receiver)
++            .map(|_| self.standing_of(receiver).silenced)
++    }
++
++    pub fn last_reset(&self, receiver: &str) -> Option<u64> {
++        self.terms.get(receiver)?;
++        self.standing_of(receiver).last_reset
++    }
++
++    pub fn notifications_left(&self, receiver: &str) -> Option<u32> {
++        self.terms
++            .get(receiver)
++            .map(|terms| terms.notifications.saturating_sub(self.sent_of(receiver)))
++    }
++
++    pub fn tally_of(&self, receiver: &str) -> Tally {
++        let mut tally = Tally::default();
++        for alert in &self.alerts {
++            if &*alert.receiver == receiver {
++                tally.count(alert);
++            }
++        }
++        tally
++    }
++
++    pub fn tallies(&self) -> Vec<ReceiverTally> {
++        self.terms
++            .receivers
++            .iter()
++            .map(|(receiver, _)| ReceiverTally {
++                receiver: receiver.clone(),
++                tally: self.tally_of(receiver),
++            })
++            .collect()
++    }
++
++    pub fn write(&self) -> Vec<u8> {
++        let mut body = String::new();
++        body.push_str(RECORD_HEADER);
++        body.push('\n');
++        body.push_str(&format!("mark {}\n", self.mark));
++        for alert in &self.alerts {
++            body.push_str(&format!(
++                "alert {} {} {} {} {} {}\n",
++                hex(alert.fingerprint.as_bytes()),
++                hex(alert.receiver.as_bytes()),
++                hex(alert.check.as_bytes()),
++                alert.severity.as_str(),
++                alert.state.as_str(),
++                alert.since
++            ));
++        }
++        for (receiver, standing) in &self.standing {
++            let last_reset = match standing.last_reset {
++                Some(slot) => slot.to_string(),
++                None => "-".to_owned(),
++            };
++            body.push_str(&format!(
++                "receiver {} {} {} {}\n",
++                hex(receiver.as_bytes()),
++                standing.sent,
++                last_reset,
++                u8::from(standing.silenced)
++            ));
++        }
++        let sum = checksum(body.as_bytes());
++        body.push_str(&format!("sum {sum:016x}\n"));
++        body.into_bytes()
++    }
++
++    pub fn read(record: &[u8], terms: &AlertTerms) -> Result<AlertBook, AlertError> {
++        terms.check()?;
++        let mut book = decode(record, terms.clone()).ok_or(AlertError::Unreadable)?;
++
++        // A reroute that was under way went with the process; its outcome is unknown.
++        for alert in &mut book.alerts {
++            if alert.state.is_rerouting() {
++                alert.state = AlertState::Abandoned;
++            }
++        }
++        for alert in &mut book.alerts {
++            if alert.state.is_open() && book.terms.get(&alert.receiver).is_none() {
++                alert.state = AlertState::Orphaned;
++            }
++        }
++        book.lapse_stale();
++        Ok(book)
++    }
++}
++
++const RECORD_HEADER: &str = "risingwave-metric-alerts 1";
++
++/// FNV-1a over the record body: enough to tell a record that was altered from one that was not.
++fn checksum(bytes: &[u8]) -> u64 {
++    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
++        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
++    })
++}
++
++fn hex(bytes: &[u8]) -> String {
++    let mut out = String::with_capacity(bytes.len() * 2 + 1);
++    out.push('x');
++    for byte in bytes {
++        out.push_str(&format!("{byte:02x}"));
++    }
++    out
++}
++
++fn text(value: &str) -> Option<Box<str>> {
++    let digits = value.strip_prefix('x')?;
++    if digits.len() % 2 != 0 {
++        return None;
++    }
++    let bytes = (0..digits.len())
++        .step_by(2)
++        .map(|pos| u8::from_str_radix(digits.get(pos..pos + 2)?, 16).ok())
++        .collect::<Option<Vec<u8>>>()?;
++    String::from_utf8(bytes).ok().map(String::into_boxed_str)
++}
++
++fn decode(record: &[u8], terms: AlertTerms) -> Option<AlertBook> {
++    let text_record = std::str::from_utf8(record).ok()?;
++    let body_end = text_record.strip_suffix('\n')?.rfind('\n')? + 1;
++    let (body, sum_line) = text_record.split_at(body_end);
++    let sum = sum_line.strip_prefix("sum ")?.strip_suffix('\n')?;
++    if sum != format!("{:016x}", checksum(body.as_bytes())) {
++        return None;
++    }
++
++    let mut lines = body.lines();
++    if lines.next()? != RECORD_HEADER {
++        return None;
++    }
++    let mark = lines.next()?.strip_prefix("mark ")?.parse::<u64>().ok()?;
++
++    let mut book = AlertBook {
++        terms,
++        mark,
++        alerts: Vec::new(),
++        index: HashMap::new(),
++        standing: BTreeMap::new(),
++    };
++    for line in lines {
++        let fields = line.split(' ').collect::<Vec<_>>();
++        match fields.as_slice() {
++            [
++                "alert",
++                fingerprint,
++                receiver,
++                check,
++                severity,
++                state,
++                since,
++            ] => {
++                if !book.standing.is_empty() {
++                    return None;
++                }
++                let fingerprint = text(fingerprint)?;
++                if book.index.contains_key(&fingerprint) {
++                    return None;
++                }
++                book.index.insert(fingerprint.clone(), book.alerts.len());
++                book.alerts.push(Alert {
++                    fingerprint,
++                    receiver: text(receiver)?,
++                    check: text(check)?,
++                    severity: Severity::from_name(severity)?,
++                    state: AlertState::from_name(state)?,
++                    since: since.parse().ok()?,
++                });
++            }
++            ["receiver", receiver, sent, last_reset, silenced] => {
++                let standing = Standing {
++                    sent: sent.parse().ok()?,
++                    last_reset: match *last_reset {
++                        "-" => None,
++                        slot => Some(slot.parse().ok()?),
++                    },
++                    silenced: match *silenced {
++                        "0" => false,
++                        "1" => true,
++                        _ => return None,
++                    },
++                };
++                if standing.is_untouched()
++                    || book.standing.insert(text(receiver)?, standing).is_some()
++                {
++                    return None;
++                }
++            }
++            _ => return None,
++        }
++    }
++    Some(book)
++}
+diff --git a/src/common/metrics/src/lib.rs b/src/common/metrics/src/lib.rs
+index 9f54fd3..d86c8a8 100644
+--- a/src/common/metrics/src/lib.rs
++++ b/src/common/metrics/src/lib.rs
+@@ -36,6 +36,7 @@ mod guarded_metrics;
+ mod metrics;
+ pub mod monitor;
+ mod relabeled_metric;
++pub mod alerts;
+ 
+ pub use error_metrics::*;
+ pub use gauge_ext::*;
+@@ -149,11 +150,11 @@ impl PartialOrd for MetricLevel {
+ }
+ 
+ pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {
+-    metric
+-        .get_label()
+-        .iter()
+-        .find(|lp| lp.name() == label)
+-        .and_then(|lp| lp.value().parse::<T>().ok())
++    alerts::label_value(
++        metric.get_label().iter().map(|lp| (lp.name(), lp.value())),
++        label,
++    )
++    .and_then(|value| value.parse::<T>().ok())
+ }
+ 
+ // Must ensure the label exists and can be parsed into `T`

@@ -1,0 +1,1838 @@
+[?2004hroot@4d1f4790065e:/app# cd /app && git status --short | head && wc -l fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java && grep -rn 'new LakeTableTieringManager' --include=*.java . | head -30
+[?2004l874 fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java
+./fluss-server/src/test/java/org/apache/fluss/server/coordinator/CoordinatorEventProcessorTestBase.java:118:                new LakeTableTieringManager(TestingMetricGroups.LAKE_TIERING_METRICS);
+./fluss-server/src/test/java/org/apache/fluss/server/coordinator/statemachine/TableBucketStateMachineTest.java:154:                new LakeTableTieringManager(TestingMetricGroups.LAKE_TIERING_METRICS);
+./fluss-server/src/test/java/org/apache/fluss/server/coordinator/LakeTableTieringManagerTest.java:66:        return new LakeTableTieringManager(
+./fluss-server/src/test/java/org/apache/fluss/server/coordinator/rebalance/RebalanceManagerTest.java:135:                new LakeTableTieringManager(TestingMetricGroups.LAKE_TIERING_METRICS);
+./fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java:259:                    new LakeTableTieringManager(
+[?2004hroot@4d1f4790065e:/app# grep -n 'LAKE_TIERING\|Duration.ofMinutes\|^}' fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java | head -40; ls fluss-server/src/main/java/org/apache/fluss/server/coordinator/ | head -80
+[?2004l218:                    .defaultValue(Duration.ofMinutes(10))
+226:                    .defaultValue(Duration.ofMinutes(3))
+238:                            .defaultValue(Duration.ofMinutes(1))
+247:                    .defaultValue(Duration.ofMinutes(1))
+284:                    .defaultValue(Duration.ofMinutes(15))
+811:                    .defaultValue(Duration.ofMinutes(10))
+820:                    .defaultValue(Duration.ofMinutes(10))
+1086:                    .defaultValue(Duration.ofMinutes(5))
+1217:                    .defaultValue(Duration.ofMinutes(1))
+1310:                    .defaultValue(Duration.ofMinutes(10))
+2178:                    .defaultValue(Duration.ofMinutes(3))
+2278:                    .defaultValue(Duration.ofMinutes(10))
+2320:                    .defaultValue(Duration.ofMinutes(10))
+2860:    public static final ConfigOption<Boolean> LAKE_TIERING_AUTO_EXPIRE_SNAPSHOT =
+2870:    public static final ConfigOption<Boolean> LAKE_TIERING_PARTITION_MARK_DONE_ENABLED =
+2879:    public static final ConfigOption<String> LAKE_TIERING_IO_TMP_DIRS =
+3000:}
+AutoPartitionManager.java
+channel
+CompletedSnapshotStoreManager.java
+CoordinatorChannelManager.java
+CoordinatorContext.java
+CoordinatorEventProcessor.java
+CoordinatorLeaderElection.java
+CoordinatorRequestBatch.java
+CoordinatorServer.java
+CoordinatorService.java
+event
+HistoricalLookupCacheConfigValidator.java
+LakeCatalogDynamicLoader.java
+LakeTableTieringManager.java
+lease
+MetadataManager.java
+producer
+rebalance
+remote
+RemoteStorageCleaner.java
+ReplicaCapacityController.java
+SchemaUpdate.java
+statemachine
+TableLifecycleThrottler.java
+TableManager.java
+[?2004hroot@4d1f4790065e:/app# cat fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java | sed -n 1,330p
+[?2004l/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.server.coordinator;
+
+import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.exception.FencedTieringEpochException;
+import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.lake.committer.TieringStats;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.metrics.Counter;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.MetricGroup;
+import org.apache.fluss.server.entity.LakeTieringTableInfo;
+import org.apache.fluss.server.metrics.group.LakeTieringMetricGroup;
+import org.apache.fluss.server.utils.timer.DefaultTimer;
+import org.apache.fluss.server.utils.timer.Timer;
+import org.apache.fluss.server.utils.timer.TimerTask;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.clock.SystemClock;
+import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
+import org.apache.fluss.utils.concurrent.ShutdownableThread;
+import org.apache.fluss.utils.types.Tuple2;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
+import javax.annotation.concurrent.GuardedBy;
+
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.ToLongFunction;
+
+import static org.apache.fluss.utils.concurrent.LockUtils.inReadLock;
+import static org.apache.fluss.utils.concurrent.LockUtils.inWriteLock;
+
+/**
+ * A manager to manage the tables to be tiered.
+ *
+ * <p>For a lake table to be tiered, when created, it wil be put into this manager and scheduled to
+ * be tiered by tiering services.
+ *
+ * <p>There are five states for the table to be tiered:
+ *
+ * <ul>
+ *   <li>New: when a new lake table is created
+ *   <li>Initialized: when the coordinator server is restarted, the state of all existing lake table
+ *       will be Initialized state
+ *   <li>Scheduled: when the lake table is waiting for a period of time to be tiered
+ *   <li>Pending: when the lake table is waiting for tiering service to request the table
+ *   <li>Tiering: when the lake table is being tiered by tiering service
+ *   <li>Tiered: when the lake table finish one round of tiering
+ *   <li>Failed: when the lake table tiering failed
+ * </ul>
+ *
+ * <p>The state machine of table to be tiered is as follows:
+ *
+ * <pre>{@code
+ * ┌─────┐ ┌──────┐
+ * │ New │ │ Init │
+ * └──┬──┘ └──┬───┘
+ *    ▼       ▼
+ *  ┌──────────┐ (lake freshness > tiering interval)
+ *  │Scheduled ├─────┐
+ *  └─────▲────┘     │
+ *        │      ┌───▼───┐ (assign to tier service)  ┌───────┐
+ *        │      |Pending├──────────────────────────►│Tiering├─┐
+ *        │      └───▲───┘                           └───┬───┘ │
+ *        │          │                 ┌─────────────────┘     │
+ *        │          │                 │ (timeout or failure)  │ (finished)
+ *        │          │                 ▼                       ▼
+ *        │          │  (retry)   ┌─────────┐             ┌────────┐
+ *        │          │◀───────────│ Failed  │             │ Tiered │
+ *        │          │            └─────────┘             └─┬───┬──┘
+ *        │          │                                      │   │
+ *        │          │           (force finished)           │   │
+ *        │          └─────────────────────────────────────-┘   │
+ *        │                     (ready for next round)          │
+ *        └─────────────────────────────────────────────────────┘
+ * }</pre>
+ */
+public class LakeTableTieringManager implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(LakeTableTieringManager.class);
+
+    protected static final long TIERING_SERVICE_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
+
+    private final Timer lakeTieringScheduleTimer;
+    private final ScheduledExecutorService lakeTieringServiceTimeoutChecker;
+    private final Clock clock;
+    private final Queue<Long> pendingTieringTables;
+    private final LakeTieringExpiredOperationReaper expirationReaper;
+
+    // the tiering state of the table to be tiered,
+    // from table_id -> tiering state
+    private final Map<Long, TieringState> tieringStates;
+
+    // table_id -> table path
+    private final Map<Long, TablePath> tablePaths;
+
+    // table_id -> freshness (tiering interval)
+    private final Map<Long, Long> tableLakeFreshness;
+
+    // cache table_id -> table tiering epoch
+    private final Map<Long, Long> tableTierEpoch;
+
+    // table_id -> result snapshot of the last completed tiering round
+    private final Map<Long, LastTieringResult> lastTieringResult;
+
+    // table_id -> the tiering failure counter
+    private final Map<Long, Counter> tableFailureCounters;
+
+    // table_id -> start time (ms) of the currently in-progress tiering round
+    private final Map<Long, Long> currentTieringStartTime;
+
+    // table_id -> time (ms) when the table entered pending queue
+    private final Map<Long, Long> pendingEnterTime;
+
+    // the live tables that are tiering,
+    // from table_id -> last heartbeat time by the tiering service
+    private final Map<Long, Long> liveTieringTableIds;
+
+    // table_id -> delayed tiering task
+    private final Map<Long, DelayedTiering> delayedTieringByTableId;
+
+    private final ReadWriteLock lock = new ReentrantReadWriteLock(true);
+
+    private final LakeTieringMetricGroup tieringMetricGroup;
+
+    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+        this(
+                new DefaultTimer("delay lake tiering", 1_000, 20),
+                // TODO: Reuse the CoordinatorServer shared scheduler for this lightweight
+                // coordinator timeout checker instead of creating a component-owned scheduler.
+                Executors.newSingleThreadScheduledExecutor(
+                        new ExecutorThreadFactory("fluss-lake-tiering-timeout-checker")),
+                SystemClock.getInstance(),
+                lakeTieringMetricGroup);
+    }
+
+    @VisibleForTesting
+    protected LakeTableTieringManager(
+            Timer lakeTieringScheduleTimer,
+            ScheduledExecutorService lakeTieringServiceTimeoutChecker,
+            Clock clock,
+            LakeTieringMetricGroup lakeTieringMetricGroup) {
+        this.lakeTieringScheduleTimer = lakeTieringScheduleTimer;
+        this.lakeTieringServiceTimeoutChecker = lakeTieringServiceTimeoutChecker;
+        this.clock = clock;
+        this.pendingTieringTables = new ArrayDeque<>();
+        this.tieringStates = new HashMap<>();
+        this.liveTieringTableIds = new HashMap<>();
+        this.tablePaths = new HashMap<>();
+        this.tableLakeFreshness = new HashMap<>();
+        this.expirationReaper = new LakeTieringExpiredOperationReaper();
+        expirationReaper.start();
+        this.lakeTieringServiceTimeoutChecker.scheduleWithFixedDelay(
+                this::checkTieringServiceTimeout, 0, 15, TimeUnit.SECONDS);
+        this.tableTierEpoch = new HashMap<>();
+        this.lastTieringResult = new HashMap<>();
+        this.delayedTieringByTableId = new HashMap<>();
+        this.tableFailureCounters = new HashMap<>();
+        this.currentTieringStartTime = new HashMap<>();
+        this.pendingEnterTime = new HashMap<>();
+        this.tieringMetricGroup = lakeTieringMetricGroup;
+        registerMetrics();
+    }
+
+    private void registerMetrics() {
+        tieringMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_PENDING_TABLES_COUNT,
+                () -> inReadLock(lock, pendingTieringTables::size));
+        tieringMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_RUNNING_TABLES_COUNT,
+                () -> inReadLock(lock, liveTieringTableIds::size));
+    }
+
+    public void initWithLakeTables(List<Tuple2<TableInfo, Long>> tableInfoWithTieredTime) {
+        inWriteLock(
+                lock,
+                () -> {
+                    for (Tuple2<TableInfo, Long> tableInfoAndLastLakeTime :
+                            tableInfoWithTieredTime) {
+                        TableInfo tableInfo = tableInfoAndLastLakeTime.f0;
+                        long lastTieredTime = tableInfoAndLastLakeTime.f1;
+                        registerLakeTable(tableInfo, lastTieredTime);
+                        doHandleStateChange(tableInfo.getTableId(), TieringState.Initialized);
+                        // schedule it to be tiered after the tiering interval
+                        doHandleStateChange(tableInfo.getTableId(), TieringState.Scheduled);
+                    }
+                });
+    }
+
+    public void addNewLakeTable(TableInfo tableInfo) {
+        inWriteLock(
+                lock,
+                () -> {
+                    registerLakeTable(tableInfo, clock.milliseconds());
+                    doHandleStateChange(tableInfo.getTableId(), TieringState.New);
+                    // schedule it to be tiered after the tiering interval
+                    doHandleStateChange(tableInfo.getTableId(), TieringState.Scheduled);
+                });
+    }
+
+    @GuardedBy("lock")
+    private void registerLakeTable(TableInfo tableInfo, long lastTieredTime) {
+        long tableId = tableInfo.getTableId();
+        tablePaths.put(tableId, tableInfo.getTablePath());
+        tableLakeFreshness.put(
+                tableId, tableInfo.getTableConfig().getDataLakeFreshness().toMillis());
+        lastTieringResult.put(tableId, LastTieringResult.initial(lastTieredTime));
+        tableTierEpoch.put(tableId, 0L);
+
+        // register table-level metrics
+        registerTableMetrics(tableId, tableInfo.getTablePath());
+    }
+
+    @GuardedBy("lock")
+    private void scheduleTableTiering(long tableId) {
+        Long freshnessInterval = tableLakeFreshness.get(tableId);
+        LastTieringResult lastResult = lastTieringResult.get(tableId);
+        if (freshnessInterval == null || lastResult == null) {
+            // the table has been dropped, return directly
+            return;
+        }
+        // Before reschedule, remove the existing DelayedTiering if present
+        DelayedTiering existingDelayedTiering = delayedTieringByTableId.remove(tableId);
+        if (existingDelayedTiering != null) {
+            existingDelayedTiering.cancel();
+        }
+        long delayMs = freshnessInterval - (clock.milliseconds() - lastResult.tieredTime);
+        // if the delayMs is < 0, the DelayedTiering will be triggered at once without
+        // adding into timing wheel.
+        DelayedTiering delayedTiering = new DelayedTiering(tableId, delayMs);
+        delayedTieringByTableId.put(tableId, delayedTiering);
+        lakeTieringScheduleTimer.add(delayedTiering);
+    }
+
+    private void registerTableMetrics(long tableId, TablePath tablePath) {
+        // create table-level metric group
+        MetricGroup tableMetricGroup =
+                tieringMetricGroup.addTableLakeTieringMetricGroup(tableId, tablePath);
+
+        // tierLag: milliseconds since last successful tiering
+        tableMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_TABLE_TIER_LAG,
+                () ->
+                        inReadLock(
+                                lock,
+                                () -> {
+                                    LastTieringResult r = lastTieringResult.get(tableId);
+                                    return r != null ? clock.milliseconds() - r.tieredTime : -1L;
+                                }));
+
+        // tieredTimestamp: epoch timestamp (ms) of the last successful tiering
+        tableMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_TABLE_TIERED_TIMESTAMP,
+                () -> inReadLock(lock, () -> getLastResultField(tableId, r -> r.tieredTime)));
+
+        // tierDuration: duration of last tiering job
+        tableMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_TABLE_TIER_DURATION,
+                () -> inReadLock(lock, () -> getLastResultField(tableId, r -> r.tierDuration)));
+
+        // pendingTime: how long the table has been waiting in the pending queue
+        tableMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_TABLE_PENDING_TIME, () -> getTablePendingTime(tableId));
+
+        // failuresTotal: total failure count for this table
+        Counter failuresCounter =
+                tableMetricGroup.counter(MetricNames.LAKE_TIERING_TABLE_FAILURES_TOTAL);
+        tableFailureCounters.put(tableId, failuresCounter);
+
+        // fileSize: cumulative total file size of the lake table after the last tiering
+        tableMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_TABLE_FILE_SIZE,
+                () -> inReadLock(lock, () -> getLastResultField(tableId, r -> r.fileSize)));
+
+        // recordCount: cumulative total record count of the lake table after the last tiering
+        tableMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_TABLE_RECORD_COUNT,
+                () -> inReadLock(lock, () -> getLastResultField(tableId, r -> r.recordCount)));
+
+        // freshness: the user-configured table data freshness interval in milliseconds
+        tableMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_TABLE_FRESHNESS,
+                () -> inReadLock(lock, () -> tableLakeFreshness.getOrDefault(tableId, -1L)));
+    }
+
+    /**
+     * Returns the value of a single field from the {@link LastTieringResult} for the given table,
+     * or {@code -1} if the table has no completed tiering result (e.g. not yet tiered or already
+     * removed).
+     *
+     * <p>Must be called under {@link #lock} (read or write).
+     */
+    @GuardedBy("lock")
+    long getLastResultField(long tableId, ToLongFunction<LastTieringResult> fieldExtractor) {
+        LastTieringResult r = lastTieringResult.get(tableId);
+        return r != null ? fieldExtractor.applyAsLong(r) : -1L;
+    }
+
+[?2004hroot@4d1f4790065e:/app# clear; F=fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java; sed -n 38,60p $F; sed -n 150,236p $F
+[?2004l[H[J[3Jimport org.apache.fluss.utils.concurrent.ShutdownableThread;
+import org.apache.fluss.utils.types.Tuple2;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
+import javax.annotation.concurrent.GuardedBy;
+
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.ToLongFunction;
+
+    // table_id -> delayed tiering task
+    private final Map<Long, DelayedTiering> delayedTieringByTableId;
+
+    private final ReadWriteLock lock = new ReentrantReadWriteLock(true);
+
+    private final LakeTieringMetricGroup tieringMetricGroup;
+
+    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+        this(
+                new DefaultTimer("delay lake tiering", 1_000, 20),
+                // TODO: Reuse the CoordinatorServer shared scheduler for this lightweight
+                // coordinator timeout checker instead of creating a component-owned scheduler.
+                Executors.newSingleThreadScheduledExecutor(
+                        new ExecutorThreadFactory("fluss-lake-tiering-timeout-checker")),
+                SystemClock.getInstance(),
+                lakeTieringMetricGroup);
+    }
+
+    @VisibleForTesting
+    protected LakeTableTieringManager(
+            Timer lakeTieringScheduleTimer,
+            ScheduledExecutorService lakeTieringServiceTimeoutChecker,
+            Clock clock,
+            LakeTieringMetricGroup lakeTieringMetricGroup) {
+        this.lakeTieringScheduleTimer = lakeTieringScheduleTimer;
+        this.lakeTieringServiceTimeoutChecker = lakeTieringServiceTimeoutChecker;
+        this.clock = clock;
+        this.pendingTieringTables = new ArrayDeque<>();
+        this.tieringStates = new HashMap<>();
+        this.liveTieringTableIds = new HashMap<>();
+        this.tablePaths = new HashMap<>();
+        this.tableLakeFreshness = new HashMap<>();
+        this.expirationReaper = new LakeTieringExpiredOperationReaper();
+        expirationReaper.start();
+        this.lakeTieringServiceTimeoutChecker.scheduleWithFixedDelay(
+                this::checkTieringServiceTimeout, 0, 15, TimeUnit.SECONDS);
+        this.tableTierEpoch = new HashMap<>();
+        this.lastTieringResult = new HashMap<>();
+        this.delayedTieringByTableId = new HashMap<>();
+        this.tableFailureCounters = new HashMap<>();
+        this.currentTieringStartTime = new HashMap<>();
+        this.pendingEnterTime = new HashMap<>();
+        this.tieringMetricGroup = lakeTieringMetricGroup;
+        registerMetrics();
+    }
+
+    private void registerMetrics() {
+        tieringMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_PENDING_TABLES_COUNT,
+                () -> inReadLock(lock, pendingTieringTables::size));
+        tieringMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_RUNNING_TABLES_COUNT,
+                () -> inReadLock(lock, liveTieringTableIds::size));
+    }
+
+    public void initWithLakeTables(List<Tuple2<TableInfo, Long>> tableInfoWithTieredTime) {
+        inWriteLock(
+                lock,
+                () -> {
+                    for (Tuple2<TableInfo, Long> tableInfoAndLastLakeTime :
+                            tableInfoWithTieredTime) {
+                        TableInfo tableInfo = tableInfoAndLastLakeTime.f0;
+                        long lastTieredTime = tableInfoAndLastLakeTime.f1;
+                        registerLakeTable(tableInfo, lastTieredTime);
+                        doHandleStateChange(tableInfo.getTableId(), TieringState.Initialized);
+                        // schedule it to be tiered after the tiering interval
+                        doHandleStateChange(tableInfo.getTableId(), TieringState.Scheduled);
+                    }
+                });
+    }
+
+    public void addNewLakeTable(TableInfo tableInfo) {
+        inWriteLock(
+                lock,
+                () -> {
+                    registerLakeTable(tableInfo, clock.milliseconds());
+                    doHandleStateChange(tableInfo.getTableId(), TieringState.New);
+                    // schedule it to be tiered after the tiering interval
+                    doHandleStateChange(tableInfo.getTableId(), TieringState.Scheduled);
+                });
+    }
+
+    @GuardedBy("lock")
+    private void registerLakeTable(TableInfo tableInfo, long lastTieredTime) {
+        long tableId = tableInfo.getTableId();
+        tablePaths.put(tableId, tableInfo.getTablePath());
+[?2004hroot@4d1f4790065e:/app# grep -n 'public \|private void \|tableLakeFreshness\.\|tablePaths\.' $F | sed -n 1,80p
+[?2004l110:public class LakeTableTieringManager implements AutoCloseable {
+158:    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+197:    private void registerMetrics() {
+206:    public void initWithLakeTables(List<Tuple2<TableInfo, Long>> tableInfoWithTieredTime) {
+222:    public void addNewLakeTable(TableInfo tableInfo) {
+234:    private void registerLakeTable(TableInfo tableInfo, long lastTieredTime) {
+236:        tablePaths.put(tableId, tableInfo.getTablePath());
+237:        tableLakeFreshness.put(
+247:    private void scheduleTableTiering(long tableId) {
+248:        Long freshnessInterval = tableLakeFreshness.get(tableId);
+267:    private void registerTableMetrics(long tableId, TablePath tablePath) {
+315:                () -> inReadLock(lock, () -> tableLakeFreshness.getOrDefault(tableId, -1L)));
+331:    public void removeLakeTable(long tableId) {
+335:                    tablePaths.remove(tableId);
+336:                    tableLakeFreshness.remove(tableId);
+361:    public void updateTableLakeFreshness(long tableId, long newFreshnessMs) {
+365:                    Long currentFreshness = tableLakeFreshness.get(tableId);
+379:                    tableLakeFreshness.put(tableId, newFreshnessMs);
+406:                                    timeoutTables.put(tableId, tablePaths.get(tableId));
+413:                                        tablePaths.get(tableId),
+424:    public LakeTieringTableInfo requestTable() {
+433:                    TablePath tablePath = tablePaths.get(tableId);
+444:    public void finishTableTiering(
+477:    private void updateTableTieringResult(long tableId, TieringStats stats) {
+504:    public void reportTieringFail(long tableId, long tieringEpoch) {
+516:    public void renewTieringHeartbeat(long tableId, long tieringEpoch) {
+532:    private void validateTieringServiceRequest(long tableId, long tieringEpoch) {
+594:    private void doHandleStateChange(long tableId, TieringState targetState) {
+653:    private void doStateChange(long tableId, TieringState fromState, TieringState toState) {
+663:    public void close() throws Exception {
+671:                    public void run() {}
+688:        public DelayedTiering(long tableId, long delayMs) {
+694:        public void run() {
+708:        public LakeTieringExpiredOperationReaper() {
+713:        public void doWork() throws Exception {
+717:        private void advanceClock() throws InterruptedException {
+727:            public Set<TieringState> validPreviousStates() {
+735:            public Set<TieringState> validPreviousStates() {
+743:            public Set<TieringState> validPreviousStates() {
+751:            public Set<TieringState> validPreviousStates() {
+758:            public Set<TieringState> validPreviousStates() {
+766:            public Set<TieringState> validPreviousStates() {
+773:            public Set<TieringState> validPreviousStates() {
+[?2004hroot@4d1f4790065e:/app# clear; sed -n 150,232p $F | grep -v '^\s*//' | grep -v '^\s*\*\|/\*\*'
+[?2004l[H[J[3J
+    private final Map<Long, DelayedTiering> delayedTieringByTableId;
+
+    private final ReadWriteLock lock = new ReentrantReadWriteLock(true);
+
+    private final LakeTieringMetricGroup tieringMetricGroup;
+
+    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+        this(
+                new DefaultTimer("delay lake tiering", 1_000, 20),
+                Executors.newSingleThreadScheduledExecutor(
+                        new ExecutorThreadFactory("fluss-lake-tiering-timeout-checker")),
+                SystemClock.getInstance(),
+                lakeTieringMetricGroup);
+    }
+
+    @VisibleForTesting
+    protected LakeTableTieringManager(
+            Timer lakeTieringScheduleTimer,
+            ScheduledExecutorService lakeTieringServiceTimeoutChecker,
+            Clock clock,
+            LakeTieringMetricGroup lakeTieringMetricGroup) {
+        this.lakeTieringScheduleTimer = lakeTieringScheduleTimer;
+        this.lakeTieringServiceTimeoutChecker = lakeTieringServiceTimeoutChecker;
+        this.clock = clock;
+        this.pendingTieringTables = new ArrayDeque<>();
+        this.tieringStates = new HashMap<>();
+        this.liveTieringTableIds = new HashMap<>();
+        this.tablePaths = new HashMap<>();
+        this.tableLakeFreshness = new HashMap<>();
+        this.expirationReaper = new LakeTieringExpiredOperationReaper();
+        expirationReaper.start();
+        this.lakeTieringServiceTimeoutChecker.scheduleWithFixedDelay(
+                this::checkTieringServiceTimeout, 0, 15, TimeUnit.SECONDS);
+        this.tableTierEpoch = new HashMap<>();
+        this.lastTieringResult = new HashMap<>();
+        this.delayedTieringByTableId = new HashMap<>();
+        this.tableFailureCounters = new HashMap<>();
+        this.currentTieringStartTime = new HashMap<>();
+        this.pendingEnterTime = new HashMap<>();
+        this.tieringMetricGroup = lakeTieringMetricGroup;
+        registerMetrics();
+    }
+
+    private void registerMetrics() {
+        tieringMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_PENDING_TABLES_COUNT,
+                () -> inReadLock(lock, pendingTieringTables::size));
+        tieringMetricGroup.gauge(
+                MetricNames.LAKE_TIERING_RUNNING_TABLES_COUNT,
+                () -> inReadLock(lock, liveTieringTableIds::size));
+    }
+
+    public void initWithLakeTables(List<Tuple2<TableInfo, Long>> tableInfoWithTieredTime) {
+        inWriteLock(
+                lock,
+                () -> {
+                    for (Tuple2<TableInfo, Long> tableInfoAndLastLakeTime :
+                            tableInfoWithTieredTime) {
+                        TableInfo tableInfo = tableInfoAndLastLakeTime.f0;
+                        long lastTieredTime = tableInfoAndLastLakeTime.f1;
+                        registerLakeTable(tableInfo, lastTieredTime);
+                        doHandleStateChange(tableInfo.getTableId(), TieringState.Initialized);
+                        doHandleStateChange(tableInfo.getTableId(), TieringState.Scheduled);
+                    }
+                });
+    }
+
+    public void addNewLakeTable(TableInfo tableInfo) {
+        inWriteLock(
+                lock,
+                () -> {
+                    registerLakeTable(tableInfo, clock.milliseconds());
+                    doHandleStateChange(tableInfo.getTableId(), TieringState.New);
+                    doHandleStateChange(tableInfo.getTableId(), TieringState.Scheduled);
+                });
+    }
+
+[?2004hroot@4d1f4790065e:/app# clear; sed -n 112,149p $F | grep -v '^\s*//' | grep -v '^\s*\*\|/\*\*'
+[?2004l[H[J[3J    private static final Logger LOG = LoggerFactory.getLogger(LakeTableTieringManager.class);
+
+    protected static final long TIERING_SERVICE_TIMEOUT_MS = 2 * 60 * 1000; // 2 minutes
+
+    private final Timer lakeTieringScheduleTimer;
+    private final ScheduledExecutorService lakeTieringServiceTimeoutChecker;
+    private final Clock clock;
+    private final Queue<Long> pendingTieringTables;
+    private final LakeTieringExpiredOperationReaper expirationReaper;
+
+    private final Map<Long, TieringState> tieringStates;
+
+    private final Map<Long, TablePath> tablePaths;
+
+    private final Map<Long, Long> tableLakeFreshness;
+
+    private final Map<Long, Long> tableTierEpoch;
+
+    private final Map<Long, LastTieringResult> lastTieringResult;
+
+    private final Map<Long, Counter> tableFailureCounters;
+
+    private final Map<Long, Long> currentTieringStartTime;
+
+    private final Map<Long, Long> pendingEnterTime;
+
+    private final Map<Long, Long> liveTieringTableIds;
+[?2004hroot@4d1f4790065e:/app# clear; grep -n 'LakeTableTieringManager(' -A12 $F | grep -v '^\S*\s*//' | head -60
+[?2004l[H[J[3J158:    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+159-        this(
+160-                new DefaultTimer("delay lake tiering", 1_000, 20),
+163-                Executors.newSingleThreadScheduledExecutor(
+164-                        new ExecutorThreadFactory("fluss-lake-tiering-timeout-checker")),
+165-                SystemClock.getInstance(),
+166-                lakeTieringMetricGroup);
+167-    }
+168-
+169-    @VisibleForTesting
+170:    protected LakeTableTieringManager(
+171-            Timer lakeTieringScheduleTimer,
+172-            ScheduledExecutorService lakeTieringServiceTimeoutChecker,
+173-            Clock clock,
+174-            LakeTieringMetricGroup lakeTieringMetricGroup) {
+175-        this.lakeTieringScheduleTimer = lakeTieringScheduleTimer;
+176-        this.lakeTieringServiceTimeoutChecker = lakeTieringServiceTimeoutChecker;
+177-        this.clock = clock;
+178-        this.pendingTieringTables = new ArrayDeque<>();
+179-        this.tieringStates = new HashMap<>();
+180-        this.liveTieringTableIds = new HashMap<>();
+181-        this.tablePaths = new HashMap<>();
+182-        this.tableLakeFreshness = new HashMap<>();
+[?2004hroot@4d1f4790065e:/app# sed -n 329,345p $F; sed -n 359,384p $F
+[?2004l    }
+
+    public void removeLakeTable(long tableId) {
+        inWriteLock(
+                lock,
+                () -> {
+                    tablePaths.remove(tableId);
+                    tableLakeFreshness.remove(tableId);
+                    lastTieringResult.remove(tableId);
+                    currentTieringStartTime.remove(tableId);
+                    pendingEnterTime.remove(tableId);
+                    tableFailureCounters.remove(tableId);
+                    // close and remove the metric group to unregister metrics
+                    tieringMetricGroup.removeTableLakeTieringMetricGroup(tableId);
+                    tieringStates.remove(tableId);
+                    liveTieringTableIds.remove(tableId);
+                    tableTierEpoch.remove(tableId);
+     * @param newFreshnessMs the new freshness interval in milliseconds
+     */
+    public void updateTableLakeFreshness(long tableId, long newFreshnessMs) {
+        inWriteLock(
+                lock,
+                () -> {
+                    Long currentFreshness = tableLakeFreshness.get(tableId);
+                    if (currentFreshness == null) {
+                        // the table is not a lake table or has been dropped, skip update
+                        LOG.warn(
+                                "Cannot update lake freshness for table {} as it's not tracked by lake tiering manager.",
+                                tableId);
+                        return;
+                    }
+
+                    if (currentFreshness.equals(newFreshnessMs)) {
+                        // no change, skip update
+                        return;
+                    }
+
+                    tableLakeFreshness.put(tableId, newFreshnessMs);
+                    LOG.info(
+                            "Updated lake freshness for table {} from {} ms to {} ms.",
+                            tableId,
+                            currentFreshness,
+                            newFreshnessMs);
+[?2004hroot@4d1f4790065e:/app# clear; grep -n 'LakeTableTieringManager(' -A9 $F | grep -v '//' | head -34
+[?2004l[H[J[3J158:    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+159-        this(
+160-                new DefaultTimer("delay lake tiering", 1_000, 20),
+163-                Executors.newSingleThreadScheduledExecutor(
+164-                        new ExecutorThreadFactory("fluss-lake-tiering-timeout-checker")),
+165-                SystemClock.getInstance(),
+166-                lakeTieringMetricGroup);
+167-    }
+--
+170:    protected LakeTableTieringManager(
+171-            Timer lakeTieringScheduleTimer,
+172-            ScheduledExecutorService lakeTieringServiceTimeoutChecker,
+173-            Clock clock,
+174-            LakeTieringMetricGroup lakeTieringMetricGroup) {
+175-        this.lakeTieringScheduleTimer = lakeTieringScheduleTimer;
+176-        this.lakeTieringServiceTimeoutChecker = lakeTieringServiceTimeoutChecker;
+177-        this.clock = clock;
+178-        this.pendingTieringTables = new ArrayDeque<>();
+179-        this.tieringStates = new HashMap<>();
+[?2004hroot@4d1f4790065e:/app# clear; D=fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering; mkdir -p $D; head -17 $F > /tmp/lic; 
+[?2004l[H[J[3J[?2004hroot@4d1f4790065e:/app# mk() { cat /tmp/lic > $D/$1.java; cat >> $D/$1.java; }
+[?2004l[?2004hroot@4d1f4790065e:/app# mk TableStage <<'EOF'
+[?2004l[?2004h> package org.apache.fluss.server.coordinator.tiering;
+[?2004l[?2004h> 
+[?2004l[?2004h> /** The stage of a table in tiering admission. */
+[?2004l[?2004h> public enum TableStage {
+[?2004l[?2004h>     WAITING,
+[?2004l[?2004h>     TIERING,
+[?2004l[?2004h>     QUARANTINED
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# mk RoundOutcome <<'EOF'
+[?2004l[?2004h> package org.apache.fluss.server.coordinator.tiering;
+[?2004l[?2004h> 
+[?2004l[?2004h> /** The outcome of a tiering round. */
+[?2004l[?2004h> public enum RoundOutcome {
+[?2004l[?2004h>     TIERED,
+[?2004l[?2004h>     FORCE_FINISHED,
+[?2004l[?2004h>     FAILED
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# mk TieringGroup <<'EOF'
+[?2004l[?2004h> package org.apache.fluss.server.coordinator.tiering;
+[?2004l[?2004h> 
+[?2004l=[?2004h> import java.util.Objects;
+[?2004l[?2004h> 
+[?2004l[?2004h> /** A tiering group with its budget. */
+[?2004l[?2004h> public final class TieringGroup {
+[?2004l[?2004h>     private final String name;
+[?2004l[?2004h>     private final int bucketsPerWindow;
+[?2004l[?2004h>     private final int maxRounds;
+[?2004l[?2004h> 
+[?2004l[?2004h>     public TieringGroup(String name, int bucketsPerWindow, int maxRounds) {
+[?2004l[?2004h>         if (name == null || name.isEmpty()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("group name must be non-empty");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (bucketsPerWindow < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("bucketsPerWindow must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (maxRounds < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("maxRounds must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         this.name = name;
+[?2004l[?2004h>         this.bucketsPerWindow = bucketsPerWindow;
+[?2004l[?2004h>         this.maxRounds = maxRounds;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     public String name() {
+[?2004l[?2004h>         return name;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int bucketsPerWindow() {
+[?2004l[?2004h>         return bucketsPerWindow;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int maxRounds() {
+[?2004l[?2004h>         return maxRounds;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public boolean equals(Object o) {
+[?2004l[?2004h>         if (this == o) {
+[?2004l[?2004h>             return true;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (!(o instanceof TieringGroup)) {
+[?2004lko[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         TieringGroup that = (TieringGroup) o;
+[?2004l[?2004h>         return bucketsPerWindow == that.bucketsPerWindow
+[?2004l[?2004h>                 && maxRounds == that.maxRounds
+[?2004l[?2004h>                 && name.equals(that.name);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public int hashCode() {
+[?2004l[?2004h>         return Objects.hash(name, bucketsPerWindow, maxRounds);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004le[?2004h>     @Override
+[?2004l[?2004h>     public String toString() {
+[?2004l[?2004h>         return "TieringGroup{name='" + name + "', bucketsPerWindow=" + bucketsPerWindow
+[?2004l[?2004h>                 + ", maxRounds=" + maxRounds + '}';
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l [?2004hroot@4d1f4790065e:/app# mk TieringAdmissionPolicy <<'EOF'
+[?2004l[?2004h> package org.apache.fluss.server.coordinator.tiering;
+[?2004l[?2004h> 
+[?2004l[?2004h> import org.apache.fluss.config.ConfigOptions;
+[?2004l[?2004h> import org.apache.fluss.config.Configuration;
+[?2004l[?2004h> 
+[?2004l [?2004h> import java.util.ArrayList;
+[?2004l[?2004h> import java.util.Collections;
+[?2004l[?2004h> import java.util.HashSet;
+[?2004l[?2004h> import java.util.List;
+[?2004l[?2004h> import java.util.Objects;
+[?2004l[?2004h> import java.util.Set;
+[?2004l[?2004h> 
+[?2004l[?2004h> /** The limits of tiering admission. */
+[?2004l[?2004h> public final class TieringAdmissionPolicy {
+[?2004l[?2004h>     public static final String DEFAULT_GROUP = "default";
+[?2004l[?2004h> 
+[?2004l [?2004h>     private final long windowMs;
+[?2004l[?2004h>     private final int attemptsPerSeries;
+[?2004l[?2004h>     private final long retryBackoffMs;
+[?2004l[?2004h>     private final long heartbeatTimeoutMs;
+[?2004l[?2004h>     private final List<TieringGroup> groups;
+[?2004l[?2004h> 
+[?2004l[?2004h>     public TieringAdmissionPolicy(
+[?2004l[?2004h>             long windowMs,
+[?2004l[?2004h>             int attemptsPerSeries,
+[?2004l[?2004h>             long retryBackoffMs,
+[?2004l[?2004h>             long heartbeatTimeoutMs,
+[?2004l[?2004h>             List<TieringGroup> groups) {
+[?2004l[?2004h>         if (windowMs < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("windowMs must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (attemptsPerSeries < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("attemptsPerSeries must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (retryBackoffMs < 0) {
+[?2004l[?2004h>             throw new IllegalArgumentException("retryBackoffMs must be at least 0");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (heartbeatTimeoutMs < 1) {
+[?2004le[?2004h>             throw new IllegalArgumentException("heartbeatTimeoutMs must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (groups == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("groups must not be null");
+[?2004l[?2004h>         }
+[?2004la[?2004h>         List<TieringGroup> copy = new ArrayList<>(groups);
+[?2004l[?2004h>         if (copy.isEmpty()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("groups must not be empty");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Set<String> names = new HashSet<>();
+[?2004l[?2004h>         for (TieringGroup g : copy) {
+[?2004l[?2004h>             if (g == null) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("groups must not contain null");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if (!names.add(g.name())) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("duplicate group name: " + g.name());
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         this.windowMs = windowMs;
+[?2004l[?2004h>         this.attemptsPerSeries = attemptsPerSeries;
+[?2004l[?2004h>         this.retryBackoffMs = retryBackoffMs;
+[?2004l[?2004h>         this.heartbeatTimeoutMs = heartbeatTimeoutMs;
+[?2004l[?2004h>         this.groups = Collections.unmodifiableList(copy);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public static TieringAdmissionPolicy fromConfiguration(Configuration conf) {
+[?2004l[?2004h>         if (conf == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("configuration must not be null");
+[?2004l[?2004h>         }
+[?2004l [?2004h>         long windowMs = conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_WINDOW).toMillis();
+[?2004l[?2004h>         int buckets = conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_BUCKETS_PER_WINDOW);
+[?2004l[?2004h>         int maxRounds = conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_MAX_CONCURRENT_ROUNDS);
+[?2004l[?2004h>         int attempts = conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_ATTEMPTS_PER_SERIES);
+[?2004l[?2004h>         long backoffMs = conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_RETRY_BACKOFF).toMillis();
+[?2004l[?2004h>         long heartbeatMs =
+[?2004l[?2004h>                 conf.get(ConfigOptions.LAKE_TIERING_ADMISSION_HEARTBEAT_TIMEOUT).toMillis();
+[?2004l[?2004h>         return new TieringAdmissionPolicy(
+[?2004l[?2004h>                 windowMs,
+[?2004l[?2004h>                 attempts,
+[?2004l[?2004h>                 backoffMs,
+[?2004l[?2004h>                 heartbeatMs,
+[?2004l[?2004h>                 Collections.singletonList(new TieringGroup(DEFAULT_GROUP, buckets, maxRounds)));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long windowMs() {
+[?2004l[?2004h>         return windowMs;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int attemptsPerSeries() {
+[?2004l[?2004h>         return attemptsPerSeries;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long retryBackoffMs() {
+[?2004l[?2004h>         return retryBackoffMs;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long heartbeatTimeoutMs() {
+[?2004l[?2004h>         return heartbeatTimeoutMs;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public List<TieringGroup> groups() {
+[?2004l[?2004h>         return groups;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public TieringGroup group(String name) {
+[?2004l[?2004h>         if (name == null) {
+[?2004l[?2004h>             return null;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         for (TieringGroup g : groups) {
+[?2004l[?2004h>             if (g.name().equals(name)) {
+[?2004l[?2004h>                 return g;
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return null;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public boolean equals(Object o) {
+[?2004l[?2004h>         if (this == o) {
+[?2004l[?2004h>             return true;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (!(o instanceof TieringAdmissionPolicy)) {
+[?2004l[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         TieringAdmissionPolicy that = (TieringAdmissionPolicy) o;
+[?2004l[?2004h>         return windowMs == that.windowMs
+[?2004l[?2004h>                 && attemptsPerSeries == that.attemptsPerSeries
+[?2004l[?2004h>                 && retryBackoffMs == that.retryBackoffMs
+[?2004l[?2004h>                 && heartbeatTimeoutMs == that.heartbeatTimeoutMs
+[?2004l[?2004h>                 && groups.equals(that.groups);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public int hashCode() {
+[?2004l[?2004h>         return Objects.hash(windowMs, attemptsPerSeries, retryBackoffMs, heartbeatTimeoutMs, groups);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public String toString() {
+[?2004l[?2004h>         return "TieringAdmissionPolicy{windowMs=" + windowMs + ", attemptsPerSeries="
+[?2004l[?2004h>                 + attemptsPerSeries + ", retryBackoffMs=" + retryBackoffMs
+[?2004l[?2004h>                 + ", heartbeatTimeoutMs=" + heartbeatTimeoutMs + ", groups=" + groups + '}';
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# mk TieringTableView <<'EOF'
+[?2004l[?2004h> package org.apache.fluss.server.coordinator.tiering;
+[?2004l[?2004h> 
+[?2004l[?2004h> import org.apache.fluss.metadata.TablePath;
+[?2004l[?2004h> 
+[?2004l[?2004h> /** An immutable view of a table's admission state. */
+[?2004l[?2004h> public final class TieringTableView {
+[?2004l[?2004h>     private final long tableId;
+[?2004l[?2004h>     private final TablePath path;
+[?2004l[?2004h>     private final String group;
+[?2004l[?2004h>     private final int buckets;
+[?2004l[?2004h>     private final long freshnessMs;
+[?2004l[?2004h>     private final TableStage stage;
+[?2004l[?2004h>     private final long epoch;
+[?2004l[?2004h>     private final int attemptsUsed;
+[?2004l[?2004h>     private final long eligibleAt;
+[?2004l[?2004h>     private final long lastTieredAt;
+[?2004l[?2004h> 
+[?2004l[?2004h>     TieringTableView(
+[?2004l[?2004h>             long tableId,
+[?2004l[?2004h>             TablePath path,
+[?2004l[?2004h>             String group,
+[?2004l[?2004h>             int buckets,
+[?2004l[?2004h>             long freshnessMs,
+[?2004l[?2004h>             TableStage stage,
+[?2004l[?2004h>             long epoch,
+[?2004l[?2004h>             int attemptsUsed,
+[?2004l[?2004h>             long eligibleAt,
+[?2004l[?2004h>             long lastTieredAt) {
+[?2004l[?2004h>         this.tableId = tableId;
+[?2004l[?2004h>         this.path = path;
+[?2004l[?2004h>         this.group = group;
+[?2004l[?2004h>         this.buckets = buckets;
+[?2004l[?2004h>         this.freshnessMs = freshnessMs;
+[?2004l[?2004h>         this.stage = stage;
+[?2004l[?2004h>         this.epoch = epoch;
+[?2004l[?2004h>         this.attemptsUsed = attemptsUsed;
+[?2004l[?2004h>         this.eligibleAt = eligibleAt;
+[?2004l[?2004h>         this.lastTieredAt = lastTieredAt;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long tableId() {
+[?2004l[?2004h>         return tableId;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public TablePath path() {
+[?2004l[?2004h>         return path;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public String group() {
+[?2004l[?2004h>         return group;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int buckets() {
+[?2004l[?2004h>         return buckets;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long freshnessMs() {
+[?2004l[?2004h>         return freshnessMs;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public TableStage stage() {
+[?2004l[?2004h>         return stage;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long epoch() {
+[?2004l[?2004h>         return epoch;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int attemptsUsed() {
+[?2004l[?2004h>         return attemptsUsed;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long eligibleAt() {
+[?2004l[?2004h>         return eligibleAt;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long lastTieredAt() {
+[?2004l[?2004h>         return lastTieredAt;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isOpen() {
+[?2004l[?2004h>         return stage != TableStage.QUARANTINED;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean isClosed() {
+[?2004l[?2004h>         return stage == TableStage.QUARANTINED;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Override
+[?2004l[?2004h>     public String toString() {
+[?2004l[?2004h>         return "TieringTableView{tableId=" + tableId + ", path=" + path + ", group='" + group
+[?2004l[?2004h>                 + "', buckets=" + buckets + ", freshnessMs=" + freshnessMs + ", stage=" + stage
+[?2004l[?2004h>                 + ", epoch=" + epoch + ", attemptsUsed=" + attemptsUsed + ", eligibleAt="
+[?2004l[?2004h>                 + eligibleAt + ", lastTieredAt=" + lastTieredAt + '}';
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# mk TieringAdmission <<'EOF'
+[?2004l[?2004h> package org.apache.fluss.server.coordinator.tiering;
+[?2004l[?2004h> 
+[?2004l[?2004h> import org.apache.fluss.metadata.TablePath;
+[?2004l[?2004h> 
+[?2004l [?2004h> import java.nio.ByteBuffer;
+[?2004l[?2004h> import java.nio.charset.CharacterCodingException;
+[?2004l[?2004h> import java.nio.charset.CodingErrorAction;
+[?2004l[?2004h> import java.nio.charset.StandardCharsets;
+[?2004l[?2004h> import java.util.ArrayList;
+[?2004l[?2004h> import java.util.HashMap;
+[?2004l[?2004h> import java.util.List;
+[?2004lts = new HashMap<>();
+        for (Entry e : tables.values()) {
+         [?2004h> import java.util.Map;
+[?2004l[?2004h> import java.util.TreeMap;
+[?2004l   [?2004h> import java.util.zip.CRC32;
+[?2004l[?2004h> 
+[?2004ln[?2004h> /**
+[?2004l[?2004h>  * Pure decision core of lake tiering admission. Reads no clock, performs no IO, starts no thread.
+[?2004l[?2004h>  * Not thread safe; the caller serialises access.
+[?2004l[?2004h>  */
+[?2004l[?2004h> public final class TieringAdmission {
+[?2004l[?2004h>     private static final int MAGIC = 0x464C5441;
+[?2004l[?2004h>     private static final int VERSION = 1;
+[?2004l[?2004h>     private static final int HEADER_BYTES = 12;
+[?2004l[?2004h>     private static final int TRAILER_BYTES = 4;
+[?2004l[?2004h> 
+[?2004lb[?2004h>     private static final class Entry {
+[?2004l[?2004h>         long id;
+[?2004l[?2004h>         TablePath path;
+[?2004lw[?2004h>         String group;
+[?2004l[?2004h>         int buckets;
+[?2004l[?2004h>         long freshnessMs;
+[?2004lE[?2004h>         TableStage stage;
+[?2004l[?2004h>         long epoch;
+[?2004l[?2004h>         int attemptsUsed;
+[?2004l[?2004h>         long eligibleAt;
+[?2004l[?2004h>         long lastTieredAt;
+[?2004l[?2004h>         boolean freshnessEligibility;
+[?2004l[?2004h>         long lastHeartbeat;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     private final TieringAdmissionPolicy policy;
+[?2004l[?2004h>     private final TreeMap<Long, Entry> tables = new TreeMap<>();
+[?2004l[?2004h>     // group -> window index -> buckets spent; only ever looked up by key
+[?2004l[?2004h>     private final Map<String, Map<Long, Long>> spending = new HashMap<>();
+[?2004l[?2004h> 
+[?2004l[?2004h>     public TieringAdmission(TieringAdmissionPolicy policy) {
+[?2004l[?2004h>         if (policy == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("policy must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         this.policy = policy;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004le[?2004h>     public TieringAdmissionPolicy policy() {
+[?2004l[?2004h>         return policy;
+[?2004l[?2004h>     }
+[?2004l .[?2004h> 
+[?2004l[?2004h>     private static long satAdd(long a, long b) {
+[?2004l[?2004h>         long r = a + b;
+[?2004l[?2004h>         if (((a ^ r) & (b ^ r)) < 0) {
+[?2004l[?2004h>             return a < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return r;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static long satMul(long a, long b) {
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             return Math.multiplyExact(a, b);
+[?2004l[?2004h>         } catch (ArithmeticException e) {
+[?2004l[?2004h>             return Long.MAX_VALUE;
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public void register(
+[?2004l[?2004h>             long tableId,
+[?2004l[?2004h>             TablePath path,
+[?2004l[?2004h>             String group,
+[?2004l[?2004h>             int buckets,
+[?2004l[?2004h>             long freshnessMs,
+[?2004l[?2004h>             long lastTieredAt) {
+[?2004l[?2004h>         if (tables.containsKey(tableId)) {
+[?2004l[?2004h>             throw new IllegalArgumentException("table " + tableId + " is already registered");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (path == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("path must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (group == null || policy.group(group) == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("unknown group: " + group);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (buckets < 1) {
+[?2004l[?2004h>             throw new IllegalArgumentException("buckets must be at least 1");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (freshnessMs < 0) {
+[?2004l[?2004h>             throw new IllegalArgumentException("freshnessMs must not be negative");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Entry e = new Entry();
+[?2004ls[?2004h>         e.id = tableId;
+[?2004l[?2004h>         e.path = path;
+[?2004l[?2004h>         e.group = group;
+[?2004l[?2004h>         e.buckets = buckets;
+[?2004l[?2004h>         e.freshnessMs = freshnessMs;
+[?2004l[?2004h>         e.stage = TableStage.WAITING;
+[?2004l[?2004h>         e.epoch = 0;
+[?2004l[?2004h>         e.attemptsUsed = 0;
+[?2004l[?2004h>         e.lastTieredAt = lastTieredAt;
+[?2004l[?2004h>         e.eligibleAt = satAdd(lastTieredAt, freshnessMs);
+[?2004l[?2004h>         e.freshnessEligibility = true;
+[?2004l[?2004h>         tables.put(tableId, e);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     public boolean drop(long tableId) {
+[?2004l[?2004h>         return tables.remove(tableId) != null;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004li[?2004h>     public boolean updateFreshness(long tableId, long freshnessMs) {
+[?2004l[?2004h>         if (freshnessMs < 0) {
+[?2004l[?2004h>             throw new IllegalArgumentException("freshnessMs must not be negative");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Entry e = tables.get(tableId);
+[?2004l[?2004h>         if (e == null) {
+[?2004l[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         e.freshnessMs = freshnessMs;
+[?2004l[?2004h>         if (e.stage == TableStage.WAITING && e.freshnessEligibility) {
+[?2004l[?2004h>             e.eligibleAt = satAdd(e.lastTieredAt, freshnessMs);
+[?2004l;
+[?2004h>         }
+[?2004l[?2004h>         return true;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private long spentInWindow(String group, long window) {
+[?2004l[?2004h>         Map<Long, Long> byWindow = spending.get(group);
+[?2004l[?2004h>         if (byWindow == null) {
+[?2004l[?2004h>             return 0L;
+[?2004lr[?2004h>         }
+[?2004l[?2004h>         Long v = byWindow.get(window);
+[?2004l[?2004h>         return v == null ? 0L : v;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public List<Long> admit(long now) {
+[?2004l[?2004h>         List<Entry> candidates = new ArrayList<>();
+[?2004l[?2004h>         Map<String, Integer> flights = new HashMap<>();
+[?2004l[?2004h>         for (Entry e : tables.values()) {
+[?2004l[?2004h>             if (e.stage == TableStage.WAITING) {
+[?2004l[?2004h>                 if (e.eligibleAt <= now) {
+[?2004l[?2004h>                     candidates.add(e);
+[?2004l[?2004h>                 }
+[?2004l[?2004h>             } else if (e.stage == TableStage.TIERING) {
+[?2004l[?2004h>                 flights.merge(e.group, 1, Integer::sum);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         candidates.sort(
+[?2004l[?2004h>                 (a, b) -> {
+[?2004l[?2004h>                     int c = Long.compare(a.eligibleAt, b.eligibleAt);
+[?2004l[?2004h>                     return c != 0 ? c : Long.compare(a.id, b.id);
+[?2004l[?2004h>                 });
+[?2004l[?2004h>         long window = Math.floorDiv(now, policy.windowMs());
+[?2004l[?2004h>         List<Long> started = new ArrayList<>();
+[?2004l[?2004h>         for (Entry e : candidates) {
+[?2004l[?2004h>             TieringGroup g = policy.group(e.group);
+[?2004l[?2004h>             if (g == null || e.attemptsUsed >= policy.attemptsPerSeries()) {
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             int inFlight = flights.getOrDefault(e.group, 0);
+[?2004l[?2004h>             if (inFlight >= g.maxRounds()) {
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             long spent = spentInWindow(e.group, window);
+[?2004l[?2004h>             if (spent != 0 && spent + (long) e.buckets > (long) g.bucketsPerWindow()) {
+[?2004l[?2004h>                 continue;
+[?2004l[?2004h>             }
+[?2004l[?2004h>             e.stage = TableStage.TIERING;
+[?2004l[?2004h>             e.epoch += 1;
+[?2004l[?2004h>             e.attemptsUsed += 1;
+[?2004l[?2004h>             e.lastHeartbeat = now;
+[?2004l[?2004h>             spending.computeIfAbsent(e.group, k -> new HashMap<>())
+[?2004l[?2004h>                     .put(window, spent + (long) e.buckets);
+[?2004l[?2004h>             flights.put(e.group, inFlight + 1);
+[?2004l[?2004h>             started.add(e.id);
+[?2004l;[?2004h>         }
+[?2004l[?2004h>         return started;
+[?2004l[?2004h>     }
+[?2004l)[?2004h> 
+[?2004l [?2004h>     private Entry inProgress(long tableId, long epoch) {
+[?2004l[?2004h>         Entry e = tables.get(tableId);
+[?2004l[?2004h>         if (e == null || e.stage != TableStage.TIERING || e.epoch != epoch) {
+[?2004l[?2004h>             return null;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return e;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     public boolean heartbeat(long tableId, long epoch, long now) {
+[?2004l[?2004h>         Entry e = inProgress(tableId, epoch);
+[?2004l[?2004h>         if (e == null) {
+[?2004li[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         e.lastHeartbeat = now;
+[?2004l[?2004h>         return true;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public boolean report(long tableId, long epoch, RoundOutcome outcome, long now) {
+[?2004l[?2004h>         if (outcome == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("outcome must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Entry e = inProgress(tableId, epoch);
+[?2004l--[?2004h>         if (e == null) {
+[?2004l----[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         end(e, outcome, now);
+[?2004l  [?2004h>         return true;
+[?2004l[?2004h>     }
+[?2004l----[?2004h> 
+[?2004l[?2004h>     private void end(Entry e, RoundOutcome outcome, long now) {
+[?2004l[?2004h>         switch (outcome) {
+[?2004lap[?2004h>             case TIERED:
+[?2004l[?2004h>                 e.attemptsUsed = 0;
+[?2004l;
+[?2004h>                 e.lastTieredAt = now;
+[?2004l[?2004h>                 e.stage = TableStage.WAITING;
+[?2004lu[?2004h>                 e.eligibleAt = satAdd(now, e.freshnessMs);
+[?2004l[?2004h>                 e.freshnessEligibility = true;
+[?2004l[?2004h>                 break;
+[?2004ls(Sta[?2004h>             case FORCE_FINISHED:
+[?2004l[?2004h>                 e.attemptsUsed = 0;
+[?2004l[?2004h>                 e.lastTieredAt = now;
+[?2004l  [?2004h>                 e.stage = TableStage.WAITING;
+[?2004lh[?2004h>                 e.eligibleAt = now;
+[?2004l[?2004h>                 e.freshnessEligibility = false;
+[?2004l=[?2004h>                 break;
+[?2004l[?2004h>             case FAILED:
+[?2004l[?2004h>             default:
+[?2004l+ 8 + 4[?2004h>                 e.freshnessEligibility = false;
+[?2004l=[?2004h>                 if (e.attemptsUsed >= policy.attemptsPerSeries()) {
+[?2004l[?2004h>                     e.stage = TableStage.QUARANTINED;
+[?2004l[?2004h>                 } else {
+[?2004l[?2004h>                     e.stage = TableStage.WAITING;
+[?2004l[?2004h>                     e.eligibleAt =
+[?2004l[?2004h>                             satAdd(now, satMul(policy.retryBackoffMs(), (long) e.attemptsUsed));
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 break;
+[?2004l
+[?2004h>         }
+[?2004l   [?2004h>     }
+[?2004l [?2004h> 
+[?2004l [?2004h>     public List<Long> expire(long now) {
+[?2004l[?2004h>         List<Long> ended = new ArrayList<>();
+[?2004l[?2004h>         long timeout = policy.heartbeatTimeoutMs();
+[?2004l[?2004h>         for (Entry e : tables.values()) {
+[?2004latt[?2004h>             if (e.stage != TableStage.TIERING) {
+[?2004l[?2004h>                 continue;
+[?2004l([?2004h>             }
+[?2004lt[?2004h>             // now >= lastHeartbeat + timeout, written to be safe against overflow
+[?2004l[?2004h>             if (now >= e.lastHeartbeat && now - e.lastHeartbeat >= timeout
+[?2004l[?2004h>                     || now >= e.lastHeartbeat && now - e.lastHeartbeat < 0) {
+[?2004l[?2004h>                 end(e, RoundOutcome.FAILED, now);
+[?2004l[?2004h>                 ended.add(e.id);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return ended;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l [?2004h>     public boolean release(long tableId, long now) {
+[?2004l[?2004h>         Entry e = tables.get(tableId);
+[?2004l[?2004h>         if (e == null || e.stage != TableStage.QUARANTINED || policy.group(e.group) == null) {
+[?2004l[?2004h>             return false;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         e.attemptsUsed = 0;
+[?2004l[?2004h>         e.stage = TableStage.WAITING;
+[?2004l[?2004h>         e.eligibleAt = now;
+[?2004l[?2004h>         e.freshnessEligibility = false;
+[?2004l[?2004h>         return true;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004lt[?2004h>     public TieringTableView view(long tableId) {
+[?2004l[?2004h>         Entry e = tables.get(tableId);
+[?2004l[?2004h>         if (e == null) {
+[?2004l[?2004h>             return null;
+[?2004l[?2004h>         }
+[?2004l   [?2004h>         return new TieringTableView(
+[?2004l[?2004h>                 e.id,
+[?2004l[?2004h>                 e.path,
+[?2004l [?2004h>                 e.group,
+[?2004l[?2004h>                 e.buckets,
+[?2004l[?2004h>                 e.freshnessMs,
+[?2004lpt[?2004h>                 e.stage,
+[?2004l[?2004h>                 e.epoch,
+[?2004l[?2004h>                 e.attemptsUsed,
+[?2004l[?2004h>                 e.stage == TableStage.WAITING ? e.eligibleAt : -1L,
+[?2004l[?2004h>                 e.lastTieredAt);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int attemptsLeft(long tableId) {
+[?2004l[?2004h>         Entry e = tables.get(tableId);
+[?2004l[?2004h>         if (e == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("unknown table: " + tableId);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (e.stage == TableStage.QUARANTINED) {
+[?2004l[?2004h>             return 0;
+[?2004l[?2004h>         }
+[?2004lCRC3[?2004h>         return (int) Math.max(0L, (long) policy.attemptsPerSeries() - (long) e.attemptsUsed);
+[?2004l[?2004h>     }
+[?2004l,[?2004h> 
+[?2004l[?2004h>     public List<Long> tables(TableStage stage) {
+[?2004l[?2004h>         if (stage == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("stage must not be null");
+[?2004l[?2004h>         }
+[?2004l [?2004h>         List<Long> ids = new ArrayList<>();
+[?2004l[?2004h>         for (Entry e : tables.values()) {
+[?2004l[?2004h>             if (e.stage == stage) {
+[?2004l[?2004h>                 ids.add(e.id);
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return ids;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public long spent(String group, long now) {
+[?2004l[?2004h>         if (group == null || policy.group(group) == null) {
+[?2004l[?2004h>             return 0L;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return spentInWindow(group, Math.floorDiv(now, policy.windowMs()));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public int inFlight(String group) {
+[?2004l[?2004h>         if (group == null || policy.group(group) == null) {
+[?2004l[?2004h>             return 0;
+[?2004l[?2004h>         }
+[?2004ls[?2004h>         int n = 0;
+[?2004l[?2004h>         for (Entry e : tables.values()) {
+[?2004l[?2004h>             if (e.stage == TableStage.TIERING && e.group.equals(group)) {
+[?2004l[?2004h>                 n++;
+[?2004l[?2004h>             }
+[?2004lng [?2004h>         }
+[?2004l[?2004h>         return n;
+[?2004l [?2004h>     }
+[?2004l      [?2004h> 
+[?2004l[?2004h>     // ------------------------------------------------------------------------------------------
+[?2004l[?2004h>     // snapshot / restore
+[?2004l[?2004h>     // ------------------------------------------------------------------------------------------
+[?2004l[?2004h> 
+[?2004l[?2004h>     public byte[] snapshot() {
+[?2004l[?2004h>         List<byte[][]> strings = new ArrayList<>();
+[?2004l[?2004h>         long size = HEADER_BYTES + TRAILER_BYTES;
+[?2004l[?2004h>         for (Entry e : tables.values()) {
+[?2004l[?2004h>             byte[][] s =
+[?2004l[?2004h>                     new byte[][] {
+[?2004l[?2004h>                         e.path.getDatabaseName().getBytes(StandardCharsets.UTF_8),
+[?2004l[?2004h>                         e.path.getTableName().getBytes(StandardCharsets.UTF_8),
+[?2004l[?2004h>                         e.group.getBytes(StandardCharsets.UTF_8)
+[?2004l[?2004h>                     };
+[?2004l[?2004h>             strings.add(s);
+[?2004l    [?2004h>             size += 8 + 12 + s[0].length + s[1].length + s[2].length + 4 + 8 + 1 + 8 + 4 + 8 + 8 + 1;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         ByteBuffer buf = ByteBuffer.allocate(Math.toIntExact(size));
+[?2004l[?2004h>         buf.putInt(MAGIC);
+[?2004l[?2004h>         buf.putInt(VERSION);
+[?2004l[?2004h>         buf.putInt(tables.size());
+[?2004l[?2004h>         int i = 0;
+[?2004l[?2004h>         for (Entry e : tables.values()) {
+[?2004l[?2004h>             byte[][] s = strings.get(i++);
+[?2004l[?2004h>             buf.putLong(e.id);
+[?2004l[?2004h>             for (byte[] b : s) {
+[?2004l[?2004h>                 buf.putInt(b.length);
+[?2004l[?2004h>                 buf.put(b);
+[?2004l[?2004h>             }
+[?2004l[?2004h>             buf.putInt(e.buckets);
+[?2004l[?2004h>             buf.putLong(e.freshnessMs);
+[?2004l[?2004h>             buf.put((byte) e.stage.ordinal());
+[?2004l[?2004h>             buf.putLong(e.epoch);
+[?2004l[?2004h>             buf.putInt(e.attemptsUsed);
+[?2004l[?2004h>             buf.putLong(e.eligibleAt);
+[?2004l[?2004h>             buf.putLong(e.lastTieredAt);
+[?2004l[?2004h>             buf.put((byte) (e.freshnessEligibility ? 1 : 0));
+[?2004l[?2004h>         }
+[?2004l[?2004h>         byte[] out = buf.array();
+[?2004l[?2004h>         CRC32 crc = new CRC32();
+[?2004l[?2004h>         crc.update(out, 0, out.length - TRAILER_BYTES);
+[?2004l[?2004h>         buf.putInt((int) crc.getValue());
+[?2004l[?2004h>         return out;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private static String readString(ByteBuffer buf) throws CharacterCodingException {
+[?2004l[?2004h>         int len = buf.getInt();
+[?2004l[?2004h>         if (len < 0 || len > buf.remaining()) {
+[?2004l[?2004h>             throw new IllegalArgumentException("corrupt snapshot: bad string length");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         ByteBuffer slice = buf.slice();
+[?2004l   } catch (IllegalArgumentException e) {
+            throw e;
+    [?2004h>         slice.limit(len);
+[?2004l[?2004h>         buf.position(buf.position() + len);
+[?2004l[?2004h>         return StandardCharsets.UTF_8
+[?2004l[?2004h>                 .newDecoder()
+[?2004l[?2004h>                 .onMalformedInput(CodingErrorAction.REPORT)
+[?2004l[?2004h>                 .onUnmappableCharacter(CodingErrorAction.REPORT)
+[?2004l[?2004h>                 .decode(slice)
+[?2004l[?2004h>                 .toString();
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public static TieringAdmission restore(byte[] data, TieringAdmissionPolicy policy, long now) {
+[?2004l[?2004h>         if (data == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("data must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if (policy == null) {
+[?2004l[?2004h>             throw new IllegalArgumentException("policy must not be null");
+[?2004l[?2004h>         }
+[?2004l[?2004h>         TieringAdmission admission = new TieringAdmission(policy);
+[?2004l[?2004h>         try {
+[?2004l[?2004h>             if (data.length < HEADER_BYTES + TRAILER_BYTES) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("corrupt snapshot: too short");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             int bodyEnd = data.length - TRAILER_BYTES;
+[?2004l[?2004h>             CRC32 crc = new CRC32();
+[?2004l[?2004h>             crc.update(data, 0, bodyEnd);
+[?2004l[?2004h>             if (ByteBuffer.wrap(data, bodyEnd, TRAILER_BYTES).getInt() != (int) crc.getValue()) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("corrupt snapshot: checksum mismatch");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             ByteBuffer buf = ByteBuffer.wrap(data, 0, bodyEnd).slice();
+[?2004l[?2004h>             if (buf.getInt() != MAGIC) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("not a tiering admission snapshot");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if (buf.getInt() != VERSION) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("unsupported snapshot version");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             int count = buf.getInt();
+[?2004l[?2004h>             if (count < 0) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("corrupt snapshot: bad table count");
+[?2004l[?2004h>             }
+[?2004l[?2004h>             TableStage[] stages = TableStage.values();
+[?2004l[?2004h>             for (int i = 0; i < count; i++) {
+[?2004l[?2004h>                 Entry e = new Entry();
+[?2004l[?2004h>                 e.id = buf.getLong();
+[?2004l[?2004h>                 String db = readString(buf);
+[?2004l[?2004h>                 String table = readString(buf);
+[?2004l[?2004h>                 e.path = new TablePath(db, table);
+[?2004l[?2004h>                 e.group = readString(buf);
+[?2004l[?2004h>                 e.buckets = buf.getInt();
+[?2004l[?2004h>                 e.freshnessMs = buf.getLong();
+[?2004l[?2004h>                 int stage = buf.get();
+[?2004l[?2004h>                 e.epoch = buf.getLong();
+[?2004l[?2004h>                 e.attemptsUsed = buf.getInt();
+[?2004l[?2004h>                 e.eligibleAt = buf.getLong();
+[?2004l[?2004h>                 e.lastTieredAt = buf.getLong();
+[?2004l[?2004h>                 int flag = buf.get();
+[?2004l[?2004h>                 if (e.buckets < 1
+[?2004l[?2004h>                         || e.freshnessMs < 0
+[?2004l[?2004h>                         || stage < 0
+[?2004l[?2004h>                         || stage >= stages.length
+[?2004l[?2004h>                         || e.epoch < 0
+[?2004l[?2004h>                         || e.attemptsUsed < 0
+[?2004l[?2004h>                         || (flag != 0 && flag != 1)
+[?2004l[?2004h>                         || e.group.isEmpty()
+[?2004l[?2004h>                         || admission.tables.containsKey(e.id)) {
+[?2004l[?2004h>                     throw new IllegalArgumentException("corrupt snapshot: bad table entry");
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 e.stage = stages[stage];
+[?2004l[?2004h>                 e.freshnessEligibility = flag == 1;
+[?2004l[?2004h> 
+[?2004l[?2004h>                 if (policy.group(e.group) == null) {
+[?2004l[?2004h>                     e.stage = TableStage.QUARANTINED;
+[?2004l[?2004h>                 } else if (e.stage == TableStage.TIERING) {
+[?2004l[?2004h>                     // the round in progress is gone; the attempt it used stays used
+[?2004l[?2004h>                     e.stage = TableStage.WAITING;
+[?2004l[?2004h>                     e.eligibleAt = now;
+[?2004l[?2004h>                     e.freshnessEligibility = false;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 if (e.stage == TableStage.WAITING
+[?2004l[?2004h>                         && e.attemptsUsed >= policy.attemptsPerSeries()) {
+[?2004l[?2004h>                     // the series has nothing left under this policy: never hand out another
+[?2004l[?2004h>                     // attempt
+[?2004l[?2004h>                     e.stage = TableStage.QUARANTINED;
+[?2004l[?2004h>                 }
+[?2004l[?2004h>                 admission.tables.put(e.id, e);
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if (buf.hasRemaining()) {
+[?2004l[?2004h>                 throw new IllegalArgumentException("corrupt snapshot: trailing bytes");
+[?2004l[?2004h>             }
+[?2004l[?2004h>         } catch (IllegalArgumentException e) {
+[?2004l[?2004h>             throw e;
+[?2004l[?2004h>         } catch (RuntimeException | CharacterCodingException e) {
+[?2004l[?2004h>             throw new IllegalArgumentException("corrupt snapshot", e);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         return admission;
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# python3 - <<'EOF'
+[?2004l[?2004h> p='fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> anchor='    public static final ConfigOption<String> LAKE_TIERING_IO_TMP_DIRS ='
+[?2004l[?2004h> assert anchor in s
+[?2004l[?2004h> def opt(typ,name,key,tcall,default,desc):
+[?2004l[?2004h>     return ('    public static final ConfigOption<%s> %s =\n            key("%s")\n                    .%s\n                    .defaultValue(%s)\n                    .withDescription(\n                            "%s");\n\n')%(typ,name,key,tcall,default,desc)
+[?2004l[?2004h> new=''.join([
+[?2004l[?2004h>  opt('Duration','LAKE_TIERING_ADMISSION_WINDOW','lake.tiering.admission.window','durationType()','Duration.ofMinutes(1)','The length of the window over which the lake tiering admission bucket budget is counted.'),
+[?2004l[?2004h>  opt('Integer','LAKE_TIERING_ADMISSION_BUCKETS_PER_WINDOW','lake.tiering.admission.buckets-per-window','intType()','1024','The number of buckets that may start tiering in one admission window.'),
+[?2004l[?2004h>  opt('Integer','LAKE_TIERING_ADMISSION_MAX_CONCURRENT_ROUNDS','lake.tiering.admission.max-concurrent-rounds','intType()','16','The maximum number of tiering rounds that may be in progress at once.'),
+[?2004l[?2004h>  opt('Integer','LAKE_TIERING_ADMISSION_ATTEMPTS_PER_SERIES','lake.tiering.admission.attempts-per-series','intType()','5','The number of tiering attempts a table may use without committing a round before it is quarantined.'),
+[?2004l[?2004h>  opt('Duration','LAKE_TIERING_ADMISSION_RETRY_BACKOFF','lake.tiering.admission.retry-backoff','durationType()','Duration.ofSeconds(30)','The backoff before retrying a failed tiering round, multiplied by the number of attempts used.'),
+[?2004l[?2004h>  opt('Duration','LAKE_TIERING_ADMISSION_HEARTBEAT_TIMEOUT','lake.tiering.admission.heartbeat-timeout','durationType()','Duration.ofMinutes(2)','The time without a heartbeat after which a tiering round is considered failed.'),
+[?2004l[?2004h> ])
+[?2004l[?2004h> s=s.replace(anchor,new+anchor,1)
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# clear; grep -n 'Nullable\|^import org.apache.fluss.server' $F | head; grep -n 'LakeTableTieringManager(' -B3 -A6 fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java; grep -n 'getNumBuckets\|getTablePath()' fluss-common/src/main/java/org/apache/fluss/metadata/TableInfo.java | head -4; grep -n 'public String get\|public TablePath(' fluss-common/src/main/java/org/apache/fluss/metadata/TablePath.java
+[?2004l[H[J[3J30:import org.apache.fluss.server.entity.LakeTieringTableInfo;
+31:import org.apache.fluss.server.metrics.group.LakeTieringMetricGroup;
+32:import org.apache.fluss.server.utils.timer.DefaultTimer;
+33:import org.apache.fluss.server.utils.timer.Timer;
+34:import org.apache.fluss.server.utils.timer.TimerTask;
+44:import javax.annotation.Nullable;
+423:    @Nullable
+641:            @Nullable TieringState curState, TieringState targetState) {
+[32m[K256[m[K[36m[K-[m[K            }
+[32m[K257[m[K[36m[K-[m[K
+[32m[K258[m[K[36m[K-[m[K            this.lakeTableTieringManager =
+[32m[K259[m[K[36m[K:[m[K                    new [01;31m[KLakeTableTieringManager([m[K
+[32m[K260[m[K[36m[K-[m[K                            new LakeTieringMetricGroup(metricRegistry, serverMetricGroup));
+[32m[K261[m[K[36m[K-[m[K
+[32m[K262[m[K[36m[K-[m[K            this.metadataManager = new MetadataManager(zkClient, conf, lakeCatalogDynamicLoader);
+[32m[K263[m[K[36m[K-[m[K            this.ioExecutor =
+[32m[K264[m[K[36m[K-[m[K                    Executors.newFixedThreadPool(
+[32m[K265[m[K[36m[K-[m[K                            conf.get(ConfigOptions.SERVER_IO_POOL_SIZE),
+145:    public TablePath getTablePath() {
+154:     * {@link #getTablePath()}.
+376:    public int getNumBuckets() {
+[32m[K66[m[K[36m[K:[m[K    [01;31m[Kpublic TablePath([m[KString databaseName, String tableName) {
+[32m[K75[m[K[36m[K:[m[K    [01;31m[Kpublic String get[m[KDatabaseName() {
+[32m[K79[m[K[36m[K:[m[K    [01;31m[Kpublic String get[m[KTableName() {
+[?2004hroot@4d1f4790065e:/app# python3 - <<'EOF'
+[?2004l[?2004h> p='fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> def rep(a,b):
+[?2004l[?2004h>     global s
+[?2004l[?2004h>     assert a in s, a
+[?2004l[?2004h>     s=s.replace(a,b,1)
+[?2004l[?2004h> rep('import org.apache.fluss.server.entity.LakeTieringTableInfo;\n','import org.apache.fluss.server.coordinator.tiering.TieringAdmission;\nimport org.apache.fluss.server.coordinator.tiering.TieringAdmissionPolicy;\nimport org.apache.fluss.server.entity.LakeTieringTableInfo;\n')
+[?2004l[?2004h> rep('    private final Clock clock;\n','    private final Clock clock;\n\n    // admission state of lake tables, null when created without a policy\n    @Nullable private final TieringAdmission tieringAdmission;\n')
+[?2004l[?2004h> rep('''    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+[?2004l[?2004h>         this(
+[?2004l[?2004h> ''','''    public LakeTableTieringManager(LakeTieringMetricGroup lakeTieringMetricGroup) {
+[?2004l[?2004h>         this(lakeTieringMetricGroup, null);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     public LakeTableTieringManager(
+[?2004l[?2004h>             LakeTieringMetricGroup lakeTieringMetricGroup,
+[?2004l[?2004h>             @Nullable TieringAdmissionPolicy tieringAdmissionPolicy) {
+[?2004l[?2004h>         this(
+[?2004l[?2004h> ''')
+[?2004l[?2004h> rep('''                SystemClock.getInstance(),
+[?2004l[?2004h>                 lakeTieringMetricGroup);
+[?2004l[?2004h>     }
+[?2004l[?2004h> ''','''                SystemClock.getInstance(),
+[?2004l[?2004h>                 lakeTieringMetricGroup,
+[?2004l[?2004h>                 tieringAdmissionPolicy);
+[?2004l[?2004h>     }
+[?2004l[?2004h> ''')
+[?2004l[?2004h> rep('''            Clock clock,
+[?2004l[?2004h>             LakeTieringMetricGroup lakeTieringMetricGroup) {
+[?2004l[?2004h> ''','''            Clock clock,
+[?2004l[?2004h>             LakeTieringMetricGroup lakeTieringMetricGroup) {
+[?2004l[?2004h>         this(
+[?2004l[?2004h>                 lakeTieringScheduleTimer,
+[?2004l[?2004h>                 lakeTieringServiceTimeoutChecker,
+[?2004l[?2004h>                 clock,
+[?2004l[?2004h>                 lakeTieringMetricGroup,
+[?2004l[?2004h>                 null);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     protected LakeTableTieringManager(
+[?2004l[?2004h>             Timer lakeTieringScheduleTimer,
+[?2004l[?2004h>             ScheduledExecutorService lakeTieringServiceTimeoutChecker,
+[?2004l[?2004h>             Clock clock,
+[?2004l[?2004h>             LakeTieringMetricGroup lakeTieringMetricGroup,
+[?2004l[?2004h>             @Nullable TieringAdmissionPolicy tieringAdmissionPolicy) {
+[?2004l[?2004h>         this.tieringAdmission =
+[?2004l[?2004h>                 tieringAdmissionPolicy == null
+[?2004l[?2004h>                         ? null
+[?2004l[?2004h>                         : new TieringAdmission(tieringAdmissionPolicy);
+[?2004l[?2004h> ''')
+[?2004l[?2004h> rep('''    private void registerMetrics() {''','''    /** Returns the tiering admission component, or null when created without a policy. */
+[?2004l[?2004h>     @Nullable
+[?2004l[?2004h>     public TieringAdmission getTieringAdmission() {
+[?2004l[?2004h>         return tieringAdmission;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     private void registerMetrics() {''')
+[?2004l[?2004h> rep('''        tableTierEpoch.put(tableId, 0L);
+[?2004l[?2004h> ''','''        tableTierEpoch.put(tableId, 0L);
+[?2004l[?2004h>         if (tieringAdmission != null) {
+[?2004l[?2004h>             // a re-registration replaces the earlier one as a new table
+[?2004l[?2004h>             tieringAdmission.drop(tableId);
+[?2004l[?2004h>             tieringAdmission.register(
+[?2004l[?2004h>                     tableId,
+[?2004l[?2004h>                     tableInfo.getTablePath(),
+[?2004l[?2004h>                     TieringAdmissionPolicy.DEFAULT_GROUP,
+[?2004l[?2004h>                     tableInfo.getNumBuckets(),
+[?2004l[?2004h>                     tableInfo.getTableConfig().getDataLakeFreshness().toMillis(),
+[?2004l[?2004h>                     lastTieredTime);
+[?2004l[?2004h>         }
+[?2004l[?2004h> ''')
+[?2004l[?2004h> rep('''                    tablePaths.remove(tableId);
+[?2004l[?2004h> ''','''                    tablePaths.remove(tableId);
+[?2004l[?2004h>                     if (tieringAdmission != null) {
+[?2004l[?2004h>                         tieringAdmission.drop(tableId);
+[?2004l[?2004h>                     }
+[?2004l[?2004h> ''')
+[?2004l[?2004h> rep('''                    tableLakeFreshness.put(tableId, newFreshnessMs);
+[?2004l[?2004h> ''','''                    tableLakeFreshness.put(tableId, newFreshnessMs);
+[?2004l[?2004h>                     if (tieringAdmission != null) {
+[?2004l[?2004h>                         tieringAdmission.updateFreshness(tableId, newFreshnessMs);
+[?2004l[?2004h>                     }
+[?2004l[?2004h> ''')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> p='fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java'
+[?2004l[?2004h> s=open(p).read()
+[?2004l[?2004h> rep('''                            new LakeTieringMetricGroup(metricRegistry, serverMetricGroup));''','''                            new LakeTieringMetricGroup(metricRegistry, serverMetricGroup),
+[?2004l[?2004h>                             org.apache.fluss.server.coordinator.tiering.TieringAdmissionPolicy
+[?2004l[?2004h>                                     .fromConfiguration(conf));''')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# clear; mvn -o -B -q -pl fluss-server -am test-compile -Dspotless.check.skip=true -Dcheckstyle.skip=true -Drat.skip=true 2>&1 | tail -30
+[?2004l[H[J[3J[?2004hroot@4d1f4790065e:/app# T=fluss-server/src/test/java/org/apache/fluss/server/coordinator/tiering; mkdir -p $T; cat /tmp/lic > $T/TieringAdmissionTest.java; cat >> $T/TieringAdmissionTest.java <<'EOF'
+[?2004l[?2004h> 
+[?2004l[?2004h> package org.apache.fluss.server.coordinator.tiering;
+[?2004l[?2004h> 
+[?2004l[?2004h> import org.apache.fluss.config.Configuration;
+[?2004l[?2004h> import org.apache.fluss.metadata.TablePath;
+[?2004l[?2004h> 
+[?2004l)[?2004h> import org.junit.jupiter.api.Test;
+[?2004lertThat(p)
+          [?2004h> 
+[?2004l [?2004h> import java.util.Arrays;
+[?2004l[?2004h> import java.util.Collections;
+[?2004lieringAdm[?2004h> 
+[?2004l[?2004h> import static org.assertj.core.api.Assertions.assertThat;
+[?2004l[?2004h> import static org.assertj.core.api.Assertions.assertThatThrownBy;
+[?2004l[?2004h> 
+[?2004l[?2004h> /** Test for {@link TieringAdmission}. */
+[?2004l[?2004h> class TieringAdmissionTest {
+[?2004l[?2004h> 
+[?2004l [?2004h>     private static TieringAdmissionPolicy policy(int attempts) {
+[?2004l[?2004h>         return new TieringAdmissionPolicy(
+[?2004l[?2004h>                 1000, attempts, 10, 100, Collections.singletonList(new TieringGroup("g", 10, 2)));
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Test
+[?2004l[?2004h>     void testBudgetAndOrder() {
+[?2004l[?2004h>         TieringAdmission a = new TieringAdmission(policy(3));
+[?2004l[?2004h>         a.register(1, TablePath.of("d", "t1"), "g", 20, 0, 0);
+[?2004l[?2004h>         a.register(2, TablePath.of("d", "t2"), "g", 4, 0, 0);
+[?2004l[?2004h>         a.register(3, TablePath.of("d", "t3"), "g", 4, 0, 5);
+[?2004l[?2004h>         // oversized table starts on an empty window, the rest cannot pay
+[?2004l[?2004h>         assertThat(a.admit(10)).containsExactly(1L);
+[?2004l[?2004h>         assertThat(a.spent("g", 10)).isEqualTo(20);
+[?2004l[?2004h>         assertThat(a.admit(1000)).containsExactly(2L);
+[?2004l[?2004h>         assertThat(a.inFlight("g")).isEqualTo(2);
+[?2004l[?2004h>         assertThat(a.report(1, 1, RoundOutcome.TIERED, 1001)).isTrue();
+[?2004l[?2004h>         assertThat(a.admit(1002)).containsExactly(3L);
+[?2004l[?2004h>         assertThat(a.spent("g", 1002)).isEqualTo(8);
+[?2004l[?2004h>         assertThat(a.spent("nope", 1002)).isEqualTo(0);
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Test
+[?2004l[?2004h>     void testQuarantineAndRestore() {
+[?2004l[?2004h>         TieringAdmission a = new TieringAdmission(policy(2));
+[?2004l[?2004h>         a.register(1, TablePath.of("d", "t1"), "g", 1, 0, 0);
+[?2004l[?2004h>         assertThat(a.admit(0)).containsExactly(1L);
+[?2004l[?2004h>         assertThat(a.report(1, 1, RoundOutcome.FAILED, 1)).isTrue();
+[?2004l[?2004h>         assertThat(a.view(1).eligibleAt()).isEqualTo(11);
+[?2004l[?2004h>         assertThat(a.admit(11)).containsExactly(1L);
+[?2004l[?2004h>         // last attempt in progress: a failover must not hand the attempt back
+[?2004l[?2004h>         TieringAdmission r = TieringAdmission.restore(a.snapshot(), policy(2), 50);
+[?2004l[?2004h>         assertThat(r.view(1).attemptsUsed()).isEqualTo(2);
+[?2004l[?2004h>         assertThat(r.attemptsLeft(1)).isEqualTo(0);
+[?2004l[?2004h>         assertThat(r.admit(5000)).isEmpty();
+[?2004l[?2004h>         assertThat(r.heartbeat(1, 2, 60)).isFalse();
+[?2004l[?2004h>         assertThat(r.spent("g", 50)).isEqualTo(0);
+[?2004l[?2004h> 
+[?2004l[?2004h>         assertThat(a.expire(110)).isEmpty();
+[?2004l[?2004h>         assertThat(a.expire(111)).containsExactly(1L);
+[?2004l[?2004h>         assertThat(a.view(1).stage()).isEqualTo(TableStage.QUARANTINED);
+[?2004l[?2004h>         assertThat(a.view(1).eligibleAt()).isEqualTo(-1);
+[?2004l[?2004h>         assertThat(a.release(1, 200)).isTrue();
+[?2004l[?2004h>         assertThat(a.view(1).epoch()).isEqualTo(2);
+[?2004l[?2004h>         assertThat(a.attemptsLeft(1)).isEqualTo(2);
+[?2004l[?2004h> 
+[?2004l[?2004h>         byte[] data = a.snapshot();
+[?2004l[?2004h>         assertThatThrownBy(
+[?2004l[?2004h>                         () ->
+[?2004l[?2004h>                                 TieringAdmission.restore(
+[?2004l[?2004h>                                         Arrays.copyOf(data, data.length - 1), policy(2), 0))
+[?2004l[?2004h>                 .isInstanceOf(IllegalArgumentException.class);
+[?2004l[?2004h>         assertThatThrownBy(
+[?2004l[?2004h>                         () ->
+[?2004l[?2004h>                                 TieringAdmission.restore(
+[?2004l[?2004h>                                         Arrays.copyOf(data, data.length + 1), policy(2), 0))
+[?2004l[?2004h>                 .isInstanceOf(IllegalArgumentException.class);
+[?2004l[?2004h>         assertThatThrownBy(() -> TieringAdmission.restore(new byte[0], policy(2), 0))
+[?2004l[?2004h>                 .isInstanceOf(IllegalArgumentException.class);
+[?2004l[?2004h>         for (int i = 0; i < data.length; i++) {
+[?2004l[?2004h>             byte[] c = data.clone();
+[?2004l[?2004h>             c[i] ^= 0x40;
+[?2004l[?2004h>             try {
+[?2004l[?2004h>                 TieringAdmission.restore(c, policy(2), 0);
+[?2004l[?2004h>             } catch (IllegalArgumentException expected) {
+[?2004l[?2004h>                 // fine
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         TieringAdmission other =
+[?2004l[?2004h>                 TieringAdmission.restore(
+[?2004l[?2004h>                         data,
+[?2004l[?2004h>                         new TieringAdmissionPolicy(
+[?2004l[?2004h>                                 1, 1, 0, 1, Collections.singletonList(new TieringGroup("x", 1, 1))),
+[?2004l[?2004h>                         0);
+[?2004l[?2004h>         assertThat(other.view(1).isClosed()).isTrue();
+[?2004l[?2004h>         assertThat(other.release(1, 0)).isFalse();
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     @Test
+[?2004l[?2004h>     void testFromConfiguration() {
+[?2004l[?2004h>         TieringAdmissionPolicy p = TieringAdmissionPolicy.fromConfiguration(new Configuration());
+[?2004l[?2004h>         assertThat(p)
+[?2004l[?2004h>                 .isEqualTo(
+[?2004l[?2004h>                         new TieringAdmissionPolicy(
+[?2004l[?2004h>                                 60_000,
+[?2004l[?2004h>                                 5,
+[?2004l[?2004h>                                 30_000,
+[?2004l[?2004h>                                 120_000,
+[?2004l[?2004h>                                 Collections.singletonList(new TieringGroup("default", 1024, 16))));
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4d1f4790065e:/app# clear; mvn -o -B -q spotless:apply -pl fluss-common,fluss-server 2>&1 | tail -5; mvn -o -B -pl fluss-server -am test -Dtest='TieringAdmissionTest,LakeTableTieringManagerTest' -Dspotless.check.skip=true -Dcheckstyle.skip=true -Drat.skip=true -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | grep -E 'Tests run|ERROR|FAIL|BUILD' | head -30; git status --short
+[?2004l[H[J[3J[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] Re-run Maven using the -X switch to enable full debug logging.
+[ERROR] 
+[ERROR] For more information about the errors and possible solutions, please read the following articles:
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/PluginExecutionException
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.345 s - in org.apache.fluss.server.coordinator.tiering.TieringAdmissionTest
+[INFO] Tests run: 9, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.008 s - in org.apache.fluss.server.coordinator.LakeTableTieringManagerTest
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+ [31mM[m fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java
+ [31mM[m fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java
+ [31mM[m fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java
+[31m??[m fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/
+[31m??[m fluss-server/src/test/java/org/apache/fluss/server/coordinator/tiering/
+[?2004hroot@4d1f4790065e:/app# clear; git status --short; ls fluss-server/src/test/java/org/apache/fluss/server/coordinator/tiering/
+[?2004l[H[J[3J [31mM[m fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java
+ [31mM[m fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java
+ [31mM[m fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java
+[31m??[m fluss-server/src/main/java/org/apache/fluss/server/coordinator/tiering/
+[31m??[m fluss-server/src/test/java/org/apache/fluss/server/coordinator/tiering/
+TieringAdmissionTest.java
+[?2004hroot@4d1f4790065e:/app# mvn -o -B -pl fluss-server -am test -Dtest='TieringAdmissionTest,LakeTableTieringManagerTest' -Dspotless.check.skip=true -Dcheckstyle.skip=true -Drat.skip=true -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false > /tmp/test.log 2>&1; grep -E 'Tests run|ERROR|FAIL|BUILD' /tmp/test.log | head -30
+[?2004l[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.385 s - in org.apache.fluss.server.coordinator.tiering.TieringAdmissionTest
+[INFO] Tests run: 9, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.411 s - in org.apache.fluss.server.coordinator.LakeTableTieringManagerTest
+[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[?2004hroot@4d1f4790065e:/app# clear; grep -rln 'lake.tiering.io-tmp-dirs\|LAKE_TIERING_IO_TMP_DIRS' --include=*.java --include=*.md --include=*.mdx --include=*.html . 2>/dev/null | grep -v '/target/' | head
+[?2004l[H[J[3J./fluss-flink/fluss-flink-common/src/test/java/org/apache/fluss/flink/utils/FlinkConnectorOptionsUtilTest.java
+./fluss-flink/fluss-flink-common/src/main/java/org/apache/fluss/flink/utils/FlinkConnectorOptionsUtils.java
+./fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java
+[?2004hroot@4d1f4790065e:/app# mvn -o -B -pl fluss-server -am test -Dtest='CoordinatorServerTest,CoordinatorEventProcessorTest,TableBucketStateMachineTest,RebalanceManagerTest,TieringAdmissionTest' -Dspotless.check.skip=true -Dcheckstyle.skip=true -Drat.skip=true -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false > /tmp/test2.log 2>&1; grep -E 'Tests run:|ERROR|BUILD' /tmp/test2.log | head -20; git diff --stat
+[?2004l[INFO] Tests run: 13, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.791 s - in org.apache.fluss.server.coordinator.statemachine.TableBucketStateMachineTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.244 s - in org.apache.fluss.server.coordinator.rebalance.RebalanceManagerTest
+[INFO] Tests run: 34, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.965 s - in org.apache.fluss.server.coordinator.CoordinatorEventProcessorTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.009 s - in org.apache.fluss.server.coordinator.tiering.TieringAdmissionTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 24.184 s - in org.apache.fluss.server.coordinator.CoordinatorServerTest
+[INFO] Tests run: 59, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+ fluss-common/src/main/java/org/apache/fluss/config/ConfigOptions.java                       | 42 [32m++++++++++++++++++++++++++++++++++++++++++[m
+ fluss-server/src/main/java/org/apache/fluss/server/coordinator/CoordinatorServer.java       |  4 [32m+++[m[31m-[m
+ fluss-server/src/main/java/org/apache/fluss/server/coordinator/LakeTableTieringManager.java | 55 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[3
+1m-[m
+ 3 files changed, 99 insertions(+), 2 deletions(-)
+[?2004hroot@4d1f4790065e:/app# 

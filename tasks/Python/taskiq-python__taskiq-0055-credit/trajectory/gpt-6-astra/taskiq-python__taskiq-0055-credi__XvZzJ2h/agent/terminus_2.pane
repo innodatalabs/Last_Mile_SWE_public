@@ -1,0 +1,4298 @@
+[?2004hroot@4465d7930829:/app# cat taskiq/middlewares/smart_retry_middleware.py
+[?2004limport datetime
+import random
+from collections.abc import Iterable
+from logging import getLogger
+from typing import Any
+
+from taskiq import ScheduleSource
+from taskiq.abc.middleware import TaskiqMiddleware
+from taskiq.exceptions import NoResultError
+from taskiq.kicker import AsyncKicker
+from taskiq.message import TaskiqMessage
+from taskiq.result import TaskiqResult
+
+__all__ = ("SmartRetryMiddleware",)
+
+_logger = getLogger("taskiq.smart_retry_middleware")
+
+
+class SmartRetryMiddleware(TaskiqMiddleware):
+    """Middleware to retry tasks delays.
+
+    This middleware retries failed tasks with support for:
+    - max retries
+    - delay
+    - jitter
+    - exponential backoff
+    """
+
+    def __init__(
+        self,
+        default_retry_count: int = 3,
+        default_retry_label: bool = False,
+        no_result_on_retry: bool = True,
+        default_delay: float = 5,
+        use_jitter: bool = False,
+        use_delay_exponent: bool = False,
+        max_delay_exponent: float = 60,
+        schedule_source: ScheduleSource | None = None,
+        types_of_exceptions: Iterable[type[BaseException]] | None = None,
+    ) -> None:
+        """
+        Initialize retry middleware.
+
+        :param default_retry_count: Default max retries if not specified.
+        :param default_retry_label: Whether to retry tasks by default.
+        :param no_result_on_retry: Replace result with NoResultError on retry.
+        :param default_delay: Delay in seconds before retrying.
+        :param use_jitter: Add random jitter to retry delay.
+        :param use_delay_exponent: Apply exponential backoff to delay.
+        :param max_delay_exponent: Maximum allowed delay when using backoff.
+        :param schedule_source: Schedule source to use for scheduling.
+            If None, the default broker will be used.
+        :param types_of_exceptions: Types of exceptions to retry from.
+        """
+        super().__init__()
+        self.default_retry_count = default_retry_count
+        self.default_retry_label = default_retry_label
+        self.no_result_on_retry = no_result_on_retry
+        self.default_delay = default_delay
+        self.use_jitter = use_jitter
+        self.use_delay_exponent = use_delay_exponent
+        self.max_delay_exponent = max_delay_exponent
+        self.schedule_source = schedule_source
+        self.types_of_exceptions = types_of_exceptions
+
+        if not isinstance(schedule_source, (ScheduleSource, type(None))):
+            raise TypeError(
+                "schedule_source must be an instance of ScheduleSource or None",
+            )
+
+    def _get_types_of_exceptions(
+        self,
+        message: TaskiqMessage,
+    ) -> Iterable[type[BaseException]] | None:
+        """
+        Resolve retryable exception types for a task.
+
+        Per-task ``types_of_exceptions`` set via the task decorator take
+        precedence over the broker-wide value. Types are read from the
+        registered task object, since label values are stringified when a
+        message is serialized and cannot carry real exception types.
+
+        :param message: Original task message.
+        :return: Effective exception types or None.
+        """
+        task = self.broker.find_task(message.task_name)
+        if task is not None:
+            task_types = task.labels.get("types_of_exceptions")
+            if task_types is not None:
+                return task_types
+        return self.types_of_exceptions
+
+    def is_retry_on_error(self, message: TaskiqMessage) -> bool:
+        """
+        Check if retry is enabled for this task.
+
+        Looks for `retry_on_error` label, falls back to default.
+
+        :param message: Original task message.
+        :return: True if should retry on error.
+        """
+        retry_on_error = message.labels.get("retry_on_error")
+        if isinstance(retry_on_error, str):
+            retry_on_error = retry_on_error.lower() == "true"
+        if retry_on_error is None:
+            retry_on_error = self.default_retry_label
+        return retry_on_error
+
+    def make_delay(self, message: TaskiqMessage, retries: int) -> float:
+        """
+        Calculate retry delay.
+
+        Includes jitter and exponential backoff if enabled.
+
+        :param message: Task message.
+        :param retries: Current retry count.
+        :return: Delay in seconds.
+        """
+        delay = float(message.labels.get("delay", self.default_delay))
+        if self.use_delay_exponent:
+            delay = min(delay * retries, self.max_delay_exponent)
+
+        if self.use_jitter:
+            delay += random.random()  # noqa: S311
+
+        return delay
+
+    async def on_send(
+        self,
+        kicker: AsyncKicker[Any, Any],
+        message: TaskiqMessage,
+        delay: float,
+    ) -> None:
+        """Execute the task with a delay."""
+        if self.schedule_source is None:
+            await kicker.with_labels(delay=delay).kiq(*message.args, **message.kwargs)
+        else:
+            target_time = datetime.datetime.now(
+                datetime.timezone.utc,
+            ) + datetime.timedelta(
+                seconds=delay,
+            )
+            await kicker.schedule_by_time(
+                self.schedule_source,
+                target_time,
+                *message.args,
+                **message.kwargs,
+            )
+
+    async def on_error(
+        self,
+        message: TaskiqMessage,
+        result: TaskiqResult[Any],
+        exception: BaseException,
+    ) -> None:
+        """
+        Retry on error.
+
+        If an error is raised during task execution,
+        this middleware schedules the task to be retried
+        after a calculated delay.
+
+        :param message: Message that caused the error.
+        :param result: Execution result.
+        :param exception: Caught exception.
+        """
+        types_of_exceptions = self._get_types_of_exceptions(message)
+        if types_of_exceptions is not None and not isinstance(
+            exception,
+            tuple(types_of_exceptions),
+        ):
+            return
+
+        if isinstance(exception, NoResultError):
+            return
+
+        retry_on_error = self.is_retry_on_error(message)
+
+        if not retry_on_error:
+            return
+
+        retries = int(message.labels.get("_retries", 0)) + 1
+        max_retries = int(message.labels.get("max_retries", self.default_retry_count))
+
+        if retries < max_retries:
+            delay = self.make_delay(message, retries)
+
+            _logger.info(
+                "Task %s failed. Retrying %d/%d in %.2f seconds.",
+                message.task_name,
+                retries,
+                max_retries,
+                delay,
+            )
+
+            kicker: AsyncKicker[Any, Any] = (
+                AsyncKicker(
+                    task_name=message.task_name,
+                    broker=self.broker,
+                    labels=message.labels,
+                )
+                .with_task_id(message.task_id)
+                .with_labels(_retries=retries)
+            )
+
+            await self.on_send(kicker, message, delay)
+
+            if self.no_result_on_retry:
+                result.error = NoResultError()
+
+        else:
+            _logger.warning(
+                "Task '%s' invocation failed. Maximum retries count is reached.",
+                message.task_name,
+            )
+[?2004hroot@4465d7930829:/app# cat taskiq/middlewares/__init__.py taskiq/__init__.py
+[?2004l"""Taskiq middlewares."""
+
+from .prometheus_middleware import PrometheusMiddleware
+from .simple_retry_middleware import SimpleRetryMiddleware
+from .smart_retry_middleware import SmartRetryMiddleware
+from .taskiq_admin_middleware import TaskiqAdminMiddleware
+
+__all__ = (
+    "PrometheusMiddleware",
+    "SimpleRetryMiddleware",
+    "SmartRetryMiddleware",
+    "TaskiqAdminMiddleware",
+)
+"""Distributed task manager."""
+
+from importlib.metadata import version
+
+from taskiq_dependencies import Depends as TaskiqDepends
+
+from taskiq.abc.broker import AsyncBroker, AsyncTaskiqDecoratedTask
+from taskiq.abc.formatter import TaskiqFormatter
+from taskiq.abc.middleware import TaskiqMiddleware
+from taskiq.abc.result_backend import AsyncResultBackend
+from taskiq.abc.schedule_source import ScheduleSource
+from taskiq.acks import AckableMessage, AcknowledgeType
+from taskiq.brokers.inmemory_broker import InMemoryBroker
+from taskiq.brokers.shared_broker import async_shared_broker
+from taskiq.brokers.zmq_broker import ZeroMQBroker
+from taskiq.context import Context
+from taskiq.events import TaskiqEvents
+from taskiq.exceptions import (
+    NoResultError,
+    ResultGetError,
+    ResultIsReadyError,
+    SecurityError,
+    SendTaskError,
+    TaskiqError,
+    TaskiqResultTimeoutError,
+)
+from taskiq.funcs import gather
+from taskiq.message import BrokerMessage, TaskiqMessage
+from taskiq.middlewares import (
+    PrometheusMiddleware,
+    SimpleRetryMiddleware,
+    SmartRetryMiddleware,
+)
+from taskiq.result import TaskiqResult
+from taskiq.scheduler.scheduled_task import ScheduledTask
+from taskiq.scheduler.scheduler import TaskiqScheduler
+from taskiq.state import TaskiqState
+from taskiq.task import AsyncTaskiqTask
+
+__version__ = version("taskiq")
+
+__all__ = [
+    "AckableMessage",
+    "AcknowledgeType",
+    "AsyncBroker",
+    "AsyncResultBackend",
+    "AsyncTaskiqDecoratedTask",
+    "AsyncTaskiqTask",
+    "BrokerMessage",
+    "Context",
+    "InMemoryBroker",
+    "NoResultError",
+    "PrometheusMiddleware",
+    "ResultGetError",
+    "ResultIsReadyError",
+    "ScheduleSource",
+    "ScheduledTask",
+    "SecurityError",
+    "SendTaskError",
+    "SimpleRetryMiddleware",
+    "SmartRetryMiddleware",
+    "TaskiqDepends",
+    "TaskiqError",
+    "TaskiqEvents",
+    "TaskiqFormatter",
+    "TaskiqMessage",
+    "TaskiqMiddleware",
+    "TaskiqResult",
+    "TaskiqResultTimeoutError",
+    "TaskiqScheduler",
+    "TaskiqState",
+    "ZeroMQBroker",
+    "__version__",
+    "async_shared_broker",
+    "gather",
+]
+[?2004hroot@4465d7930829:/app# cat taskiq/exceptions.py
+[?2004lfrom typing import Any
+
+from taskiq.error import Error
+
+
+class TaskiqError(Error):
+    """Base exception for all errors."""
+
+    __template__ = "Exception occurred"
+
+
+class TaskiqResultTimeoutError(TaskiqError):
+    """Waiting for task results has timed out."""
+
+    __template__ = "Waiting for task results has timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class BrokerError(TaskiqError):
+    """Base class for all broker errors."""
+
+    __template__ = "Base exception for all broker errors"
+
+
+class ListenError(TaskiqError):
+    """Error if the broker is unable to listen to the queue."""
+
+
+class SharedBrokerListenError(ListenError):
+    """Error when someone tries to listen to the queue with shared broker."""
+
+    __template__ = "Shared broker cannot listen"
+
+
+class SendTaskError(BrokerError):
+    """Error if the broker was unable to send the task to the queue."""
+
+    __template__ = "Cannot send task to the queue"
+
+
+class SharedBrokerSendTaskError(SendTaskError):
+    """Error when someone tries to send task with shared broker."""
+
+    __template__ = (
+        "You cannot use kiq directly on shared task without setting the default_broker."
+    )
+
+
+class UnknownTaskError(SendTaskError):
+    """Error if task is unknown."""
+
+    __template__ = "Cannot send unknown task to the queue, task name - {task_name}"
+    task_name: str
+
+
+class ResultBackendError(TaskiqError):
+    """Base class for all ResultBackend errors."""
+
+    __template__ = "Base exception for all result backend errors"
+
+
+class ResultGetError(ResultBackendError):
+    """Error if ResultBackend was unable to get result."""
+
+    __template__ = "Cannot get result for the task"
+
+
+class ResultSetError(ResultBackendError):
+    """Error if ResultBackend was unable to set result."""
+
+    __template__ = "Cannot set result for the task"
+
+
+class ResultIsReadyError(ResultBackendError):
+    """Error if ResultBackend was unable to find out if the task is ready."""
+
+    __template__ = "Cannot find out if the task is ready"
+
+
+class SecurityError(TaskiqError):
+    """Security related exception."""
+
+    __template__ = "Security exception occurred: {description}"
+    description: str
+
+
+class NoResultError(TaskiqError):
+    """Error if user does not want to set result."""
+
+    __template__ = "User doesn't want to set result"
+
+
+class TaskRejectedError(TaskiqError):
+    """Task was rejected."""
+
+    __template__ = "Task was rejected"
+
+
+class ScheduledTaskCancelledError(TaskiqError):
+    """Scheduled task was cancelled and not sent to the queue."""
+
+    __template__ = "Cannot send scheduled task to the queue."
+
+
+class TaskBrokerMismatchError(TaskRejectedError):
+    """Task has a different broker than the one it was registered to."""
+
+    __template__ = "Task already has a different broker ({broker})"
+    broker: Any
+[?2004hroot@4465d7930829:/app# cat taskiq/cli/worker/args.py
+[?2004lfrom argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, Namespace
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from taskiq.acks import AcknowledgeType
+from taskiq.cli.common_args import LogLevel
+
+
+def receiver_arg_type(string: str) -> tuple[str, str]:
+    """
+    Parse cli --receiver_arg argument value.
+
+    :param string: cli argument value in format key=value.
+    :raises ValueError: if value not in format.
+    :return: (key, value) pair.
+    """
+    args = string.split("=", 1)
+    if len(args) != 2:
+        raise ValueError(f"Invalid value: {string}")
+    return args[0], args[1]
+
+
+@dataclass
+class WorkerArgs:
+    """Taskiq worker CLI arguments."""
+
+    broker: str
+    modules: list[str]
+    app_dir: str | None = None
+    tasks_pattern: Sequence[str] = ("**/tasks.py",)
+    fs_discover: bool = False
+    configure_logging: bool = True
+    log_level: LogLevel = LogLevel.INFO
+    log_format: str = (
+        "[%(asctime)s][%(name)s][%(levelname)-7s][%(processName)s] %(message)s"
+    )
+    workers: int = 2
+    max_threadpool_threads: int | None = None
+    max_process_pool_processes: int | None = None
+    no_parse: bool = False
+    shutdown_timeout: float = 5
+    reload: bool = False
+    reload_dirs: list[str] = field(default_factory=list)
+    no_gitignore: bool = False
+    max_async_tasks: int = 100
+    max_async_tasks_jitter: int = 0
+    receiver: str = "taskiq.receiver:Receiver"
+    receiver_arg: list[tuple[str, str]] = field(default_factory=list)
+    max_prefetch: int = 0
+    no_propagate_errors: bool = False
+    max_fails: int = -1
+    ack_type: AcknowledgeType = AcknowledgeType.WHEN_SAVED
+    max_tasks_per_child: int | None = None
+    wait_tasks_timeout: float | None = None
+    hardkill_count: int = 3
+    use_process_pool: bool = False
+
+    @classmethod
+    def from_cli(
+        cls,
+        args: Sequence[str] | None = None,
+        defaults: dict[str, Any] | None = None,
+    ) -> "WorkerArgs":
+        """
+        Construct TaskiqArgs instanc from CLI arguments.
+
+        :param args: list of args as for cli.
+        :param defaults: default worker arguments.
+        :return: TaskiqArgs instance.
+        """
+        parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
+        parser.add_argument(
+            "broker",
+            help=(
+                "Where to search for broker or broker factory function. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+            "--app-dir",
+            "-d",
+            default=None,
+            help=(
+                "Path to application directory. "
+                "This path will be used to import tasks modules. "
+                "If not specified, current working directory will be used."
+            ),
+        )
+        parser.add_argument(
+            "--receiver",
+            default="taskiq.receiver:Receiver",
+            help=(
+                "Where to search for receiver. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+            "--receiver_arg",
+            action="append",
+            type=receiver_arg_type,
+            default=[],
+            help=(
+                "List of args for receiver. "
+                "This string must be specified in "
+                "`key=value` format."
+            ),
+        )
+        parser.add_argument(
+            "--tasks-pattern",
+            "-tp",
+            default=["**/tasks.py"],
+            action="append",
+            help="Glob patterns of files in which taskiq will try to find the tasks.",
+        )
+        parser.add_argument(
+            "modules",
+            help="List of modules where to look for tasks.",
+            nargs="*",
+        )
+        parser.add_argument(
+            "--fs-discover",
+            "-fsd",
+            action="store_true",
+            help=(
+                "If this option is on, "
+                "taskiq will try to find tasks modules "
+                "in current directory recursively. Name of file to search for "
+                "can be configured using `--tasks-pattern` option."
+            ),
+        )
+        parser.add_argument(
+            "--log-level",
+            default="INFO",
+            choices=[level.name for level in LogLevel],
+            help="worker log level",
+        )
+        parser.add_argument(
+            "--log-format",
+            default="[%(asctime)s][%(name)s][%(levelname)-7s]"
+            "[%(processName)s] %(message)s",
+            help="worker log format",
+        )
+        parser.add_argument(
+            "--workers",
+            "-w",
+            type=int,
+            default=2,
+            help="Number of worker child processes",
+        )
+        parser.add_argument(
+            "--no-parse",
+            action="store_true",
+            help=(
+                "If this parameter is on,"
+                " taskiq doesn't parse incoming parameters "
+                " with pydantic."
+            ),
+        )
+        parser.add_argument(
+            "--no-propagate-errors",
+            action="store_true",
+            dest="no_propagate_errors",
+            help=(
+                "If this parameter is on,"
+                " all errors that happen in tasks "
+                " won't be propagated to generator dependencies."
+            ),
+        )
+        parser.add_argument(
+            "--max-threadpool-threads",
+            type=int,
+            default=None,
+            help="Maximum number of threads for executing sync functions.",
+        )
+        parser.add_argument(
+            "--shutdown-timeout",
+            type=float,
+            default=5,
+            help="Maximum amount of time for graceful broker's shutdown is seconds.",
+        )
+        parser.add_argument(
+            "--reload",
+            "-r",
+            action="store_true",
+            help="Reload workers if file is changed. "
+            "`reload` extra is required for this option.",
+        )
+        parser.add_argument(
+            "--reload-dir",
+            action="append",
+            dest="reload_dirs",
+            default=[],
+            help=(
+                "Specify a directory to watch for changes. Can be specified "
+                "multiple times. Defaults to the current working directory."
+            ),
+        )
+        parser.add_argument(
+            "--do-not-use-gitignore",
+            action="store_true",
+            dest="no_gitignore",
+            help="Do not use gitignore to check for updated files.",
+        )
+        parser.add_argument(
+            "--max-async-tasks",
+            type=int,
+            dest="max_async_tasks",
+            default=100,
+            help="Maximum simultaneous async tasks per worker process. ",
+        )
+        parser.add_argument(
+            "--max-async-tasks-jitter",
+            type=int,
+            dest="max_async_tasks_jitter",
+            default=0,
+            help="Add random jitter (0 to this value) to max-async-tasks to prevent "
+            "all workers from closing at the same time. ",
+        )
+        parser.add_argument(
+            "--max-prefetch",
+            type=int,
+            dest="max_prefetch",
+            default=0,
+            help=(
+                "Maximum deliveries waiting beyond async execution capacity. "
+                "Must be non-negative. "
+            ),
+        )
+        parser.add_argument(
+            "--no-configure-logging",
+            action="store_false",
+            dest="configure_logging",
+            help="Use this parameter if your application configures custom logging.",
+        )
+        parser.add_argument(
+            "--max-fails",
+            type=int,
+            dest="max_fails",
+            default=-1,
+            help="Maximum number of child process exits.",
+        )
+        parser.add_argument(
+            "--ack-type",
+            type=lambda value: AcknowledgeType(value.lower()),
+            default=AcknowledgeType.WHEN_SAVED,
+            choices=[ack_type.name.lower() for ack_type in AcknowledgeType],
+            help="When to acknowledge message.",
+        )
+        parser.add_argument(
+            "--max-tasks-per-child",
+            type=int,
+            default=None,
+            help="Maximum number of tasks to execute per child process.",
+        )
+        parser.add_argument(
+            "--wait-tasks-timeout",
+            type=float,
+            default=None,
+            help="Maximum time to wait for all current tasks to finish before exiting.",
+        )
+        parser.add_argument(
+            "--hardkill-count",
+            type=int,
+            default=3,
+            help="Number of termination signals to the main "
+            "process before performing a hardkill.",
+        )
+        parser.add_argument(
+            "--use-process-pool",
+            action="store_true",
+            dest="use_process_pool",
+            help="Use process pool instead of thread pool for sync tasks.",
+        )
+        parser.add_argument(
+            "--max-process-pool-processes",
+            type=int,
+            dest="max_process_pool_processes",
+            default=None,
+            help="Maximum number of processes in process pool.",
+        )
+
+        namespace = parser.parse_args(
+            args,
+            namespace=None if defaults is None else Namespace(**defaults),
+        )
+        if namespace.max_prefetch < 0:
+            parser.error("argument --max-prefetch: max_prefetch cannot be negative.")
+        # If there are any patterns specified, remove default.
+        # This is an argparse limitation.
+        if len(namespace.tasks_pattern) > 1:
+            namespace.tasks_pattern.pop(0)
+        # Convert log_level string to LogLevel enum
+        namespace.log_level = LogLevel[namespace.log_level]
+        return WorkerArgs(**namespace.__dict__)
+[?2004hroot@4465d7930829:/app# cat taskiq/cli/worker/run.py
+[?2004limport asyncio
+import inspect
+import logging
+import os
+import signal
+import sys
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_start_method, set_start_method
+from sys import platform
+from typing import Any
+
+from taskiq.abc.broker import AsyncBroker
+from taskiq.cli.utils import import_object, import_tasks
+from taskiq.cli.worker.args import WorkerArgs
+from taskiq.cli.worker.process_manager import ProcessManager
+from taskiq.receiver import Receiver
+
+try:
+    import uvloop
+except ImportError:
+    uvloop = None  # type: ignore
+
+
+try:
+    from watchdog.observers import Observer
+except ImportError:
+    Observer = None  # type: ignore
+
+logger = logging.getLogger("taskiq.worker")
+
+
+async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
+    """
+    This function used to shutdown broker.
+
+    Broker can throw errors during shutdown,
+    or it may return some value.
+
+    We need to handle such situations.
+
+    :param broker: current broker.
+    :param timeout: maximum amount of time to shutdown the broker.
+    """
+    logger.info("Shutting down the broker.")
+    try:
+        ret_val = await asyncio.wait_for(broker.shutdown(), timeout)  # type: ignore
+        if ret_val is not None:
+            logger.info("Broker has returned value on shutdown: '%s'", str(ret_val))
+    except asyncio.TimeoutError:
+        logger.warning("Broker.shutdown cannot be completed in %s seconds.", timeout)
+    except Exception as exc:
+        logger.warning(
+            "Exception found while shutting down broker: %s",
+            exc,
+            exc_info=True,
+        )
+
+
+def get_receiver_type(args: WorkerArgs) -> type[Receiver]:
+    """
+    Import Receiver from args.
+
+    :param args: CLI arguments.
+    :raises ValueError: if receiver is not a Receiver type.
+    :return: Receiver type.
+    """
+    receiver_type = import_object(args.receiver, app_dir=args.app_dir)
+    if not (isinstance(receiver_type, type) and issubclass(receiver_type, Receiver)):
+        raise ValueError("Unknown receiver type. Please use Receiver class.")
+    return receiver_type
+
+
+def start_listen(args: WorkerArgs) -> None:
+    """
+    This function starts actual listening process.
+
+    It imports broker and all tasks.
+    Since tasks auto registers themselves in a broker,
+    we don't need to do anything else other than importing.
+
+
+    :param args: CLI arguments.
+    :param event: Event for notification.
+    :raises ValueError: if broker is not an AsyncBroker instance.
+    :raises ValueError: if receiver is not a Receiver type.
+    """
+    shutdown_event = asyncio.Event()
+    hardkill_counter = 0
+    if args.configure_logging and get_start_method() != "fork":
+        logging.basicConfig(
+            level=args.log_level,
+            format=args.log_format,
+        )
+
+    def interrupt_handler(signum: int, _frame: Any) -> None:
+        """
+        Signal handler.
+
+        This handler checks if process is already
+        terminating and if it's true, it does nothing.
+
+        :param signum: received signal number.
+        :param _frame: current execution frame.
+        :raises KeyboardInterrupt: if termination hasn't begun.
+        """
+        logger.debug("Got signal %s.", signum)
+        nonlocal shutdown_event
+        nonlocal hardkill_counter
+        # Soft kill is a signal to start shutdown.
+        shutdown_event.set()
+        # Hard kill is a signal that we should stop
+        # everything immediately.
+        if hardkill_counter > args.hardkill_count:
+            logger.warning("Hard kill. Exiting.")
+            raise KeyboardInterrupt
+        hardkill_counter += 1
+
+    signal.signal(signal.SIGINT, interrupt_handler)
+    signal.signal(signal.SIGTERM, interrupt_handler)
+    if sys.platform != "win32":
+        signal.signal(signal.SIGHUP, interrupt_handler)
+
+    if uvloop is not None:
+        logger.debug("UVLOOP found. Using it as async runner")
+        loop = uvloop.new_event_loop()  # type: ignore
+    else:
+        loop = asyncio.new_event_loop()
+
+    asyncio.set_event_loop(loop)
+
+    # This option signals that current
+    # broker is running as a worker.
+    # We must set this field before importing tasks,
+    # so broker will remember all tasks it's related to.
+
+    if isinstance(args.broker, AsyncBroker):
+        broker = args.broker
+    else:
+        broker = import_object(args.broker, app_dir=args.app_dir)
+        if inspect.isfunction(broker):
+            broker = broker()
+        if not isinstance(broker, AsyncBroker):
+            raise ValueError(
+                "Unknown broker type. Please use AsyncBroker instance "
+                "or pass broker factory function that returns an AsyncBroker instance.",
+            )
+
+    broker.is_worker_process = True
+    import_tasks(args.modules, args.tasks_pattern, args.fs_discover)
+
+    receiver_type = get_receiver_type(args)
+    receiver_kwargs = dict(args.receiver_arg)
+
+    executor: Executor
+    if args.use_process_pool:
+        executor = ProcessPoolExecutor(max_workers=args.max_process_pool_processes)
+    else:
+        executor = ThreadPoolExecutor(max_workers=args.max_threadpool_threads)
+
+    try:
+        logger.debug("Initialize receiver.")
+        with executor as pool:
+            receiver = receiver_type(
+                broker=broker,
+                executor=pool,
+                validate_params=not args.no_parse,
+                max_async_tasks=args.max_async_tasks,
+                max_async_tasks_jitter=args.max_async_tasks_jitter,
+                max_prefetch=args.max_prefetch,
+                propagate_exceptions=not args.no_propagate_errors,
+                ack_type=args.ack_type,
+                max_tasks_to_execute=args.max_tasks_per_child,
+                wait_tasks_timeout=args.wait_tasks_timeout,
+                **receiver_kwargs,  # type: ignore
+            )
+            loop.run_until_complete(receiver.listen(shutdown_event))
+    finally:
+        loop.run_until_complete(shutdown_broker(broker, args.shutdown_timeout))
+
+
+def run_worker(args: WorkerArgs) -> int | None:
+    """
+    This function starts worker processes.
+
+    It just creates multiple child processes
+    and joins them all.
+
+    :param args: CLI arguments.
+
+    :raises ValueError: if reload flag is used, but dependencies are not installed.
+    :returns: Optional status code.
+    """
+    if platform == "darwin":
+        set_start_method("spawn")
+    if args.configure_logging:
+        logging.basicConfig(
+            level=args.log_level,
+            format=args.log_format,
+        )
+    logging.getLogger("taskiq").setLevel(level=args.log_level)
+    logging.getLogger("watchdog.observers.inotify_buffer").setLevel(level=logging.INFO)
+    logger.info("Pid of a main process: %s", str(os.getpid()))
+    logger.info("Starting %s worker processes.", args.workers)
+
+    observer = None
+
+    if args.reload and Observer is None:
+        raise ValueError("To use '--reload' flag, please install 'taskiq[reload]'.")
+
+    if Observer is not None and args.reload:
+        observer = Observer()
+        observer.start()
+        args.workers = 1
+        logging.warning(
+            "Reload on change enabled. Number of worker processes set to 1.",
+        )
+
+    manager = ProcessManager(args=args, observer=observer, worker_function=start_listen)
+
+    status = manager.start()
+
+    if observer is not None and observer.is_alive():
+        if args.reload:
+            logger.info("Stopping watching files.")
+        observer.stop()
+
+    return status
+[?2004hroot@4465d7930829:/app# cat pyproject.toml
+[?2004l[project]
+name = "taskiq"
+description = "Distributed task queue with full async support"
+readme = "README.md"
+requires-python = ">=3.10,<4"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Pavel Kirilin", email = "win10@list.ru" }]
+maintainers = [{ name = "Pavel Kirilin", email = "win10@list.ru" }]
+keywords = ["async", "distributed", "taskiq", "tasks"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: System :: Networking",
+  "Typing :: Typed"
+]
+dependencies = [
+  "aiohttp>=3",
+  "anyio>=4",
+  "pycron>=3.0.0",
+  "pydantic>=2.5,<3.0",
+  "taskiq_dependencies>=1.3.1,<2",
+  "typing-extensions>=3.10.0.0; python_version < '3.11'"
+]
+dynamic = ["version"]
+
+[project.urls]
+"Bug Tracker" = "https://github.com/taskiq-python/taskiq/issues"
+Changelog = "https://github.com/taskiq-python/taskiq/releases"
+Documentation = "https://taskiq-python.github.io/"
+Homepage = "https://taskiq-python.github.io/"
+Repository = "https://github.com/taskiq-python/taskiq"
+
+[project.scripts]
+taskiq = "taskiq.__main__:main"
+
+[project.entry-points.opentelemetry_instrumentor]
+taskiq = "taskiq.instrumentation:TaskiqInstrumentor"
+
+[project.entry-points.taskiq_cli]
+worker = "taskiq.cli.worker.cmd:WorkerCMD"
+scheduler = "taskiq.cli.scheduler.cmd:SchedulerCMD"
+
+[project.optional-dependencies]
+cbor = ["cbor2>=5"]
+metrics = ["prometheus_client>=0"]
+msgpack = ["msgpack>=1.0.7"]
+opentelemetry = [
+  "opentelemetry-api (>=1.38.0,<2.0.0)",
+  "opentelemetry-instrumentation (>=0.59b0,<1)",
+  "opentelemetry-semantic-conventions (>=0.59b0,<1)",
+  "psutil>=7",
+]
+orjson = ["orjson>=3"]
+reload = ["watchdog>=4", "gitignore-parser>=0"]
+uv = ["uvloop>=0.16.0,<1; sys_platform != 'win32'"]
+zmq = ["pyzmq>=26"]
+
+[dependency-groups]
+dev = [
+  "prek>=0.5.3",
+  # type check
+  "mypy>=1.18.2",
+  # test
+  "pytest>=9.0.1",
+  "pytest-cov>=7.0.0",
+  "pytest-xdist[psutil]>=3.8.0",
+  "coverage>=7.11.3",
+  "freezegun>=1.5.5",
+  "polyfactory>=3.1.0",
+  "opentelemetry-test-utils (>=0.59b0,<1)",
+  # lint
+  "ruff>=0.16.7",
+  "black>=26.5.1",
+  # tests with all python versions
+  "tox>=4.61.4",
+  "tox-uv>=1.36.0",
+  "tzdata>=2026.4; sys_platform == 'win32'",
+]
+
+[build-system]
+requires = ["hatchling", "versioningit"]
+build-backend = "hatchling.build"
+
+[tool.coverage.run]
+omit = [
+  "taskiq/__main__.py",
+  "taskiq/abc/cmd.py",
+  "taskiq/cli/scheduler/args.py",
+  "taskiq/cli/scheduler/cmd.py",
+  "taskiq/cli/utils.py",
+  "taskiq/cli/worker/args.py",
+  "taskiq/cli/worker/async_task_runner.py",
+  "taskiq/cli/worker/cmd.py"
+]
+
+[tool.hatch.version]
+source = "versioningit"
+
+[tool.isort]
+profile = "black"
+multi_line_output = 3
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+ignore_missing_imports = true
+disallow_untyped_calls = false
+disallow_subclassing_any = false
+pretty = true
+implicit_reexport = true
+allow_untyped_decorators = true
+warn_return_any = false
+warn_unused_ignores = false
+
+[tool.pytest]
+log_level = "INFO"
+anyio_mode = "auto"
+
+[tool.ruff]
+target-version = "py310"
+exclude = [".venv/"]
+line-length = 88
+# List of enabled rulsets.
+# See https://docs.astral.sh/ruff/rules/ for more information.
+lint.select = [
+  "E",  # Error
+  "F",  # Pyflakes
+  "W",  # Pycodestyle
+  "C90",  # McCabe complexity
+  "I",  # Isort
+  "N",  # pep8-naming
+  "D",  # Pydocstyle
+  "ANN",  # Pytype annotations
+  "S",  # Bandit
+  "B",  # Bugbear
+  "COM",  # Commas
+  "C4",  # Comprehensions
+  "ISC",  # Implicit string concat
+  "PIE",  # Unnecessary code
+  "T20",  # Catch prints
+  "PYI",  # validate pyi files
+  "Q",  # Checks for quotes
+  "RSE",  # Checks raise statements
+  "RET",  # Checks return statements
+  "SLF",  # Self checks
+  "SIM",  # Simplificator
+  "PTH",  # Pathlib checks
+  "ERA",  # Checks for commented out code
+  "PL",  # PyLint checks
+  "RUF",  # Specific to Ruff checks
+  "FA102",  # Future annotations
+  "UP",  # Pyupgrade
+  "G",  # flake8-logging-format
+]
+lint.ignore = [
+  "D105",  # Missing docstring in magic method
+  "D107",  # Missing docstring in __init__
+  "D212",  # Multi-line docstring summary should start at the first line
+  "D401",  # First line should be in imperative mood
+  "D104",  # Missing docstring in public package
+  "D100",  # Missing docstring in public module
+  "ANN401",  # typing.Any are disallowed in `**kwargs
+  "PLR0913",  # Too many arguments for function call
+  "PLR0917",  # Too many positional arguments
+  "D106"  # Missing docstring in public nested class
+]
+lint.mccabe = { max-complexity = 10 }
+
+[tool.ruff.lint.per-file-ignores]
+"taskiq/compat.py" = [
+  "D103"  # Missing docstring in public function
+]
+"tests/**/*" = [
+  "S101",  # Use of assert detected
+  "S301",  # Use of pickle detected
+  "D103",  # Missing docstring in public function
+  "SLF001",  # Private member accessed
+  "S311",  # Standard pseudo-random generators are not suitable for security/cryptographic purposes
+  "D101",  # Missing docstring in public class
+  "D102",  # Missing docstring in public method
+  "PLR2004"  # Magic value
+]
+"docs/examples/*" = [
+  "D103",  # Missing docstring in public function
+  "D101",  # Missing docstring in public class
+  "D102",  # Missing docstring in public method
+  "S311",  # Standard pseudo-random generators
+  "S101",  # use of asserts detected
+  "T201"  # print found
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["taskiq_dependencies.Depends", "taskiq.TaskiqDepends"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+ignore-decorators = ["typing.overload"]
+
+[tool.ruff.lint.pylint]
+allow-magic-value-types = ["int", "str", "float"]
+
+[tool.tox]
+requires = ["tox>=4"]
+isolated_build = true
+env_list = ["3.13", "3.12", "3.11", "3.10"]
+
+[tool.tox.env_run_base]
+description = "Run tests with Python {base_python}"
+runner = "uv-venv-lock-runner"
+uv_sync_flags = ["--all-extras"]
+commands = [["pytest", "-vv", "-n", "auto"]]
+
+[tool.typos.files]
+extend-exclude = [
+  "docs/README.md"  # because of identifier in head section
+]
+[?2004hroot@4465d7930829:/app# sed -n '145,290p' taskiq/middlewares/smart_retry_middleware.py; cat taskiq/middlewares/__init__.py; cat taskiq/__init__.py
+[?2004l                target_time,
+                *message.args,
+                **message.kwargs,
+            )
+
+    async def on_error(
+        self,
+        message: TaskiqMessage,
+        result: TaskiqResult[Any],
+        exception: BaseException,
+    ) -> None:
+        """
+        Retry on error.
+
+        If an error is raised during task execution,
+        this middleware schedules the task to be retried
+        after a calculated delay.
+
+        :param message: Message that caused the error.
+        :param result: Execution result.
+        :param exception: Caught exception.
+        """
+        types_of_exceptions = self._get_types_of_exceptions(message)
+        if types_of_exceptions is not None and not isinstance(
+            exception,
+            tuple(types_of_exceptions),
+        ):
+            return
+
+        if isinstance(exception, NoResultError):
+            return
+
+        retry_on_error = self.is_retry_on_error(message)
+
+        if not retry_on_error:
+            return
+
+        retries = int(message.labels.get("_retries", 0)) + 1
+        max_retries = int(message.labels.get("max_retries", self.default_retry_count))
+
+        if retries < max_retries:
+            delay = self.make_delay(message, retries)
+
+            _logger.info(
+                "Task %s failed. Retrying %d/%d in %.2f seconds.",
+                message.task_name,
+                retries,
+                max_retries,
+                delay,
+            )
+
+            kicker: AsyncKicker[Any, Any] = (
+                AsyncKicker(
+                    task_name=message.task_name,
+                    broker=self.broker,
+                    labels=message.labels,
+                )
+                .with_task_id(message.task_id)
+                .with_labels(_retries=retries)
+            )
+
+            await self.on_send(kicker, message, delay)
+
+            if self.no_result_on_retry:
+                result.error = NoResultError()
+
+        else:
+            _logger.warning(
+                "Task '%s' invocation failed. Maximum retries count is reached.",
+                message.task_name,
+            )
+"""Taskiq middlewares."""
+
+from .prometheus_middleware import PrometheusMiddleware
+from .simple_retry_middleware import SimpleRetryMiddleware
+from .smart_retry_middleware import SmartRetryMiddleware
+from .taskiq_admin_middleware import TaskiqAdminMiddleware
+
+__all__ = (
+    "PrometheusMiddleware",
+    "SimpleRetryMiddleware",
+    "SmartRetryMiddleware",
+    "TaskiqAdminMiddleware",
+)
+"""Distributed task manager."""
+
+from importlib.metadata import version
+
+from taskiq_dependencies import Depends as TaskiqDepends
+
+from taskiq.abc.broker import AsyncBroker, AsyncTaskiqDecoratedTask
+from taskiq.abc.formatter import TaskiqFormatter
+from taskiq.abc.middleware import TaskiqMiddleware
+from taskiq.abc.result_backend import AsyncResultBackend
+from taskiq.abc.schedule_source import ScheduleSource
+from taskiq.acks import AckableMessage, AcknowledgeType
+from taskiq.brokers.inmemory_broker import InMemoryBroker
+from taskiq.brokers.shared_broker import async_shared_broker
+from taskiq.brokers.zmq_broker import ZeroMQBroker
+from taskiq.context import Context
+from taskiq.events import TaskiqEvents
+from taskiq.exceptions import (
+    NoResultError,
+    ResultGetError,
+    ResultIsReadyError,
+    SecurityError,
+    SendTaskError,
+    TaskiqError,
+    TaskiqResultTimeoutError,
+)
+from taskiq.funcs import gather
+from taskiq.message import BrokerMessage, TaskiqMessage
+from taskiq.middlewares import (
+    PrometheusMiddleware,
+    SimpleRetryMiddleware,
+    SmartRetryMiddleware,
+)
+from taskiq.result import TaskiqResult
+from taskiq.scheduler.scheduled_task import ScheduledTask
+from taskiq.scheduler.scheduler import TaskiqScheduler
+from taskiq.state import TaskiqState
+from taskiq.task import AsyncTaskiqTask
+
+__version__ = version("taskiq")
+
+__all__ = [
+    "AckableMessage",
+    "AcknowledgeType",
+    "AsyncBroker",
+    "AsyncResultBackend",
+    "AsyncTaskiqDecoratedTask",
+    "AsyncTaskiqTask",
+    "BrokerMessage",
+    "Context",
+    "InMemoryBroker",
+    "NoResultError",
+    "PrometheusMiddleware",
+    "ResultGetError",
+    "ResultIsReadyError",
+    "ScheduleSource",
+    "ScheduledTask",
+    "SecurityError",
+    "SendTaskError",
+    "SimpleRetryMiddleware",
+    "SmartRetryMiddleware",
+    "TaskiqDepends",
+    "TaskiqError",
+    "TaskiqEvents",
+    "TaskiqFormatter",
+    "TaskiqMessage",
+    "TaskiqMiddleware",
+    "TaskiqResult",
+    "TaskiqResultTimeoutError",
+    "TaskiqScheduler",
+    "TaskiqState",
+    "ZeroMQBroker",
+    "__version__",
+    "async_shared_broker",
+    "gather",
+]
+[?2004hroot@4465d7930829:/app# cat taskiq/exceptions.py; grep -n 'class\|retry\|from_cli\|add_argument' taskiq/cli/worker/args.py; grep -n 'import\|start_listen\|startup\|tasks' taskiq/cli/worker/run.py
+[?2004lfrom typing import Any
+
+from taskiq.error import Error
+
+
+class TaskiqError(Error):
+    """Base exception for all errors."""
+
+    __template__ = "Exception occurred"
+
+
+class TaskiqResultTimeoutError(TaskiqError):
+    """Waiting for task results has timed out."""
+
+    __template__ = "Waiting for task results has timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class BrokerError(TaskiqError):
+    """Base class for all broker errors."""
+
+    __template__ = "Base exception for all broker errors"
+
+
+class ListenError(TaskiqError):
+    """Error if the broker is unable to listen to the queue."""
+
+
+class SharedBrokerListenError(ListenError):
+    """Error when someone tries to listen to the queue with shared broker."""
+
+    __template__ = "Shared broker cannot listen"
+
+
+class SendTaskError(BrokerError):
+    """Error if the broker was unable to send the task to the queue."""
+
+    __template__ = "Cannot send task to the queue"
+
+
+class SharedBrokerSendTaskError(SendTaskError):
+    """Error when someone tries to send task with shared broker."""
+
+    __template__ = (
+        "You cannot use kiq directly on shared task without setting the default_broker."
+    )
+
+
+class UnknownTaskError(SendTaskError):
+    """Error if task is unknown."""
+
+    __template__ = "Cannot send unknown task to the queue, task name - {task_name}"
+    task_name: str
+
+
+class ResultBackendError(TaskiqError):
+    """Base class for all ResultBackend errors."""
+
+    __template__ = "Base exception for all result backend errors"
+
+
+class ResultGetError(ResultBackendError):
+    """Error if ResultBackend was unable to get result."""
+
+    __template__ = "Cannot get result for the task"
+
+
+class ResultSetError(ResultBackendError):
+    """Error if ResultBackend was unable to set result."""
+
+    __template__ = "Cannot set result for the task"
+
+
+class ResultIsReadyError(ResultBackendError):
+    """Error if ResultBackend was unable to find out if the task is ready."""
+
+    __template__ = "Cannot find out if the task is ready"
+
+
+class SecurityError(TaskiqError):
+    """Security related exception."""
+
+    __template__ = "Security exception occurred: {description}"
+    description: str
+
+
+class NoResultError(TaskiqError):
+    """Error if user does not want to set result."""
+
+    __template__ = "User doesn't want to set result"
+
+
+class TaskRejectedError(TaskiqError):
+    """Task was rejected."""
+
+    __template__ = "Task was rejected"
+
+
+class ScheduledTaskCancelledError(TaskiqError):
+    """Scheduled task was cancelled and not sent to the queue."""
+
+    __template__ = "Cannot send scheduled task to the queue."
+
+
+class TaskBrokerMismatchError(TaskRejectedError):
+    """Task has a different broker than the one it was registered to."""
+
+    __template__ = "Task already has a different broker ({broker})"
+    broker: Any
+3:from dataclasses import dataclass, field
+24:@dataclass
+25:class WorkerArgs:
+59:    @classmethod
+60:    def from_cli(
+72:        parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
+73:        parser.add_argument(
+81:        parser.add_argument(
+91:        parser.add_argument(
+100:        parser.add_argument(
+111:        parser.add_argument(
+118:        parser.add_argument(
+123:        parser.add_argument(
+134:        parser.add_argument(
+140:        parser.add_argument(
+146:        parser.add_argument(
+153:        parser.add_argument(
+162:        parser.add_argument(
+172:        parser.add_argument(
+178:        parser.add_argument(
+184:        parser.add_argument(
+191:        parser.add_argument(
+201:        parser.add_argument(
+207:        parser.add_argument(
+214:        parser.add_argument(
+222:        parser.add_argument(
+232:        parser.add_argument(
+238:        parser.add_argument(
+245:        parser.add_argument(
+252:        parser.add_argument(
+258:        parser.add_argument(
+264:        parser.add_argument(
+271:        parser.add_argument(
+277:        parser.add_argument(
+1:import asyncio
+2:import inspect
+3:import logging
+4:import os
+5:import signal
+6:import sys
+7:from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+8:from multiprocessing import get_start_method, set_start_method
+9:from sys import platform
+10:from typing import Any
+12:from taskiq.abc.broker import AsyncBroker
+13:from taskiq.cli.utils import import_object, import_tasks
+14:from taskiq.cli.worker.args import WorkerArgs
+15:from taskiq.cli.worker.process_manager import ProcessManager
+16:from taskiq.receiver import Receiver
+19:    import uvloop
+25:    from watchdog.observers import Observer
+67:    receiver_type = import_object(args.receiver, app_dir=args.app_dir)
+73:def start_listen(args: WorkerArgs) -> None:
+77:    It imports broker and all tasks.
+78:    Since tasks auto registers themselves in a broker,
+79:    we don't need to do anything else other than importing.
+133:    # We must set this field before importing tasks,
+134:    # so broker will remember all tasks it's related to.
+139:        broker = import_object(args.broker, app_dir=args.app_dir)
+149:    import_tasks(args.modules, args.tasks_pattern, args.fs_discover)
+167:                max_async_tasks=args.max_async_tasks,
+168:                max_async_tasks_jitter=args.max_async_tasks_jitter,
+172:                max_tasks_to_execute=args.max_tasks_per_child,
+173:                wait_tasks_timeout=args.wait_tasks_timeout,
+218:    manager = ProcessManager(args=args, observer=observer, worker_function=start_listen)
+[?2004hroot@4465d7930829:/app# sed -n '1,135p' taskiq/cli/worker/args.py; sed -n '110,240p' taskiq/cli/worker/run.py; ls -a | head; which pytest
+[?2004lfrom argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, Namespace
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from taskiq.acks import AcknowledgeType
+from taskiq.cli.common_args import LogLevel
+
+
+def receiver_arg_type(string: str) -> tuple[str, str]:
+    """
+    Parse cli --receiver_arg argument value.
+
+    :param string: cli argument value in format key=value.
+    :raises ValueError: if value not in format.
+    :return: (key, value) pair.
+    """
+    args = string.split("=", 1)
+    if len(args) != 2:
+        raise ValueError(f"Invalid value: {string}")
+    return args[0], args[1]
+
+
+@dataclass
+class WorkerArgs:
+    """Taskiq worker CLI arguments."""
+
+    broker: str
+    modules: list[str]
+    app_dir: str | None = None
+    tasks_pattern: Sequence[str] = ("**/tasks.py",)
+    fs_discover: bool = False
+    configure_logging: bool = True
+    log_level: LogLevel = LogLevel.INFO
+    log_format: str = (
+        "[%(asctime)s][%(name)s][%(levelname)-7s][%(processName)s] %(message)s"
+    )
+    workers: int = 2
+    max_threadpool_threads: int | None = None
+    max_process_pool_processes: int | None = None
+    no_parse: bool = False
+    shutdown_timeout: float = 5
+    reload: bool = False
+    reload_dirs: list[str] = field(default_factory=list)
+    no_gitignore: bool = False
+    max_async_tasks: int = 100
+    max_async_tasks_jitter: int = 0
+    receiver: str = "taskiq.receiver:Receiver"
+    receiver_arg: list[tuple[str, str]] = field(default_factory=list)
+    max_prefetch: int = 0
+    no_propagate_errors: bool = False
+    max_fails: int = -1
+    ack_type: AcknowledgeType = AcknowledgeType.WHEN_SAVED
+    max_tasks_per_child: int | None = None
+    wait_tasks_timeout: float | None = None
+    hardkill_count: int = 3
+    use_process_pool: bool = False
+
+    @classmethod
+    def from_cli(
+        cls,
+        args: Sequence[str] | None = None,
+        defaults: dict[str, Any] | None = None,
+    ) -> "WorkerArgs":
+        """
+        Construct TaskiqArgs instanc from CLI arguments.
+
+        :param args: list of args as for cli.
+        :param defaults: default worker arguments.
+        :return: TaskiqArgs instance.
+        """
+        parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
+        parser.add_argument(
+            "broker",
+            help=(
+                "Where to search for broker or broker factory function. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+            "--app-dir",
+            "-d",
+            default=None,
+            help=(
+                "Path to application directory. "
+                "This path will be used to import tasks modules. "
+                "If not specified, current working directory will be used."
+            ),
+        )
+        parser.add_argument(
+            "--receiver",
+            default="taskiq.receiver:Receiver",
+            help=(
+                "Where to search for receiver. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+            "--receiver_arg",
+            action="append",
+            type=receiver_arg_type,
+            default=[],
+            help=(
+                "List of args for receiver. "
+                "This string must be specified in "
+                "`key=value` format."
+            ),
+        )
+        parser.add_argument(
+            "--tasks-pattern",
+            "-tp",
+            default=["**/tasks.py"],
+            action="append",
+            help="Glob patterns of files in which taskiq will try to find the tasks.",
+        )
+        parser.add_argument(
+            "modules",
+            help="List of modules where to look for tasks.",
+            nargs="*",
+        )
+        parser.add_argument(
+            "--fs-discover",
+            "-fsd",
+            action="store_true",
+            help=(
+                "If this option is on, "
+                "taskiq will try to find tasks modules "
+                "in current directory recursively. Name of file to search for "
+                "can be configured using `--tasks-pattern` option."
+            ),
+        )
+        parser.add_argument(
+            "--log-level",
+        shutdown_event.set()
+        # Hard kill is a signal that we should stop
+        # everything immediately.
+        if hardkill_counter > args.hardkill_count:
+            logger.warning("Hard kill. Exiting.")
+            raise KeyboardInterrupt
+        hardkill_counter += 1
+
+    signal.signal(signal.SIGINT, interrupt_handler)
+    signal.signal(signal.SIGTERM, interrupt_handler)
+    if sys.platform != "win32":
+        signal.signal(signal.SIGHUP, interrupt_handler)
+
+    if uvloop is not None:
+        logger.debug("UVLOOP found. Using it as async runner")
+        loop = uvloop.new_event_loop()  # type: ignore
+    else:
+        loop = asyncio.new_event_loop()
+
+    asyncio.set_event_loop(loop)
+
+    # This option signals that current
+    # broker is running as a worker.
+    # We must set this field before importing tasks,
+    # so broker will remember all tasks it's related to.
+
+    if isinstance(args.broker, AsyncBroker):
+        broker = args.broker
+    else:
+        broker = import_object(args.broker, app_dir=args.app_dir)
+        if inspect.isfunction(broker):
+            broker = broker()
+        if not isinstance(broker, AsyncBroker):
+            raise ValueError(
+                "Unknown broker type. Please use AsyncBroker instance "
+                "or pass broker factory function that returns an AsyncBroker instance.",
+            )
+
+    broker.is_worker_process = True
+    import_tasks(args.modules, args.tasks_pattern, args.fs_discover)
+
+    receiver_type = get_receiver_type(args)
+    receiver_kwargs = dict(args.receiver_arg)
+
+    executor: Executor
+    if args.use_process_pool:
+        executor = ProcessPoolExecutor(max_workers=args.max_process_pool_processes)
+    else:
+        executor = ThreadPoolExecutor(max_workers=args.max_threadpool_threads)
+
+    try:
+        logger.debug("Initialize receiver.")
+        with executor as pool:
+            receiver = receiver_type(
+                broker=broker,
+                executor=pool,
+                validate_params=not args.no_parse,
+                max_async_tasks=args.max_async_tasks,
+                max_async_tasks_jitter=args.max_async_tasks_jitter,
+                max_prefetch=args.max_prefetch,
+                propagate_exceptions=not args.no_propagate_errors,
+                ack_type=args.ack_type,
+                max_tasks_to_execute=args.max_tasks_per_child,
+                wait_tasks_timeout=args.wait_tasks_timeout,
+                **receiver_kwargs,  # type: ignore
+            )
+            loop.run_until_complete(receiver.listen(shutdown_event))
+    finally:
+        loop.run_until_complete(shutdown_broker(broker, args.shutdown_timeout))
+
+
+def run_worker(args: WorkerArgs) -> int | None:
+    """
+    This function starts worker processes.
+
+    It just creates multiple child processes
+    and joins them all.
+
+    :param args: CLI arguments.
+
+    :raises ValueError: if reload flag is used, but dependencies are not installed.
+    :returns: Optional status code.
+    """
+    if platform == "darwin":
+        set_start_method("spawn")
+    if args.configure_logging:
+        logging.basicConfig(
+            level=args.log_level,
+            format=args.log_format,
+        )
+    logging.getLogger("taskiq").setLevel(level=args.log_level)
+    logging.getLogger("watchdog.observers.inotify_buffer").setLevel(level=logging.INFO)
+    logger.info("Pid of a main process: %s", str(os.getpid()))
+    logger.info("Starting %s worker processes.", args.workers)
+
+    observer = None
+
+    if args.reload and Observer is None:
+        raise ValueError("To use '--reload' flag, please install 'taskiq[reload]'.")
+
+    if Observer is not None and args.reload:
+        observer = Observer()
+        observer.start()
+        args.workers = 1
+        logging.warning(
+            "Reload on change enabled. Number of worker processes set to 1.",
+        )
+
+    manager = ProcessManager(args=args, observer=observer, worker_function=start_listen)
+
+    status = manager.start()
+
+    if observer is not None and observer.is_alive():
+        if args.reload:
+            logger.info("Stopping watching files.")
+        observer.stop()
+
+    return status
+.
+..
+.git
+.github
+.gitignore
+.pre-commit-config.yaml
+.python-version
+LICENSE
+README.md
+docs
+/usr/local/bin/pytest
+[?2004hroot@4465d7930829:/app# head -40 taskiq/exceptions.py; head -85 taskiq/cli/worker/args.py; tail -35 taskiq/cli/worker/args.py; head -45 taskiq/cli/worker/run.py; cat taskiq/message.py | head -70
+[?2004lfrom typing import Any
+
+from taskiq.error import Error
+
+
+class TaskiqError(Error):
+    """Base exception for all errors."""
+
+    __template__ = "Exception occurred"
+
+
+class TaskiqResultTimeoutError(TaskiqError):
+    """Waiting for task results has timed out."""
+
+    __template__ = "Waiting for task results has timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class BrokerError(TaskiqError):
+    """Base class for all broker errors."""
+
+    __template__ = "Base exception for all broker errors"
+
+
+class ListenError(TaskiqError):
+    """Error if the broker is unable to listen to the queue."""
+
+
+class SharedBrokerListenError(ListenError):
+    """Error when someone tries to listen to the queue with shared broker."""
+
+    __template__ = "Shared broker cannot listen"
+
+
+class SendTaskError(BrokerError):
+    """Error if the broker was unable to send the task to the queue."""
+
+    __template__ = "Cannot send task to the queue"
+
+
+from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, Namespace
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from taskiq.acks import AcknowledgeType
+from taskiq.cli.common_args import LogLevel
+
+
+def receiver_arg_type(string: str) -> tuple[str, str]:
+    """
+    Parse cli --receiver_arg argument value.
+
+    :param string: cli argument value in format key=value.
+    :raises ValueError: if value not in format.
+    :return: (key, value) pair.
+    """
+    args = string.split("=", 1)
+    if len(args) != 2:
+        raise ValueError(f"Invalid value: {string}")
+    return args[0], args[1]
+
+
+@dataclass
+class WorkerArgs:
+    """Taskiq worker CLI arguments."""
+
+    broker: str
+    modules: list[str]
+    app_dir: str | None = None
+    tasks_pattern: Sequence[str] = ("**/tasks.py",)
+    fs_discover: bool = False
+    configure_logging: bool = True
+    log_level: LogLevel = LogLevel.INFO
+    log_format: str = (
+        "[%(asctime)s][%(name)s][%(levelname)-7s][%(processName)s] %(message)s"
+    )
+    workers: int = 2
+    max_threadpool_threads: int | None = None
+    max_process_pool_processes: int | None = None
+    no_parse: bool = False
+    shutdown_timeout: float = 5
+    reload: bool = False
+    reload_dirs: list[str] = field(default_factory=list)
+    no_gitignore: bool = False
+    max_async_tasks: int = 100
+    max_async_tasks_jitter: int = 0
+    receiver: str = "taskiq.receiver:Receiver"
+    receiver_arg: list[tuple[str, str]] = field(default_factory=list)
+    max_prefetch: int = 0
+    no_propagate_errors: bool = False
+    max_fails: int = -1
+    ack_type: AcknowledgeType = AcknowledgeType.WHEN_SAVED
+    max_tasks_per_child: int | None = None
+    wait_tasks_timeout: float | None = None
+    hardkill_count: int = 3
+    use_process_pool: bool = False
+
+    @classmethod
+    def from_cli(
+        cls,
+        args: Sequence[str] | None = None,
+        defaults: dict[str, Any] | None = None,
+    ) -> "WorkerArgs":
+        """
+        Construct TaskiqArgs instanc from CLI arguments.
+
+        :param args: list of args as for cli.
+        :param defaults: default worker arguments.
+        :return: TaskiqArgs instance.
+        """
+        parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
+        parser.add_argument(
+            "broker",
+            help=(
+                "Where to search for broker or broker factory function. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+            "--app-dir",
+            "-d",
+            default=None,
+            help=(
+        )
+        parser.add_argument(
+            "--hardkill-count",
+            type=int,
+            default=3,
+            help="Number of termination signals to the main "
+            "process before performing a hardkill.",
+        )
+        parser.add_argument(
+            "--use-process-pool",
+            action="store_true",
+            dest="use_process_pool",
+            help="Use process pool instead of thread pool for sync tasks.",
+        )
+        parser.add_argument(
+            "--max-process-pool-processes",
+            type=int,
+            dest="max_process_pool_processes",
+            default=None,
+            help="Maximum number of processes in process pool.",
+        )
+
+        namespace = parser.parse_args(
+            args,
+            namespace=None if defaults is None else Namespace(**defaults),
+        )
+        if namespace.max_prefetch < 0:
+            parser.error("argument --max-prefetch: max_prefetch cannot be negative.")
+        # If there are any patterns specified, remove default.
+        # This is an argparse limitation.
+        if len(namespace.tasks_pattern) > 1:
+            namespace.tasks_pattern.pop(0)
+        # Convert log_level string to LogLevel enum
+        namespace.log_level = LogLevel[namespace.log_level]
+        return WorkerArgs(**namespace.__dict__)
+import asyncio
+import inspect
+import logging
+import os
+import signal
+import sys
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_start_method, set_start_method
+from sys import platform
+from typing import Any
+
+from taskiq.abc.broker import AsyncBroker
+from taskiq.cli.utils import import_object, import_tasks
+from taskiq.cli.worker.args import WorkerArgs
+from taskiq.cli.worker.process_manager import ProcessManager
+from taskiq.receiver import Receiver
+
+try:
+    import uvloop
+except ImportError:
+    uvloop = None  # type: ignore
+
+
+try:
+    from watchdog.observers import Observer
+except ImportError:
+    Observer = None  # type: ignore
+
+logger = logging.getLogger("taskiq.worker")
+
+
+async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
+    """
+    This function used to shutdown broker.
+
+    Broker can throw errors during shutdown,
+    or it may return some value.
+
+    We need to handle such situations.
+
+    :param broker: current broker.
+    :param timeout: maximum amount of time to shutdown the broker.
+    """
+    logger.info("Shutting down the broker.")
+    try:
+from typing import Any
+
+from pydantic import BaseModel
+
+from taskiq.labels import parse_label
+
+
+class TaskiqMessage(BaseModel):
+    """
+    Message abstractions.
+
+    This an internal class used
+    by brokers. Every remote call
+    receive such messages.
+    """
+
+    task_id: str
+    task_name: str
+    labels: dict[str, Any]
+    labels_types: dict[str, int] | None = None
+    args: list[Any]
+    kwargs: dict[str, Any]
+
+    def parse_labels(self) -> None:
+        """
+        Parse labels.
+
+        :return: None
+        """
+        if self.labels_types is None:
+            return
+
+        for label, label_type in self.labels_types.items():
+            if label in self.labels:
+                self.labels[label] = parse_label(self.labels[label], label_type)
+
+
+class BrokerMessage(BaseModel):
+    """Format of messages for brokers."""
+
+    task_id: str
+    task_name: str
+    message: bytes
+    labels: dict[str, Any]
+[?2004hroot@4465d7930829:/app# cat >> taskiq/exceptions.py <<'EOF'
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class RetryCreditError(TaskiqError):
+[?2004l[?2004h>     """Base error for retry credit operations."""
+[?2004l[?2004h> 
+[?2004l_[?2004h> 
+[?2004l[?2004h> class RetryCreditStateError(RetryCreditError, ValueError):
+[?2004l[?2004h>     """A retry credit snapshot is invalid or damaged."""
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4465d7930829:/app# cat > taskiq/middlewares/retry_credit.py <<'EOF'
+[?2004l[?2004h> """Retry budgets, task streaks, and portable retry credit snapshots."""
+[?2004l[?2004h> 
+[?2004l[?2004h> import abc
+[?2004l[?2004h> import hashlib
+[?2004l[?2004h> import json
+[?2004l[?2004h> import math
+[?2004l[?2004h> import os
+[?2004l[?2004h> import tempfile
+[?2004l[?2004h> from collections.abc import Iterable
+[?2004l[?2004h> from dataclasses import dataclass, field
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> from typing import Any
+[?2004l[?2004h> 
+[?2004l[?2004h> from taskiq.exceptions import RetryCreditError, RetryCreditStateError
+[?2004l[?2004h> 
+[?2004l[?2004h> DEFAULT_POOL = "default"
+[?2004l[?2004h> POOL_LABEL = "retry_pool"
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class Admission:
+[?2004l[?2004h>     """Results of reporting a failure."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     QUEUED = "queued"
+[?2004lo[?2004h>     MERGED = "merged"
+[?2004l[?2004h>     REFUSED = "refused"
+[?2004l[?2004h>     ABANDONED = "abandoned"
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004ls[?2004h> class CreditState:
+[?2004l[?2004h>     """States of a known task."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     IDLE = "idle"
+[?2004l[?2004h>     WAITING = "waiting"
+[?2004l[?2004h>     IN_FLIGHT = "in_flight"
+[?2004l[?2004h>     ABANDONED = "abandoned"
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _task_id(value: str) -> None:
+[?2004l[?2004h>     if not isinstance(value, str) or not value:
+[?2004l[?2004h>         raise ValueError("Task id must be a non-empty string")
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def _instant(value: float) -> None:
+[?2004l[?2004h>     if isinstance(value, bool) or not isinstance(value, (int, float)):
+[?2004l[?2004h>         raise ValueError("Instant must be a finite number")
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         finite = math.isfinite(value)
+[?2004l[?2004h>     except OverflowError:
+[?2004l[?2004h>         finite = False
+[?2004l[?2004h>     if not finite:
+[?2004l[?2004h>         raise ValueError("Instant must be a finite number")
+[?2004l[?2004h> 
+[?2004le[?2004h> 
+[?2004l[?2004h> @dataclass(frozen=True)
+[?2004l[?2004h> class CreditPool:
+[?2004l[?2004h>     """An immutable retry budget configuration."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     name: str
+[?2004l[?2004h>     retries: int = 3
+[?2004l[?2004h>     ratio: int = 10
+[?2004l[?2004h>     reserve: int = 10
+[?2004l[?2004h>     concurrency: int = 0
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __post_init__(self) -> None:
+[?2004l[?2004h>         if not isinstance(self.name, str) or not self.name:
+[?2004l[?2004h>             raise ValueError("Pool name must be a non-empty string")
+[?2004l[?2004h>         for name in ("retries", "ratio", "reserve", "concurrency"):
+[?2004l[?2004h>             value = getattr(self, name)
+[?2004l[?2004h>             if isinstance(value, bool) or not isinstance(value, int):
+[?2004l[?2004h>                 raise ValueError(f"{name} must be an integer")
+[?2004l[?2004h>             if value < (0 if name == "concurrency" else 1):
+[?2004l[?2004h>                 raise ValueError(f"{name} is out of range")
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class RetryCreditPolicy:
+[?2004l[?2004h>     """A named collection of independent retry budgets."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(self, pools: Iterable[CreditPool] | None = None) -> None:
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             items = list(pools) if pools is not None else [CreditPool(DEFAULT_POOL)]
+[?2004l[?2004h>         except TypeError as exc:
+[?2004l[?2004h>             raise ValueError("Pools must be iterable") from exc
+[?2004l[?2004h>         if not items or any(not isinstance(pool, CreditPool) for pool in items):
+[?2004l[?2004h>             raise ValueError("Expected one or more CreditPool instances")
+[?2004l[?2004h>         self._pools = {pool.name: pool for pool in items}
+[?2004l[?2004h>         if len(self._pools) != len(items):
+[?2004l[?2004h>             raise ValueError("Duplicate pool name")
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def pools(self) -> list[CreditPool]:
+[?2004l[?2004h>         """Return pools ordered by name."""
+[?2004l[?2004h>         return [self._pools[name] for name in self.pool_names()]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def pool_names(self) -> list[str]:
+[?2004l[?2004h>         """Return the sorted pool names."""
+[?2004l[?2004h>         return sorted(self._pools)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def pool(self, name: str) -> CreditPool | None:
+[?2004l[?2004h>         """Look up a pool."""
+[?2004l[?2004h>         return self._pools.get(name) if isinstance(name, str) else None
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __eq__(self, other: object) -> bool:
+[?2004l[?2004h>         return isinstance(other, RetryCreditPolicy) and self.pools == other.pools
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> @dataclass
+[?2004l[?2004h> class _Task:
+[?2004l[?2004h>     pool: str
+[?2004l[?2004h>     state: str = CreditState.IDLE
+[?2004l[?2004h>     used: int = 0
+[?2004l[?2004h>     failed_at: float | None = None
+[?2004l[?2004h>     payload: str | None = None
+[?2004l[?2004h>     counters: dict[str, int] = field(default_factory=lambda: dict.fromkeys(
+[?2004l[?2004h>         ("failed", "queued", "merged", "refused", "released", "succeeded"), 0,
+[?2004l[?2004h>     ))
+[?2004l.[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class CreditLedger:
+[?2004l[?2004h>     """Track credits and retry streaks without interpreting task payloads."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(self, policy: RetryCreditPolicy | None = None) -> None:
+[?2004l[?2004h>         if policy is not None and not isinstance(policy, RetryCreditPolicy):
+[?2004l[?2004h>             raise ValueError("Expected a RetryCreditPolicy")
+[?2004l[?2004h>         self._policy = policy if policy is not None else RetryCreditPolicy()
+[?2004l[?2004h>         self._tasks: dict[str, _Task] = {}
+[?2004l[?2004h>         self._pools = {
+[?2004l[?2004h>             pool.name: {"credit": pool.reserve, "progress": 0, "earned": 0, "spent": 0}
+[?2004l[?2004h>             for pool in self.policy.pools
+[?2004l[?2004h>         }
+[?2004l.[?2004h> 
+[?2004l_[?2004h>     @property
+[?2004l[?2004h>     def policy(self) -> RetryCreditPolicy:
+[?2004l[?2004h>         """The policy under which this ledger operates."""
+[?2004l[?2004h>         return self._policy
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _pool(self, name: str) -> CreditPool:
+[?2004l[?2004h>         pool = self.policy.pool(name)
+[?2004l[?2004h>         if pool is None:
+[?2004l[?2004h>             raise KeyError(name)
+[?2004l[?2004h>         return pool
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _task(self, task_id: str) -> _Task:
+[?2004l[?2004h>         _task_id(task_id)
+[?2004l[?2004h>         return self._tasks[task_id]
+[?2004l[?2004h> 
+[?2004l|[?2004h>     def fail(self, task_id: str, pool: str, now: float,
+[?2004l[?2004h>              payload: str | None = None) -> str:
+[?2004l[?2004h>         """Report a failure, merging outstanding requests for the same task."""
+[?2004l[?2004h>         _task_id(task_id)
+[?2004l[?2004h>         config = self._pool(pool)
+[?2004l[?2004h>         _instant(now)
+[?2004l[?2004h>         if payload is not None and not isinstance(payload, str):
+[?2004l[?2004h>             raise ValueError("Payload must be a string or None")
+[?2004l[?2004h>         task = self._tasks.setdefault(task_id, _Task(pool))
+[?2004l[?2004h>         task.counters["failed"] += 1
+[?2004l[?2004h>         if task.state == CreditState.ABANDONED:
+[?2004l[?2004h>             task.counters["refused"] += 1
+[?2004l[?2004h>             return Admission.REFUSED
+[?2004l[?2004h>         if task.state == CreditState.WAITING:
+[?2004l[?2004h>             task.counters["merged"] += 1
+[?2004l[?2004h>             return Admission.MERGED
+[?2004l[?2004h>         task.pool = pool
+[?2004l[?2004h>         if task.used >= config.retries:
+[?2004l[?2004h>             task.state = CreditState.ABANDONED
+[?2004l[?2004h>             task.failed_at = None
+[?2004l[?2004h>             return Admission.ABANDONED
+[?2004l[?2004h>         task.state = CreditState.WAITING
+[?2004l[?2004h>         task.failed_at = now
+[?2004l[?2004h>         task.payload = payload
+[?2004l[?2004h>         task.counters["queued"] += 1
+[?2004l[?2004h>         return Admission.QUEUED
+[?2004l[?2004h> 
+[?2004l[?2004h>     def release(self) -> list[str]:
+[?2004l[?2004h>         """Release eligible tasks in failure-time order."""
+[?2004l[?2004h>         released = []
+[?2004l[?2004h>         active = dict.fromkeys(self.policy.pool_names(), 0)
+[?2004l[?2004h>         for task in self._tasks.values():
+[?2004l[?2004h>             if task.state == CreditState.IN_FLIGHT:
+[?2004l[?2004h>                 active[task.pool] += 1
+[?2004l[?2004h>         for task_id in self.waiting():
+[?2004l[?2004h>             task = self._tasks[task_id]
+[?2004l[?2004h>             config = self._pool(task.pool)
+[?2004l[?2004h>             budget = self._pools[task.pool]
+[?2004l[?2004h>             if not budget["credit"]:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             if config.concurrency and active[task.pool] >= config.concurrency:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             budget["credit"] -= 1
+[?2004l[?2004h>             budget["spent"] += 1
+[?2004l[?2004h>             task.used += 1
+[?2004l[?2004h>             task.counters["released"] += 1
+[?2004l[?2004h>             task.state = CreditState.IN_FLIGHT
+[?2004l[?2004h>             active[task.pool] += 1
+[?2004l[?2004h>             released.append(task_id)
+[?2004l[?2004h>         return released
+[?2004l[?2004h> 
+[?2004lr[?2004h>     def succeed(self, task_id: str, pool: str) -> None:
+[?2004l[?2004h>         """Close a retry streak or count a first-attempt success."""
+[?2004l[?2004h>         _task_id(task_id)
+[?2004l[?2004h>         config = self._pool(pool)
+[?2004lfor state [?2004h>         task = self._tasks.get(task_id)
+[?2004l[?2004h>         if task is not None:
+[?2004l[?2004h>             task.counters["succeeded"] += 1
+[?2004l[?2004h>             first = task.state == CreditState.IDLE
+[?2004l[?2004h>             task.state = CreditState.IDLE
+[?2004l[?2004h>             task.used = 0
+[?2004l[?2004h>             task.failed_at = None
+[?2004l[?2004h>             if not first:
+[?2004l[?2004h>                 return
+[?2004l[?2004h>         budget = self._pools[pool]
+[?2004l[?2004h>         if budget["credit"] == config.reserve:
+[?2004l[?2004h>             return
+[?2004l[?2004h>         budget["progress"] += 1
+[?2004l[?2004h>         if budget["progress"] == config.ratio:
+[?2004l[?2004h>             budget["progress"] = 0
+[?2004l[?2004h>             budget["credit"] += 1
+[?2004l[?2004h>             budget["earned"] += 1
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forget(self, task_id: str) -> bool:
+[?2004l[?2004h>         """Drop a task without refunding any credit."""
+[?2004l[?2004h>         _task_id(task_id)
+[?2004l[?2004h>         return self._tasks.pop(task_id, None) is not None
+[?2004l[?2004h> 
+[?2004l[?2004h>     def prune(self) -> list[str]:
+[?2004l[?2004h>         """Forget all idle tasks."""
+[?2004l[?2004h>         ids = self._in_state(CreditState.IDLE)
+[?2004l[?2004h>         for task_id in ids:
+[?2004l[?2004h>             self.forget(task_id)
+[?2004l[?2004h>         return ids
+[?2004l[?2004h> 
+[?2004la[?2004h>     def known(self) -> list[str]:
+[?2004l[?2004h>         """Return all known ids, sorted."""
+[?2004l[?2004h>         return sorted(self._tasks)
+[?2004l[?2004h> 
+[?2004l)[?2004h>     def knows(self, task_id: str) -> bool:
+[?2004l[?2004h>         """Whether the task is known."""
+[?2004l[?2004h>         _task_id(task_id)
+[?2004l[?2004h>         return task_id in self._tasks
+[?2004l[?2004h> 
+[?2004l[?2004h>     def pool_of(self, task_id: str) -> str:
+[?2004l[?2004h>         """Return the task's pool."""
+[?2004l[?2004h>         return self._task(task_id).pool
+[?2004l[?2004h> 
+[?2004l[?2004h>     def state(self, task_id: str) -> str:
+[?2004l[?2004h>         """Return the task's state."""
+[?2004l[?2004h>         return self._task(task_id).state
+[?2004l[?2004h> 
+[?2004l[?2004h>     def used(self, task_id: str) -> int:
+[?2004l[?2004h>         """Return retries consumed in the current streak."""
+[?2004l[?2004h>         return self._task(task_id).used
+[?2004l[?2004h> 
+[?2004l[?2004h>     def retries_left(self, task_id: str) -> int:
+[?2004l[?2004h>         """Return the remaining streak allowance."""
+[?2004l[?2004h>         task = self._task(task_id)
+[?2004l[?2004h>         return max(0, self._pool(task.pool).retries - task.used)
+[?2004l[?2004h> 
+[?2004l [?2004h>     def failed_at(self, task_id: str) -> float | None:
+[?2004l[?2004h>         """Return the instant that queued the outstanding retry."""
+[?2004l[?2004h>         return self._task(task_id).failed_at
+[?2004l[?2004h> 
+[?2004lt[?2004h>     def payload(self, task_id: str) -> str | None:
+[?2004l[?2004h>         """Return the opaque payload from the last queued failure."""
+[?2004l[?2004h>         return self._task(task_id).payload
+[?2004l[?2004h> 
+[?2004l[?2004h>     def counters(self, task_id: str) -> dict[str, int]:
+[?2004l[?2004h>         """Return a copy of the task's lifetime counters."""
+[?2004l[?2004h>         return self._task(task_id).counters.copy()
+[?2004l[?2004h> 
+[?2004lp[?2004h>     def _in_state(self, state: str) -> list[str]:
+[?2004l(d[?2004h>         return sorted(key for key, task in self._tasks.items() if task.state == state)
+[?2004la [?2004h> 
+[?2004l[?2004h>     def waiting(self) -> list[str]:
+[?2004lu[?2004h>         """Return waiting ids in release order."""
+[?2004l[?2004h>         return sorted(self._in_state(CreditState.WAITING),
+[?2004l.[?2004h>                       key=lambda key: (self._tasks[key].failed_at, key))
+[?2004l[?2004h> 
+[?2004l[?2004h>     def in_flight(self) -> list[str]:
+[?2004l[?2004h>         """Return sorted in-flight ids."""
+[?2004lh[?2004h>         return self._in_state(CreditState.IN_FLIGHT)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def abandoned(self) -> list[str]:
+[?2004l"[?2004h>         """Return sorted abandoned ids."""
+[?2004l[?2004h>         return self._in_state(CreditState.ABANDONED)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def describe(self, task_id: str) -> dict[str, Any]:
+[?2004l[?2004h>         """Describe a task's streak, state and lifetime counters."""
+[?2004l[?2004h>         task = self._task(task_id)
+[?2004l [?2004h>         return {"task_id": task_id, "pool": task.pool, "state": task.state,
+[?2004l[?2004h>                 "used": task.used, "retries": self._pool(task.pool).retries,
+[?2004l[?2004h>                 "retries_left": self.retries_left(task_id),
+[?2004l[?2004h>                 "failed_at": task.failed_at, **task.counters}
+[?2004l[?2004h> 
+[?2004l[?2004h>     def credit(self, pool: str) -> int:
+[?2004l[?2004h>         """Return available credit."""
+[?2004l[?2004h>         self._pool(pool)
+[?2004l[?2004h>         return self._pools[pool]["credit"]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def progress(self, pool: str) -> int:
+[?2004l[?2004h>         """Return progress towards the next credit."""
+[?2004l[?2004h>         self._pool(pool)
+[?2004l[?2004h>         return self._pools[pool]["progress"]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def pool_state(self, pool: str) -> dict[str, Any]:
+[?2004l[?2004h>         """Describe a pool's configuration and current budget."""
+[?2004l[?2004h>         config = self._pool(pool)
+[?2004l[?2004h>         result = {"pool": pool, "retries": config.retries, "ratio": config.ratio,
+[?2004l[?2004h>                   "reserve": config.reserve, "concurrency": config.concurrency,
+[?2004l[?2004h>                   **self._pools[pool]}
+[?2004l[?2004h>         for state in (CreditState.WAITING, CreditState.IN_FLIGHT, CreditState.ABANDONED):
+[?2004l[?2004h>             result[state] = sum(task.pool == pool and task.state == state
+[?2004l[?2004h>                                 for task in self._tasks.values())
+[?2004lf[?2004h>         return result
+[?2004lone[?2004h> 
+[?2004l[?2004h>     def write(self) -> bytes:
+[?2004l[?2004h>         """Serialize a versioned snapshot with an integrity checksum."""
+[?2004l[?2004h>         document = {"pools": self._pools,
+[?2004l[?2004h>                     "tasks": {key: vars(task) for key, task in self._tasks.items()}}
+[?2004l[?2004h>         body = json.dumps(document, sort_keys=True, separators=(",", ":"),
+[?2004l[?2004h>                           allow_nan=False).encode("utf-8")
+[?2004l[?2004h>         return b"taskiq-credit-v1\n" + hashlib.sha256(body).digest() + body
+[?2004l[?2004h> 
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def read(cls, data: bytes, policy: RetryCreditPolicy | None = None) -> "CreditLedger":
+[?2004l[?2004h>         """Restore a snapshot under the supplied policy."""
+[?2004l[?2004h>         ledger = cls(policy)
+[?2004li[?2004h>         prefix = b"taskiq-credit-v1\n"
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             if not isinstance(data, bytes) or not data.startswith(prefix):
+[?2004l[?2004h>                 raise ValueError("Invalid snapshot header")
+[?2004l[?2004h>             digest = data[len(prefix):len(prefix) + 32]
+[?2004l[?2004h>             body = data[len(prefix) + 32:]
+[?2004l[?2004h>             if hashlib.sha256(body).digest() != digest:
+[?2004l[?2004h>                 raise ValueError("Snapshot checksum mismatch")
+[?2004l[?2004h>             document = json.loads(body)
+[?2004l[?2004h>             for config in ledger.policy.pools:
+[?2004l[?2004h>                 old = document["pools"].get(config.name)
+[?2004l[?2004h>                 if old is not None:
+[?2004l[?2004h>                     ledger._pools[config.name].update(
+[?2004l [?2004h>                         credit=min(old["credit"], config.reserve),
+[?2004l[?2004h>                         earned=old["earned"], spent=old["spent"],
+[?2004l[?2004h>                     )
+[?2004lo[?2004h>             for task_id, values in document["tasks"].items():
+[?2004l=[?2004h>                 if ledger.policy.pool(values["pool"]) is None:
+[?2004l[?2004h>                     continue
+[?2004l[?2004h>                 task = _Task(**values)
+[?2004l[?2004h>                 ledger._tasks[task_id] = task
+[?2004l[?2004h>                 if task.state in (CreditState.WAITING, CreditState.IN_FLIGHT):
+[?2004l[?2004h>                     task.state = CreditState.WAITING
+[?2004l[?2004h>                     if ledger.retries_left(task_id) == 0:
+[?2004l[?2004h>                         task.state = CreditState.ABANDONED
+[?2004l[?2004h>                         task.failed_at = None
+[?2004l[?2004h>         except (ValueError, TypeError, KeyError, AttributeError) as exc:
+[?2004l[?2004h>             raise RetryCreditStateError("Invalid retry credit snapshot") from exc
+[?2004l[?2004h>         return ledger
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def read(data: bytes, policy: RetryCreditPolicy | None = None) -> CreditLedger:
+[?2004l[?2004h>     """Restore a ledger from its snapshot."""
+[?2004l[?2004h>     return CreditLedger.read(data, policy)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class CreditStore(abc.ABC):
+[?2004l[?2004h>     """Storage for an opaque ledger snapshot."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     @abc.abstractmethod
+[?2004l[?2004h>     async def load(self) -> bytes | None:
+[?2004l[?2004h>         """Load a snapshot, or None if no snapshot exists."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     @abc.abstractmethod
+[?2004l[?2004h>     async def save(self, data: bytes) -> None:
+[?2004l[?2004h>         """Replace the stored snapshot."""
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class InMemoryCreditStore(CreditStore):
+[?2004l[?2004h>     """Keep the latest snapshot in memory."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(self, data: bytes | None = None) -> None:
+[?2004l[?2004h>         if data is not None and not isinstance(data, bytes):
+[?2004l[?2004h>             raise ValueError("Snapshot must be bytes")
+[?2004l[?2004h>         self.data = data
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def load(self) -> bytes | None:
+[?2004l[?2004h>         """Return the last saved snapshot."""
+[?2004l[?2004h>         return self.data
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def save(self, data: bytes) -> None:
+[?2004l[?2004h>         """Replace the snapshot."""
+[?2004l[?2004h>         if not isinstance(data, bytes):
+[?2004l[?2004h>             raise ValueError("Snapshot must be bytes")
+[?2004l[?2004h>         self.data = data
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> class FileCreditStore(CreditStore):
+[?2004l[?2004h>     """Atomically replace a snapshot file on each save."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(self, path: str | os.PathLike[str]) -> None:
+[?2004l[?2004h>         if not isinstance(path, (str, os.PathLike)):
+[?2004l[?2004h>             raise ValueError("Path must be a non-empty string or PathLike")
+[?2004l[?2004h>         value = os.fspath(path)
+[?2004l[?2004h>         if not isinstance(value, str) or not value:
+[?2004l[?2004h>             raise ValueError("Path must be a non-empty string")
+[?2004l[?2004h>         self._path = Path(value)
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def path(self) -> Path:
+[?2004l[?2004h>         """The snapshot file path."""
+[?2004l[?2004h>         return self._path
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def load(self) -> bytes | None:
+[?2004l[?2004h>         """Load without creating a file or its parent directories."""
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             return self.path.read_bytes()
+[?2004l[?2004h>         except FileNotFoundError:
+[?2004l[?2004h>             return None
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def save(self, data: bytes) -> None:
+[?2004l[?2004h>         """Write to a sibling temporary file and atomically replace the snapshot."""
+[?2004l[?2004h>         if not isinstance(data, bytes):
+[?2004l[?2004h>             raise ValueError("Snapshot must be bytes")
+[?2004l[?2004h>         self.path.parent.mkdir(parents=True, exist_ok=True)
+[?2004l[?2004h>         name = None
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as stream:
+[?2004l[?2004h>                 name = stream.name
+[?2004l[?2004h>                 stream.write(data)
+[?2004l[?2004h>                 stream.flush()
+[?2004l[?2004h>                 os.fsync(stream.fileno())
+[?2004l[?2004h>             os.replace(name, self.path)
+[?2004l[?2004h>         finally:
+[?2004l[?2004h>             if name is not None:
+[?2004l[?2004h>                 Path(name).unlink(missing_ok=True)
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def replay(events: Iterable[tuple], policy: RetryCreditPolicy | None = None,
+[?2004l[?2004h>            ledger: CreditLedger | None = None) -> dict[str, Any]:
+[?2004l[?2004h>     """Apply recorded events and report admissions, releases and final budgets."""
+[?2004l[?2004h>     if ledger is None:
+[?2004l[?2004h>         ledger = CreditLedger(policy)
+[?2004l[?2004h>     admissions = dict.fromkeys((Admission.QUEUED, Admission.MERGED,
+[?2004l[?2004h>                                 Admission.REFUSED, Admission.ABANDONED), 0)
+[?2004l[?2004h>     released = []
+[?2004l[?2004h>     successes = 0
+[?2004l[?2004h>     last = None
+[?2004l[?2004h>     for event in events:
+[?2004l[?2004h>         if not isinstance(event, tuple) or not event:
+[?2004l[?2004h>             raise ValueError("Invalid replay event")
+[?2004l[?2004h>         if event[0] == "fail" and len(event) == 4:
+[?2004l[?2004h>             _instant(event[3])
+[?2004l[?2004h>             if last is not None and event[3] < last:
+[?2004l[?2004h>                 raise ValueError("Failure instants must not go backwards")
+[?2004l[?2004h>             last = event[3]
+[?2004l[?2004h>             admissions[ledger.fail(*event[1:])] += 1
+[?2004l[?2004h>         elif event[0] == "succeed" and len(event) == 3:
+[?2004l[?2004h>             ledger.succeed(*event[1:])
+[?2004l[?2004h>             successes += 1
+[?2004l[?2004h>         elif event == ("release",):
+[?2004l[?2004h>             released.extend(ledger.release())
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             raise ValueError("Invalid replay event")
+[?2004l[?2004h>     result = {"admissions": admissions, "released": released, "successes": successes,
+[?2004l[?2004h>               "abandoned": ledger.abandoned(), "ledger": ledger}
+[?2004l[?2004h>     for field_name in ("credit", "earned", "spent"):
+[?2004l[?2004h>         result[field_name] = {name: ledger.pool_state(name)[field_name]
+[?2004l[?2004h>                               for name in ledger.policy.pool_names()}
+[?2004l[?2004h>     return result
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def compare_policies(events: Iterable[tuple],
+[?2004l[?2004h>                      policies: Iterable[RetryCreditPolicy]) -> list[dict[str, Any]]:
+[?2004l[?2004h>     """Replay the same events independently under each policy."""
+[?2004l[?2004h>     recorded = list(events)
+[?2004l[?2004h>     return [replay(recorded, policy=policy) for policy in policies]
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@4465d7930829:/app# head -85 taskiq/cli/worker/args.py; tail -30 taskiq/cli/worker/args.py; head -40 taskiq/cli/worker/run.py; head -55 taskiq/message.py; head -25 taskiq/exceptions.py
+[?2004lfrom argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, Namespace
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from taskiq.acks import AcknowledgeType
+from taskiq.cli.common_args import LogLevel
+
+
+def receiver_arg_type(string: str) -> tuple[str, str]:
+    """
+    Parse cli --receiver_arg argument value.
+
+    :param string: cli argument value in format key=value.
+    :raises ValueError: if value not in format.
+    :return: (key, value) pair.
+    """
+    args = string.split("=", 1)
+    if len(args) != 2:
+        raise ValueError(f"Invalid value: {string}")
+    return args[0], args[1]
+
+
+@dataclass
+class WorkerArgs:
+    """Taskiq worker CLI arguments."""
+
+    broker: str
+    modules: list[str]
+    app_dir: str | None = None
+    tasks_pattern: Sequence[str] = ("**/tasks.py",)
+    fs_discover: bool = False
+    configure_logging: bool = True
+    log_level: LogLevel = LogLevel.INFO
+    log_format: str = (
+        "[%(asctime)s][%(name)s][%(levelname)-7s][%(processName)s] %(message)s"
+    )
+    workers: int = 2
+    max_threadpool_threads: int | None = None
+    max_process_pool_processes: int | None = None
+    no_parse: bool = False
+    shutdown_timeout: float = 5
+    reload: bool = False
+    reload_dirs: list[str] = field(default_factory=list)
+    no_gitignore: bool = False
+    max_async_tasks: int = 100
+    max_async_tasks_jitter: int = 0
+    receiver: str = "taskiq.receiver:Receiver"
+    receiver_arg: list[tuple[str, str]] = field(default_factory=list)
+    max_prefetch: int = 0
+    no_propagate_errors: bool = False
+    max_fails: int = -1
+    ack_type: AcknowledgeType = AcknowledgeType.WHEN_SAVED
+    max_tasks_per_child: int | None = None
+    wait_tasks_timeout: float | None = None
+    hardkill_count: int = 3
+    use_process_pool: bool = False
+
+    @classmethod
+    def from_cli(
+        cls,
+        args: Sequence[str] | None = None,
+        defaults: dict[str, Any] | None = None,
+    ) -> "WorkerArgs":
+        """
+        Construct TaskiqArgs instanc from CLI arguments.
+
+        :param args: list of args as for cli.
+        :param defaults: default worker arguments.
+        :return: TaskiqArgs instance.
+        """
+        parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
+        parser.add_argument(
+            "broker",
+            help=(
+                "Where to search for broker or broker factory function. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+            "--app-dir",
+            "-d",
+            default=None,
+            help=(
+            help="Number of termination signals to the main "
+            "process before performing a hardkill.",
+        )
+        parser.add_argument(
+            "--use-process-pool",
+            action="store_true",
+            dest="use_process_pool",
+            help="Use process pool instead of thread pool for sync tasks.",
+        )
+        parser.add_argument(
+            "--max-process-pool-processes",
+            type=int,
+            dest="max_process_pool_processes",
+            default=None,
+            help="Maximum number of processes in process pool.",
+        )
+
+        namespace = parser.parse_args(
+            args,
+            namespace=None if defaults is None else Namespace(**defaults),
+        )
+        if namespace.max_prefetch < 0:
+            parser.error("argument --max-prefetch: max_prefetch cannot be negative.")
+        # If there are any patterns specified, remove default.
+        # This is an argparse limitation.
+        if len(namespace.tasks_pattern) > 1:
+            namespace.tasks_pattern.pop(0)
+        # Convert log_level string to LogLevel enum
+        namespace.log_level = LogLevel[namespace.log_level]
+        return WorkerArgs(**namespace.__dict__)
+import asyncio
+import inspect
+import logging
+import os
+import signal
+import sys
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_start_method, set_start_method
+from sys import platform
+from typing import Any
+
+from taskiq.abc.broker import AsyncBroker
+from taskiq.cli.utils import import_object, import_tasks
+from taskiq.cli.worker.args import WorkerArgs
+from taskiq.cli.worker.process_manager import ProcessManager
+from taskiq.receiver import Receiver
+
+try:
+    import uvloop
+except ImportError:
+    uvloop = None  # type: ignore
+
+
+try:
+    from watchdog.observers import Observer
+except ImportError:
+    Observer = None  # type: ignore
+
+logger = logging.getLogger("taskiq.worker")
+
+
+async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
+    """
+    This function used to shutdown broker.
+
+    Broker can throw errors during shutdown,
+    or it may return some value.
+
+    We need to handle such situations.
+
+from typing import Any
+
+from pydantic import BaseModel
+
+from taskiq.labels import parse_label
+
+
+class TaskiqMessage(BaseModel):
+    """
+    Message abstractions.
+
+    This an internal class used
+    by brokers. Every remote call
+    receive such messages.
+    """
+
+    task_id: str
+    task_name: str
+    labels: dict[str, Any]
+    labels_types: dict[str, int] | None = None
+    args: list[Any]
+    kwargs: dict[str, Any]
+
+    def parse_labels(self) -> None:
+        """
+        Parse labels.
+
+        :return: None
+        """
+        if self.labels_types is None:
+            return
+
+        for label, label_type in self.labels_types.items():
+            if label in self.labels:
+                self.labels[label] = parse_label(self.labels[label], label_type)
+
+
+class BrokerMessage(BaseModel):
+    """Format of messages for brokers."""
+
+    task_id: str
+    task_name: str
+    message: bytes
+    labels: dict[str, Any]
+from typing import Any
+
+from taskiq.error import Error
+
+
+class TaskiqError(Error):
+    """Base exception for all errors."""
+
+    __template__ = "Exception occurred"
+
+
+class TaskiqResultTimeoutError(TaskiqError):
+    """Waiting for task results has timed out."""
+
+    __template__ = "Waiting for task results has timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class BrokerError(TaskiqError):
+    """Base class for all broker errors."""
+
+    __template__ = "Base exception for all broker errors"
+
+
+class ListenError(TaskiqError):
+[?2004hroot@4465d7930829:/app# python - <<'PY'
+[?2004l[?2004h> p='taskiq/middlewares/smart_retry_middleware.py'
+[?2004l[?2004h> s=open(p).read().replace('import random\n', 'import random\nimport time\n').replace('from collections.abc import Iterable', 'from collections.abc import Callable, Iterable')
+[?2004l[?2004h> s=s.replace('from taskiq.result import TaskiqResult', '''from taskiq.result import TaskiqResult
+[?2004l[?2004h> from taskiq.middlewares.retry_credit import (
+[?2004l[?2004h>     DEFAULT_POOL, POOL_LABEL, Admission, CreditLedger, CreditStore,
+[?2004l[?2004h>     RetryCreditPolicy, RetryCreditStateError,
+[?2004l[?2004h> )''')
+[?2004l[?2004h> s=s.replace('        types_of_exceptions: Iterable[type[BaseException]] | None = None,\n', '''        types_of_exceptions: Iterable[type[BaseException]] | None = None,
+[?2004l[?2004h>         credit: RetryCreditPolicy | None = None,
+[?2004l[?2004h>         credit_store: CreditStore | None = None,
+[?2004l[?2004h>         clock: Callable[[], float] | None = None,
+[?2004l[?2004h> ''')
+[?2004l task[?2004h> s=s.replace('        self.types_of_exceptions = types_of_exceptions\n', '''        self.types_of_exceptions = types_of_exceptions
+[?2004l[?2004h>         if credit is not None and not isinstance(credit, RetryCreditPolicy):
+[?2004l[?2004h>             raise TypeError("credit must be a RetryCreditPolicy or None")
+[?2004l[?2004h>         if credit_store is not None and not isinstance(credit_store, CreditStore):
+[?2004l[?2004h>             raise TypeError("credit_store must be a CreditStore or None")
+[?2004l[?2004h>         self.credit = credit
+[?2004l[?2004h>         self.credit_store = credit_store
+[?2004l[?2004h>         self.clock = time.time if clock is None else clock
+[?2004l[?2004h>         self.credit_ledger = CreditLedger(credit) if credit is not None else None
+[?2004l[?2004h> ''')
+[?2004l[?2004h> s=s.replace('    def _get_types_of_exceptions(\n', '''    def credit_pool_of(self, message: TaskiqMessage) -> str | None:
+[?2004l[?2004h>         """Resolve the credit pool, or None when legacy retries apply."""
+[?2004l[?2004h>         if self.credit_ledger is None:
+[?2004l[?2004h>             return None
+[?2004l[?2004h>         pool = message.labels.get(POOL_LABEL, DEFAULT_POOL)
+[?2004l[?2004h>         if self.credit_ledger.policy.pool(pool) is None:
+[?2004l[?2004h>             return None
+[?2004l[?2004h>         return pool
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def release_credit(self) -> list[str]:
+[?2004l[?2004h>         """Release eligible retries and send their saved messages in order."""
+[?2004l[?2004h>         ledger = self.credit_ledger
+[?2004l[?2004h>         if ledger is None:
+[?2004l[?2004h>             return []
+[?2004l[?2004h>         sent = []
+[?2004l[?2004h>         for task_id in ledger.release():
+[?2004l[?2004h>             payload = ledger.payload(task_id)
+[?2004l[?2004h>             if payload is None:
+[?2004l[?2004h>                 continue
+[?2004l[?2004h>             message = TaskiqMessage.model_validate_json(payload)
+[?2004l[?2004h>             retries = ledger.used(task_id)
+[?2004l[?2004h>             kicker: AsyncKicker[Any, Any] = (
+[?2004l[?2004h>                 AsyncKicker(
+[?2004l[?2004h>                     task_name=message.task_name,
+[?2004l[?2004h>                     broker=self.broker,
+[?2004l[?2004h>                     labels=message.labels,
+[?2004l[?2004h>                 )
+[?2004l[?2004h>                 .with_task_id(task_id)
+[?2004l[?2004h>                 .with_labels(_retries=retries)
+[?2004l[?2004h>             )
+[?2004l[?2004h>             await self.on_send(kicker, message, self.make_delay(message, retries))
+[?2004l[?2004h>             sent.append(task_id)
+[?2004l[?2004h>         return sent
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def startup(self) -> None:
+[?2004l[?2004h>         """Restore saved credit under the current policy and release pending work."""
+[?2004l[?2004h>         if self.credit_ledger is None or self.credit_store is None:
+[?2004l[?2004h>             return
+[?2004l[?2004h>         data = await self.credit_store.load()
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             self.credit_ledger = CreditLedger.read(data, self.credit)
+[?2004l[?2004h>         except RetryCreditStateError:
+[?2004l[?2004h>             _logger.warning("No valid retry credit snapshot found; keeping current ledger.")
+[?2004l[?2004h>         await self.release_credit()
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def shutdown(self) -> None:
+[?2004l[?2004h>         """Drop idle tasks and persist retry credit state."""
+[?2004l[?2004h>         if self.credit_ledger is None or self.credit_store is None:
+[?2004l[?2004h>             return
+[?2004l[?2004h>         self.credit_ledger.prune()
+[?2004l[?2004h>         await self.credit_store.save(self.credit_ledger.write())
+[?2004l[?2004h> 
+[?2004l[?2004h>     async def post_execute(
+[?2004l[?2004h>         self, message: TaskiqMessage, result: TaskiqResult[Any],
+[?2004l[?2004h>     ) -> None:
+[?2004l[?2004h>         """Count successful runs and release retries funded by their credit."""
+[?2004l[?2004h>         pool = self.credit_pool_of(message)
+[?2004l[?2004h>         if pool is not None and result.error is None and self.credit_ledger is not None:
+[?2004l[?2004h>             self.credit_ledger.succeed(message.task_id, pool)
+[?2004l[?2004h>             await self.release_credit()
+[?2004l[?2004h> 
+[?2004l[?2004h>     def _get_types_of_exceptions(
+[?2004l[?2004h> ''')
+[?2004l[?2004h> s=s.replace('        retries = int(message.labels.get("_retries", 0)) + 1\n', '''        pool = self.credit_pool_of(message)
+[?2004l[?2004h>         if pool is not None and self.credit_ledger is not None:
+[?2004l[?2004h>             admission = self.credit_ledger.fail(
+[?2004l[?2004h>                 message.task_id, pool, self.clock(), message.model_dump_json(),
+[?2004l[?2004h>             )
+[?2004l[?2004h>             if admission == Admission.QUEUED and self.no_result_on_retry:
+[?2004l[?2004h>                 result.error = NoResultError()
+[?2004l[?2004h>             await self.release_credit()
+[?2004l[?2004h>             return
+[?2004l[?2004h> 
+[?2004l[?2004h>         retries = int(message.labels.get("_retries", 0)) + 1
+[?2004l[?2004h> ''')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> for p in ['taskiq/middlewares/__init__.py', 'taskiq/__init__.py']:
+[?2004l[?2004h>  s=open(p).read()
+[?2004l[?2004h>  names=['CreditPool','RetryCreditPolicy','CreditStore','InMemoryCreditStore','FileCreditStore']
+[?2004l[?2004h>  s=s.replace('__all__ =', 'from taskiq.middlewares.retry_credit import (\n    '+',\n    '.join(names)+',\n)\n\n__all__ =')
+[?2004l[?2004h>  marker='__all__ = (' if p.endswith('middlewares/__init__.py') else '__all__ = ['
+[?2004l[?2004h>  s=s.replace(marker,marker+'\n'+''.join(f'    "{name}",\n' for name in names))
+[?2004l[?2004h>  if p == 'taskiq/__init__.py':
+[?2004l[?2004h>   s=s.replace('    NoResultError,', '    NoResultError,\n    RetryCreditError,\n    RetryCreditStateError,')
+[?2004l[?2004h>   s=s.replace('    "NoResultError",', '    "NoResultError",\n    "RetryCreditError",\n    "RetryCreditStateError",')
+[?2004l[?2004h>  open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@4465d7930829:/app# sed -n '1,100p' taskiq/cli/worker/args.py; tail -22 taskiq/cli/worker/args.py
+[?2004lfrom argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, Namespace
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from taskiq.acks import AcknowledgeType
+from taskiq.cli.common_args import LogLevel
+
+
+def receiver_arg_type(string: str) -> tuple[str, str]:
+    """
+    Parse cli --receiver_arg argument value.
+
+    :param string: cli argument value in format key=value.
+    :raises ValueError: if value not in format.
+    :return: (key, value) pair.
+    """
+    args = string.split("=", 1)
+    if len(args) != 2:
+        raise ValueError(f"Invalid value: {string}")
+    return args[0], args[1]
+
+
+@dataclass
+class WorkerArgs:
+    """Taskiq worker CLI arguments."""
+
+    broker: str
+    modules: list[str]
+    app_dir: str | None = None
+    tasks_pattern: Sequence[str] = ("**/tasks.py",)
+    fs_discover: bool = False
+    configure_logging: bool = True
+    log_level: LogLevel = LogLevel.INFO
+    log_format: str = (
+        "[%(asctime)s][%(name)s][%(levelname)-7s][%(processName)s] %(message)s"
+    )
+    workers: int = 2
+    max_threadpool_threads: int | None = None
+    max_process_pool_processes: int | None = None
+    no_parse: bool = False
+    shutdown_timeout: float = 5
+    reload: bool = False
+    reload_dirs: list[str] = field(default_factory=list)
+    no_gitignore: bool = False
+    max_async_tasks: int = 100
+    max_async_tasks_jitter: int = 0
+    receiver: str = "taskiq.receiver:Receiver"
+    receiver_arg: list[tuple[str, str]] = field(default_factory=list)
+    max_prefetch: int = 0
+    no_propagate_errors: bool = False
+    max_fails: int = -1
+    ack_type: AcknowledgeType = AcknowledgeType.WHEN_SAVED
+    max_tasks_per_child: int | None = None
+    wait_tasks_timeout: float | None = None
+    hardkill_count: int = 3
+    use_process_pool: bool = False
+
+    @classmethod
+    def from_cli(
+        cls,
+        args: Sequence[str] | None = None,
+        defaults: dict[str, Any] | None = None,
+    ) -> "WorkerArgs":
+        """
+        Construct TaskiqArgs instanc from CLI arguments.
+
+        :param args: list of args as for cli.
+        :param defaults: default worker arguments.
+        :return: TaskiqArgs instance.
+        """
+        parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
+        parser.add_argument(
+            "broker",
+            help=(
+                "Where to search for broker or broker factory function. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+            "--app-dir",
+            "-d",
+            default=None,
+            help=(
+                "Path to application directory. "
+                "This path will be used to import tasks modules. "
+                "If not specified, current working directory will be used."
+            ),
+        )
+        parser.add_argument(
+            "--receiver",
+            default="taskiq.receiver:Receiver",
+            help=(
+                "Where to search for receiver. "
+                "This string must be specified in "
+                "'module.module:variable' format."
+            ),
+        )
+        parser.add_argument(
+        )
+        parser.add_argument(
+            "--max-process-pool-processes",
+            type=int,
+            dest="max_process_pool_processes",
+            default=None,
+            help="Maximum number of processes in process pool.",
+        )
+
+        namespace = parser.parse_args(
+            args,
+            namespace=None if defaults is None else Namespace(**defaults),
+        )
+        if namespace.max_prefetch < 0:
+            parser.error("argument --max-prefetch: max_prefetch cannot be negative.")
+        # If there are any patterns specified, remove default.
+        # This is an argparse limitation.
+        if len(namespace.tasks_pattern) > 1:
+            namespace.tasks_pattern.pop(0)
+        # Convert log_level string to LogLevel enum
+        namespace.log_level = LogLevel[namespace.log_level]
+        return WorkerArgs(**namespace.__dict__)
+[?2004hroot@4465d7930829:/app# python - <<'PY'
+[?2004l[?2004h> p='taskiq/cli/worker/args.py';s=open(p).read().replace('    use_process_pool: bool = False\n','    use_process_pool: bool = False\n    retry_credit_file: str | None = None\n');s=s.replace('        namespace = parser.parse_args(','''        parser.add_argument(
+[?2004l[?2004h>             "--retry-credit-file",
+[?2004l[?2004h>             default=None,
+[?2004l[?2004h>             metavar="PATH",
+[?2004l[?2004h>             help="Persist smart retry credit in this file.",
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>         namespace = parser.parse_args(''');open(p,'w').write(s)
+[?2004l[?2004h> p='taskiq/cli/worker/run.py';s=open(p).read();s=s.replace('def start_listen(','''def use_retry_credit_file(broker: AsyncBroker, path: str) -> int:
+[?2004l[?2004h>     """Configure file persistence for every credit-enabled smart retry middleware."""
+[?2004l[?2004h>     from taskiq.middlewares import FileCreditStore, SmartRetryMiddleware
+[?2004l[?2004h> 
+[?2004l[?2004h>     count = 0
+[?2004l[?2004h>     for middleware in broker.middlewares:
+[?2004l[?2004h>         if isinstance(middleware, SmartRetryMiddleware) and middleware.credit is not None:
+[?2004l[?2004h>             middleware.credit_store = FileCreditStore(path)
+[?2004l[?2004h>             count += 1
+[?2004l[?2004h>     if not count:
+[?2004l[?2004h>         logger.warning("No smart retry middleware has a retry credit policy; file ignored.")
+[?2004l[?2004h>     return count
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> def start_listen(''');s=s.replace('    import_tasks(args.modules, args.tasks_pattern, args.fs_discover)\n', '    import_tasks(args.modules, args.tasks_pattern, args.fs_discover)\n    if args.retry_credit_file is not None:\n        use_retry_credit_file(broker, args.retry_credit_file)\n');open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@4465d7930829:/app# pytest -q tests -k 'smart_retry or worker' --disable-warnings --maxfail=1 > /tmp/retry-tests.log 2>&1
+[?2004ltail -25 /tmp/retry-tests.log; git diff --stat; command -v ruff; command -v mypy
+tail -25 /tmp/retry-tests.log; git status --short; command -v ruff; command -v mypy; ls tests | head
+[?2004hroot@4465d7930829:/app# tail -25 /tmp/retry-tests.log; git diff --stat; command -v ruff; command -v mypy
+[?2004l.......................                                                  [100%]
+23 passed, 350 deselected in 7.27s
+ taskiq/__init__.py                           | 18 [32m++++++++++++++++++[m
+ taskiq/cli/worker/args.py                    |  8 [32m++++++++[m
+ taskiq/cli/worker/run.py                     | 16 [32m++++++++++++++++[m
+ taskiq/exceptions.py                         |  8 [32m++++++++[m
+ taskiq/middlewares/__init__.py               | 14 [32m++++++++++++++[m
+ taskiq/middlewares/smart_retry_middleware.py | 89 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[31m-[m
+ 6 files changed, 152 insertions(+), 1 deletion(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K/try-tests.log; git status --short; command -v ruff; command -v mypy; ls tests [K[7mLine too long[27m
+Pattern not found
+[K/usr/local/bin/ruff
+/usr/local/bin/mypy
+[?2004hroot@4465d7930829:/app# | head
+[?2004lbash: syntax error near unexpected token `|'
+[?2004hroot@4465d7930829:/app# export GIT_PAGER=cat PAGER=cat
+[?2004l[?2004hroot@4465d7930829:/app#  tail -35 /tmp/retry-tests.log; git status --short
+[?2004l.......................                                                  [100%]
+23 passed, 350 deselected in 7.27s
+ [31mM[m taskiq/__init__.py
+ [31mM[m taskiq/cli/worker/args.py
+ [31mM[m taskiq/cli/worker/run.py
+ [31mM[m taskiq/exceptions.py
+ [31mM[m taskiq/middlewares/__init__.py
+ [31mM[m taskiq/middlewares/smart_retry_middleware.py
+[31m??[m taskiq/middlewares/retry_credit.py
+[?2004hroot@4465d7930829:/app# ruff format taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py taskiq/middlewares/__init__.py taskiq/__init__.py taskiq/exceptions.py taskiq/cli/worker/args.py taskiq/cli/worker/run.py
+[?2004l[1;33mwarning[0m[1m:[0m [1mThe following rule may cause conflicts when used with the formatter: `missing-trailing-comma` (`COM812`). To avoid unexpected behavior, we recommend disabling this rule, either by removing it from the `lint.select` or `lint.extend-select` configuration, or adding it to the `lint.ignore` configuration.[0m
+5 files reformatted, 2 files left unchanged
+[?2004hroot@4465d7930829:/app# ruff check taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py taskiq/middlewares/__init__.py taskiq/__init__.py taskiq/cli/worker/run.py > /tmp/retry-lint.log; head -100 /tmp/retry-lint.log
+[?2004lI001 [*] Import block is un-sorted or un-formatted
+  --> taskiq/__init__.py:3:1
+   |
+ 1 |   """Distributed task manager."""
+ 2 |
+ 3 | / from importlib.metadata import version
+ 4 | |
+ 5 | | from taskiq_dependencies import Depends as TaskiqDepends
+ 6 | |
+ 7 | | from taskiq.abc.broker import AsyncBroker, AsyncTaskiqDecoratedTask
+ 8 | | from taskiq.abc.formatter import TaskiqFormatter
+ 9 | | from taskiq.abc.middleware import TaskiqMiddleware
+10 | | from taskiq.abc.result_backend import AsyncResultBackend
+11 | | from taskiq.abc.schedule_source import ScheduleSource
+12 | | from taskiq.acks import AckableMessage, AcknowledgeType
+13 | | from taskiq.brokers.inmemory_broker import InMemoryBroker
+14 | | from taskiq.brokers.shared_broker import async_shared_broker
+15 | | from taskiq.brokers.zmq_broker import ZeroMQBroker
+16 | | from taskiq.context import Context
+17 | | from taskiq.events import TaskiqEvents
+18 | | from taskiq.exceptions import (
+19 | |     NoResultError,
+20 | |     RetryCreditError,
+21 | |     RetryCreditStateError,
+22 | |     ResultGetError,
+23 | |     ResultIsReadyError,
+24 | |     SecurityError,
+25 | |     SendTaskError,
+26 | |     TaskiqError,
+27 | |     TaskiqResultTimeoutError,
+28 | | )
+29 | | from taskiq.funcs import gather
+30 | | from taskiq.message import BrokerMessage, TaskiqMessage
+31 | | from taskiq.middlewares import (
+32 | |     PrometheusMiddleware,
+33 | |     SimpleRetryMiddleware,
+34 | |     SmartRetryMiddleware,
+35 | | )
+36 | | from taskiq.result import TaskiqResult
+37 | | from taskiq.scheduler.scheduled_task import ScheduledTask
+38 | | from taskiq.scheduler.scheduler import TaskiqScheduler
+39 | | from taskiq.state import TaskiqState
+40 | | from taskiq.task import AsyncTaskiqTask
+   | |_______________________________________^
+41 |
+42 |   __version__ = version("taskiq")
+   |
+help: Organize imports
+   |
+19 |     NoResultError,
+20 +     ResultGetError,
+21 +     ResultIsReadyError,
+22 |     RetryCreditError,
+23 |     RetryCreditStateError,
+   -     ResultGetError,
+   -     ResultIsReadyError,
+24 |     SecurityError,
+   |
+
+I001 [*] Import block is un-sorted or un-formatted
+  --> taskiq/__init__.py:44:1
+   |
+42 |   __version__ = version("taskiq")
+43 |
+44 | / from taskiq.middlewares.retry_credit import (
+45 | |     CreditPool,
+46 | |     RetryCreditPolicy,
+47 | |     CreditStore,
+48 | |     InMemoryCreditStore,
+49 | |     FileCreditStore,
+50 | | )
+   | |_^
+51 |
+52 |   __all__ = [
+   |
+help: Organize imports
+   |
+45 |     CreditPool,
+   -     RetryCreditPolicy,
+46 |     CreditStore,
+47 +     FileCreditStore,
+48 |     InMemoryCreditStore,
+   -     FileCreditStore,
+49 +     RetryCreditPolicy,
+50 | )
+   |
+
+RUF022 [*] `__all__` is not sorted
+  --> taskiq/__init__.py:52:11
+   |
+50 |   )
+51 |
+52 |   __all__ = [
+   |  ___________^
+53 | |     "CreditPool",
+54 | |     "RetryCreditPolicy",
+55 | |     "CreditStore",
+56 | |     "InMemoryCreditStore",
+57 | |     "FileCreditStore",
+58 | |     "AckableMessage",
+[?2004hroot@4465d7930829:/app# grep -E '^[A-Z][0-9]|^Found' /tmp/retry-lint.log; mypy taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py > /tmp/retry-types.log 2>&1; cat /tmp/retry-types.log
+[?2004lI001 [*] Import block is un-sorted or un-formatted
+I001 [*] Import block is un-sorted or un-formatted
+C901 `start_listen` is too complex (11 > 10)
+I001 [*] Import block is un-sorted or un-formatted
+F401 [*] `taskiq.exceptions.RetryCreditError` imported but unused
+I001 [*] Import block is un-sorted or un-formatted
+Found 21 errors.
+ls tests | head; find tests -iname '*smart*'; cat taskiq/message.py | head -55; cat taskiq/result.py | head -65
+taskiq/middlewares/retry_credit.py:382: error: Too many arguments for
+"RetryCreditStateError"  [call-arg]
+                raise RetryCreditStateError("Invalid retry credit snapshot...
+                      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+taskiq/middlewares/retry_credit.py:466: error: Missing type parameters for
+generic type "tuple"  [type-arg]
+        events: Iterable[tuple],
+                         ^
+taskiq/middlewares/retry_credit.py:511: error: Missing type parameters for
+generic type "tuple"  [type-arg]
+        events: Iterable[tuple], policies: Iterable[RetryCreditPolicy]
+                         ^
+taskiq/middlewares/smart_retry_middleware.py:132: error: Argument 1 to "read"
+of "CreditLedger" has incompatible type "bytes | None"; expected "bytes" 
+[arg-type]
+                self.credit_ledger = CreditLedger.read(data, self.credit)
+                                                       ^~~~
+Found 4 errors in 2 files (checked 2 source files)
+[?2004hroot@4465d7930829:/app# ls tests | head; find tests -iname '*smart*'; cat taskiq/message.py | head -55; cat taskiq/result.py | head -65
+[?2004l__init__.py
+abc
+api
+brokers
+cli
+conftest.py
+depends
+formatters
+middlewares
+opentelemetry
+from typing import Any
+
+from pydantic import BaseModel
+
+from taskiq.labels import parse_label
+
+
+class TaskiqMessage(BaseModel):
+    """
+    Message abstractions.
+
+    This an internal class used
+    by brokers. Every remote call
+    receive such messages.
+    """
+
+    task_id: str
+    task_name: str
+    labels: dict[str, Any]
+    labels_types: dict[str, int] | None = None
+    args: list[Any]
+    kwargs: dict[str, Any]
+
+    def parse_labels(self) -> None:
+        """
+        Parse labels.
+
+        :return: None
+        """
+        if self.labels_types is None:
+            return
+
+        for label, label_type in self.labels_types.items():
+            if label in self.labels:
+                self.labels[label] = parse_label(self.labels[label], label_type)
+
+
+class BrokerMessage(BaseModel):
+    """Format of messages for brokers."""
+
+    task_id: str
+    task_name: str
+    message: bytes
+    labels: dict[str, Any]
+cat: taskiq/result.py: No such file or directory
+[?2004hroot@4465d7930829:/app# cat /tmp/retry-types.log; cat /tmp/retry-lint.log | tail -120; head -65 tests/test_middlewares/test_smart_retry_middleware.py
+[?2004ltaskiq/middlewares/retry_credit.py:382: error: Too many arguments for
+"RetryCreditStateError"  [call-arg]
+                raise RetryCreditStateError("Invalid retry credit snapshot...
+                      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+taskiq/middlewares/retry_credit.py:466: error: Missing type parameters for
+generic type "tuple"  [type-arg]
+        events: Iterable[tuple],
+                         ^
+taskiq/middlewares/retry_credit.py:511: error: Missing type parameters for
+generic type "tuple"  [type-arg]
+        events: Iterable[tuple], policies: Iterable[RetryCreditPolicy]
+                         ^
+taskiq/middlewares/smart_retry_middleware.py:132: error: Argument 1 to "read"
+of "CreditLedger" has incompatible type "bytes | None"; expected "bytes" 
+[arg-type]
+                self.credit_ledger = CreditLedger.read(data, self.credit)
+                                                       ^~~~
+Found 4 errors in 2 files (checked 2 source files)
+453 |                 dir=self.path.parent, delete=False
+    |                                                   ^
+454 |             ) as stream:
+455 |                 name = stream.name
+    |
+help: Add trailing comma
+    |
+452 |             with tempfile.NamedTemporaryFile(
+    -                 dir=self.path.parent, delete=False
+453 +                 dir=self.path.parent, delete=False,
+454 |             ) as stream:
+    |
+
+PTH105 `os.replace()` should be replaced by `Path.replace()`
+   --> taskiq/middlewares/retry_credit.py:459:13
+    |
+457 |                 stream.flush()
+458 |                 os.fsync(stream.fileno())
+459 |             os.replace(name, self.path)
+    |             ^^^^^^^^^^
+460 |         finally:
+461 |             if name is not None:
+    |
+help: Replace with `Path(...).replace(...)`
+
+COM812 [*] Trailing comma missing
+   --> taskiq/middlewares/retry_credit.py:474:88
+    |
+472 |         ledger = CreditLedger(policy)
+473 |     admissions = dict.fromkeys(
+474 |         (Admission.QUEUED, Admission.MERGED, Admission.REFUSED, Admission.ABANDONED), 0
+    |                                                                                        ^
+475 |     )
+476 |     released = []
+    |
+help: Add trailing comma
+    |
+473 |     admissions = dict.fromkeys(
+    -         (Admission.QUEUED, Admission.MERGED, Admission.REFUSED, Admission.ABANDONED), 0
+474 +         (Admission.QUEUED, Admission.MERGED, Admission.REFUSED, Admission.ABANDONED), 0,
+475 |     )
+    |
+
+COM812 [*] Trailing comma missing
+   --> taskiq/middlewares/retry_credit.py:511:67
+    |
+510 | def compare_policies(
+511 |     events: Iterable[tuple], policies: Iterable[RetryCreditPolicy]
+    |                                                                   ^
+512 | ) -> list[dict[str, Any]]:
+513 |     """Replay the same events independently under each policy."""
+    |
+help: Add trailing comma
+    |
+510 | def compare_policies(
+    -     events: Iterable[tuple], policies: Iterable[RetryCreditPolicy]
+511 +     events: Iterable[tuple], policies: Iterable[RetryCreditPolicy],
+512 | ) -> list[dict[str, Any]]:
+    |
+
+I001 [*] Import block is un-sorted or un-formatted
+  --> taskiq/middlewares/smart_retry_middleware.py:1:1
+   |
+ 1 | / import datetime
+ 2 | | import random
+ 3 | | import time
+ 4 | | from collections.abc import Callable, Iterable
+ 5 | | from logging import getLogger
+ 6 | | from typing import Any
+ 7 | |
+ 8 | | from taskiq import ScheduleSource
+ 9 | | from taskiq.abc.middleware import TaskiqMiddleware
+10 | | from taskiq.exceptions import NoResultError
+11 | | from taskiq.kicker import AsyncKicker
+12 | | from taskiq.message import TaskiqMessage
+13 | | from taskiq.result import TaskiqResult
+14 | | from taskiq.middlewares.retry_credit import (
+15 | |     DEFAULT_POOL,
+16 | |     POOL_LABEL,
+17 | |     Admission,
+18 | |     CreditLedger,
+19 | |     CreditStore,
+20 | |     RetryCreditPolicy,
+21 | |     RetryCreditStateError,
+22 | | )
+   | |_^
+23 |
+24 |   __all__ = ("SmartRetryMiddleware",)
+   |
+help: Organize imports
+   |
+12 | from taskiq.message import TaskiqMessage
+   - from taskiq.result import TaskiqResult
+13 | from taskiq.middlewares.retry_credit import (
+--------------------------------------------------------------------------------
+21 | )
+22 + from taskiq.result import TaskiqResult
+23 |
+   |
+
+COM812 [*] Trailing comma missing
+   --> taskiq/middlewares/smart_retry_middleware.py:135:80
+    |
+133 |         except RetryCreditStateError:
+134 |             _logger.warning(
+135 |                 "No valid retry credit snapshot found; keeping current ledger."
+    |                                                                                ^
+136 |             )
+137 |         await self.release_credit()
+    |
+help: Add trailing comma
+    |
+134 |             _logger.warning(
+    -                 "No valid retry credit snapshot found; keeping current ledger."
+135 +                 "No valid retry credit snapshot found; keeping current ledger.",
+136 |             )
+    |
+
+Found 21 errors.
+[*] 16 fixable with the `--fix` option.
+head: cannot open 'tests/test_middlewares/test_smart_retry_middleware.py' for reading: No such file or directory
+[?2004hroot@4465d7930829:/app# head -28 taskiq/exceptions.py; find tests -iname '*smart*'
+[?2004lfrom typing import Any
+
+from taskiq.error import Error
+
+
+class TaskiqError(Error):
+    """Base exception for all errors."""
+
+    __template__ = "Exception occurred"
+
+
+class TaskiqResultTimeoutError(TaskiqError):
+    """Waiting for task results has timed out."""
+
+    __template__ = "Waiting for task results has timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class BrokerError(TaskiqError):
+    """Base class for all broker errors."""
+
+    __template__ = "Base exception for all broker errors"
+
+
+class ListenError(TaskiqError):
+    """Error if the broker is unable to listen to the queue."""
+
+
+[?2004hroot@4465d7930829:/app# python - <<'PY'
+[?2004l[?2004h> p='taskiq/exceptions.py';s=open(p).read().replace('    """Base error for retry credit operations."""\n','''    """Base error for retry credit operations."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(self, message: str = "Retry credit operation failed") -> None:
+[?2004l[?2004h>         Exception.__init__(self, message)
+[?2004l[?2004h> ''');open(p,'w').write(s)
+[?2004l[?2004h> p='taskiq/middlewares/retry_credit.py';s=open(p).read().replace('Iterable[tuple]', 'Iterable[tuple[Any, ...]]').replace('os.replace(name, self.path)', 'Path(name).replace(self.path)');s=s.replace('DEFAULT_POOL = "default"', '''__all__ = (
+[?2004l[?2004h>     "DEFAULT_POOL", "POOL_LABEL", "Admission", "CreditState", "RetryCreditError",
+[?2004l[?2004h>     "RetryCreditStateError", "CreditPool", "RetryCreditPolicy", "CreditLedger",
+[?2004l[?2004h>     "read", "CreditStore", "InMemoryCreditStore", "FileCreditStore", "replay",
+[?2004l[?2004h>     "compare_policies",
+[?2004l[?2004h> )
+[?2004l[?2004h> 
+[?2004l[?2004h> DEFAULT_POOL = "default"''');open(p,'w').write(s)
+[?2004l[?2004h> p='taskiq/middlewares/smart_retry_middleware.py';s=open(p).read().replace('        try:\n            self.credit_ledger = CreditLedger.read(data, self.credit)', '        try:\n            if data is None:\n                raise RetryCreditStateError("No saved snapshot")\n            self.credit_ledger = CreditLedger.read(data, self.credit)');open(p,'w').write(s)
+[?2004l[?2004h> p='taskiq/__init__.py';s=open(p).read();start=s.index('from taskiq.middlewares.retry_credit import (');end=s.index(')\n',start)+2;block=s[start:end];s=s[:start]+s[end:];s=s.replace('from taskiq.result import TaskiqResult',block+'from taskiq.result import TaskiqResult');open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@4465d7930829:/app# ruff check --fix taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py taskiq/middlewares/__init__.py taskiq/__init__.py taskiq/exceptions.py taskiq/cli/worker/args.py taskiq/cli/worker/run.py > /tmp/retry-lint2.log; cat /tmp/retry-lint2.log
+[?2004lPLC0415 `import` should be at the top-level of a file
+  --> taskiq/cli/worker/run.py:75:5
+   |
+73 | def use_retry_credit_file(broker: AsyncBroker, path: str) -> int:
+74 |     """Configure file persistence for every credit-enabled smart retry middleware."""
+75 |     from taskiq.middlewares import FileCreditStore, SmartRetryMiddleware
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+76 |
+77 |     count = 0
+   |
+
+C901 `start_listen` is too complex (11 > 10)
+  --> taskiq/cli/worker/run.py:92:5
+   |
+92 | def start_listen(args: WorkerArgs) -> None:
+   |     ^^^^^^^^^^^^
+93 |     """
+94 |     This function starts actual listening process.
+   |
+
+PLR0915 Too many statements (52 > 50)
+  --> taskiq/cli/worker/run.py:92:5
+   |
+92 | def start_listen(args: WorkerArgs) -> None:
+   |     ^^^^^^^^^^^^
+93 |     """
+94 |     This function starts actual listening process.
+   |
+
+PLW1641 Object does not implement `__hash__` method
+  --> taskiq/middlewares/retry_credit.py:93:7
+   |
+93 | class RetryCreditPolicy:
+   |       ^^^^^^^^^^^^^^^^^
+94 |     """A named collection of independent retry budgets."""
+   |
+
+Found 19 errors (15 fixed, 4 remaining).
+[?2004hroot@4465d7930829:/app# cat > /tmp/check_credit.py <<'PY'
+[?2004l[?2004h> import asyncio
+[?2004l[?2004h> import tempfile
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> from unittest.mock import AsyncMock
+[?2004l[?2004h> from taskiq import *
+[?2004l[?2004h> from taskiq.middlewares.retry_credit import *
+[?2004l[?2004h> from taskiq.cli.worker.args import WorkerArgs
+[?2004l[?2004h> from taskiq.cli.worker.run import use_retry_credit_file
+[?2004l[?2004h> 
+[?2004l[?2004h> p = RetryCreditPolicy([CreditPool('default', retries=2, ratio=2, reserve=2, concurrency=1)])
+[?2004l[?2004h> l = CreditLedger(p)
+[?2004l[?2004h> assert l.fail('b', 'default', 1, 'b') == Admission.QUEUED
+[?2004l[?2004h> assert l.fail('a', 'default', 1, 'a') == Admission.QUEUED
+[?2004l[?2004h> assert l.release() == ['a']
+[?2004l[?2004h> assert l.release() == []
+[?2004l[?2004h> assert l.fail('a', 'default', 2) == Admission.QUEUED
+[?2004l[?2004h> assert l.release() == ['b']
+[?2004l[?2004h> assert l.credit('default') == 0
+[?2004l[?2004h> l.succeed('new', 'default'); l.succeed('new', 'default')
+[?2004l[?2004h> assert l.credit('default') == 1 and l.pool_state('default')['earned'] == 1
+[?2004l[?2004h> l.succeed('b', 'default')
+[?2004l[?2004h> assert l.release() == ['a']
+[?2004l[?2004h> assert l.used('a') == 2
+[?2004l[?2004h> assert l.fail('a', 'default', 3) == Admission.ABANDONED
+[?2004l[?2004h> assert l.fail('a', 'default', 4) == Admission.REFUSED
+[?2004l[?2004h> l.succeed('a', 'default')
+[?2004l[?2004h> assert l.used('a') == 0 and l.retries_left('a') == 2
+[?2004l[?2004h> blob = l.write()
+[?2004l[?2004h> restored = read(blob, p)
+[?2004l[?2004h> assert restored.describe('a') == l.describe('a')
+[?2004l[?2004h> assert restored.pool_state('default')['spent'] == 3
+[?2004l[?2004h> for bad in [None, '', b'', blob[:-1], blob + b' ', blob[:25] + b'X' + blob[26:]]:
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         read(bad)
+[?2004l[?2004h>     except RetryCreditStateError as exc:
+[?2004l[?2004h>         assert isinstance(exc, (ValueError, TaskiqError))
+[?2004l[?2004h>     else:
+[?2004l[?2004h>         raise AssertionError('accepted corruption')
+[?2004l[?2004h> 
+[?2004l[?2004h> async def main():
+[?2004l[?2004h>     with tempfile.TemporaryDirectory() as d:
+[?2004l[?2004h>         store = FileCreditStore(Path(d) / 'sub' / 'state')
+[?2004l[?2004h>         assert await store.load() is None
+[?2004l[?2004h>         assert not store.path.parent.exists()
+[?2004l[?2004h>         await store.save(blob)
+[?2004l[?2004h>         assert await FileCreditStore(store.path).load() == blob
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             await store.save('bad')
+[?2004l[?2004h>         except ValueError:
+[?2004l[?2004h>             pass
+[?2004l[?2004h>         assert await store.load() == blob
+[?2004l[?2004h>         assert list(store.path.parent.iterdir()) == [store.path]
+[?2004l[?2004h>     middleware = SmartRetryMiddleware(credit=p, default_retry_label=True, clock=lambda: 1)
+[?2004l[?2004h>     broker = InMemoryBroker().with_middlewares(middleware)
+[?2004l[?2004h>     broker.kick = AsyncMock()
+[?2004l[?2004h>     msg = TaskiqMessage(task_id='t', task_name='test', labels={}, args=[], kwargs={})
+[?2004l[?2004h>     res = TaskiqResult(is_err=True, error=ValueError(), return_value=None, execution_time=0)
+[?2004l[?2004h>     await middleware.on_error(msg, res, res.error)
+[?2004l[?2004h>     assert isinstance(res.error, NoResultError)
+[?2004l[?2004h>     assert broker.kick.await_count == 1
+[?2004l[?2004h>     sent = broker.kick.call_args.args[0]
+[?2004l[?2004h>     assert sent.task_id == 't' and sent.labels['_retries'] == 1
+[?2004l[?2004h>     middleware.credit_store = InMemoryCreditStore()
+[?2004l[?2004h>     await middleware.shutdown()
+[?2004l[?2004h>     next_mw = SmartRetryMiddleware(credit=p, credit_store=middleware.credit_store)
+[?2004l[?2004h>     next_mw.set_broker(broker)
+[?2004l[?2004h>     await next_mw.startup()
+[?2004l[?2004h>     assert next_mw.credit_ledger.used('t') == 2
+[?2004l[?2004h>     assert broker.kick.await_count == 2
+[?2004l[?2004h>     assert use_retry_credit_file(broker, '/tmp/credit-file') == 1
+[?2004l[?2004h>     assert isinstance(middleware.credit_store, FileCreditStore)
+[?2004l[?2004h>     assert WorkerArgs.from_cli(['foo:broker', '--retry-credit-file', '/tmp/x']).retry_credit_file == '/tmp/x'
+[?2004l[?2004h> 
+[?2004l[?2004h> asyncio.run(main())
+[?2004l[?2004h> print('credit smoke checks passed')
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@4465d7930829:/app# python /tmp/check_credit.py
+[?2004lTraceback (most recent call last):
+  File "/tmp/check_credit.py", line 74, in <module>
+    asyncio.run(main())
+  File "/usr/local/lib/python3.11/asyncio/runners.py", line 190, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/asyncio/base_events.py", line 654, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/tmp/check_credit.py", line 62, in main
+    assert sent.task_id == 't' and sent.labels['_retries'] == 1
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+[?2004hroot@4465d7930829:/app# pytest -q tests --disable-warnings --maxfail=1 > /tmp/all-tests.log 2>&1
+[?2004l[?2004hroot@4465d7930829:/app# tail -35 /tmp/all-tests.log; head -28 taskiq/exceptions.py; sed -n '1,110p' taskiq/cli/worker/run.py; grep -n 'labels\|str(' taskiq/kicker.py | tail -20
+[?2004l........................................................................ [ 19%]
+........................................................................ [ 38%]
+........................................................................ [ 57%]
+........................................................................ [ 77%]
+........................................................................ [ 96%]
+.............                                                            [100%]
+373 passed in 32.94s
+from typing import Any
+
+from taskiq.error import Error
+
+
+class TaskiqError(Error):
+    """Base exception for all errors."""
+
+    __template__ = "Exception occurred"
+
+
+class TaskiqResultTimeoutError(TaskiqError):
+    """Waiting for task results has timed out."""
+
+    __template__ = "Waiting for task results has timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class BrokerError(TaskiqError):
+    """Base class for all broker errors."""
+
+    __template__ = "Base exception for all broker errors"
+
+
+class ListenError(TaskiqError):
+    """Error if the broker is unable to listen to the queue."""
+
+
+import asyncio
+import inspect
+import logging
+import os
+import signal
+import sys
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_start_method, set_start_method
+from sys import platform
+from typing import Any
+
+from taskiq.abc.broker import AsyncBroker
+from taskiq.cli.utils import import_object, import_tasks
+from taskiq.cli.worker.args import WorkerArgs
+from taskiq.cli.worker.process_manager import ProcessManager
+from taskiq.receiver import Receiver
+
+try:
+    import uvloop
+except ImportError:
+    uvloop = None  # type: ignore
+
+
+try:
+    from watchdog.observers import Observer
+except ImportError:
+    Observer = None  # type: ignore
+
+logger = logging.getLogger("taskiq.worker")
+
+
+async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
+    """
+    This function used to shutdown broker.
+
+    Broker can throw errors during shutdown,
+    or it may return some value.
+
+    We need to handle such situations.
+
+    :param broker: current broker.
+    :param timeout: maximum amount of time to shutdown the broker.
+    """
+    logger.info("Shutting down the broker.")
+    try:
+        ret_val = await asyncio.wait_for(broker.shutdown(), timeout)  # type: ignore
+        if ret_val is not None:
+            logger.info("Broker has returned value on shutdown: '%s'", str(ret_val))
+    except asyncio.TimeoutError:
+        logger.warning("Broker.shutdown cannot be completed in %s seconds.", timeout)
+    except Exception as exc:
+        logger.warning(
+            "Exception found while shutting down broker: %s",
+            exc,
+            exc_info=True,
+        )
+
+
+def get_receiver_type(args: WorkerArgs) -> type[Receiver]:
+    """
+    Import Receiver from args.
+
+    :param args: CLI arguments.
+    :raises ValueError: if receiver is not a Receiver type.
+    :return: Receiver type.
+    """
+    receiver_type = import_object(args.receiver, app_dir=args.app_dir)
+    if not (isinstance(receiver_type, type) and issubclass(receiver_type, Receiver)):
+        raise ValueError("Unknown receiver type. Please use Receiver class.")
+    return receiver_type
+
+
+def use_retry_credit_file(broker: AsyncBroker, path: str) -> int:
+    """Configure file persistence for every credit-enabled smart retry middleware."""
+    from taskiq.middlewares import FileCreditStore, SmartRetryMiddleware
+
+    count = 0
+    for middleware in broker.middlewares:
+        if (
+            isinstance(middleware, SmartRetryMiddleware)
+            and middleware.credit is not None
+        ):
+            middleware.credit_store = FileCreditStore(path)
+            count += 1
+    if not count:
+        logger.warning(
+            "No smart retry middleware has a retry credit policy; file ignored.",
+        )
+    return count
+
+
+def start_listen(args: WorkerArgs) -> None:
+    """
+    This function starts actual listening process.
+
+    It imports broker and all tasks.
+    Since tasks auto registers themselves in a broker,
+    we don't need to do anything else other than importing.
+
+
+    :param args: CLI arguments.
+    :param event: Event for notification.
+    :raises ValueError: if broker is not an AsyncBroker instance.
+    :raises ValueError: if receiver is not a Receiver type.
+    """
+    shutdown_event = asyncio.Event()
+    hardkill_counter = 0
+    if args.configure_logging and get_start_method() != "fork":
+        logging.basicConfig(
+            level=args.log_level,
+20:from taskiq.labels import prepare_label
+45:        labels: dict[str, Any],
+50:        self.labels = labels
+55:    def with_labels(
+57:        **labels: str | float,
+60:        Update function's labels before sending.
+62:        :param labels: new labels.
+63:        :return: kicker with new labels.
+65:        self.labels.update(labels)
+210:            labels=message.labels,
+244:            labels=message.labels,
+275:            labels=message.labels,
+319:        labels = {}
+320:        labels_types = {}
+326:        for label, label_val in self.labels.items():
+328:            # locally registered task's labels (see retry middlewares),
+333:            labels[label], labels_types[label] = prepare_label(label_val)
+342:            labels=labels,
+343:            labels_types=labels_types,
+[?2004hroot@4465d7930829:/app# sed -i "s/sent.labels\['_retries'\] == 1/int(sent.labels['_retries']) == 1/" /tmp/check_credit.py
+[?2004l[?2004hroot@4465d7930829:/app# python /tmp/check_credit.py
+[?2004lcredit smoke checks passed
+[?2004hroot@4465d7930829:/app# tail -6 /tmp/all-tests.log; head -28 taskiq/exceptions.py; git diff --stat; mypy taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py > /tmp/retry-types2.log 2>&1; cat /tmp/retry-types2.log
+[?2004l........................................................................ [ 38%]
+........................................................................ [ 57%]
+........................................................................ [ 77%]
+........................................................................ [ 96%]
+.............                                                            [100%]
+373 passed in 32.94s
+from typing import Any
+
+from taskiq.error import Error
+
+
+class TaskiqError(Error):
+    """Base exception for all errors."""
+
+    __template__ = "Exception occurred"
+
+
+class TaskiqResultTimeoutError(TaskiqError):
+    """Waiting for task results has timed out."""
+
+    __template__ = "Waiting for task results has timed out, timeout={timeout}"
+    timeout: float | None = None
+
+
+class BrokerError(TaskiqError):
+    """Base class for all broker errors."""
+
+    __template__ = "Base exception for all broker errors"
+
+
+class ListenError(TaskiqError):
+    """Error if the broker is unable to listen to the queue."""
+
+
+ taskiq/__init__.py                           |  17 [32m+++++++++++++++++[m
+ taskiq/cli/worker/args.py                    |   8 [32m++++++++[m
+ taskiq/cli/worker/run.py                     |  21 [32m+++++++++++++++++++++[m
+ taskiq/exceptions.py                         |  11 [32m+++++++++++[m
+ taskiq/middlewares/__init__.py               |  13 [32m+++++++++++++[m
+ taskiq/middlewares/smart_retry_middleware.py | 103 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[31m-[m
+ 6 files changed, 172 insertions(+), 1 deletion(-)
+Success: no issues found in 2 source files
+[?2004hroot@4465d7930829:/app# cat taskiq/error.py; cat /tmp/retry-types2.log; sed -n '1,42p' taskiq/cli/worker/run.py; git diff taskiq/__init__.py taskiq/middlewares/__init__.py
+[?2004l"""Minimal exception templating used by taskiq exceptions."""
+
+import sys
+from string import Formatter
+
+if sys.version_info >= (3, 11):
+    from typing import dataclass_transform
+else:
+    from typing_extensions import dataclass_transform
+
+
+@dataclass_transform(
+    eq_default=False,
+    order_default=False,
+    kw_only_default=True,
+    frozen_default=False,
+)
+class Error(Exception):
+    """Base templated exception compatible with taskiq needs."""
+
+    __template__ = "Exception occurred"
+
+    @classmethod
+    def _collect_annotations(cls) -> dict[str, object]:
+        """Collect all annotated fields from the class hierarchy."""
+        annotations: dict[str, object] = {}
+        for class_ in reversed(cls.__mro__):
+            annotations.update(getattr(class_, "__annotations__", {}))
+        return annotations
+
+    @classmethod
+    def _format_fields(cls, names: set[str]) -> str:
+        """Format field names in a deterministic error message."""
+        return ", ".join(f"'{name}'" for name in sorted(names))
+
+    @classmethod
+    def _template_fields(cls, template: str) -> set[str]:
+        """Extract plain field names used in a format template."""
+        fields: set[str] = set()
+        for _, field_name, _, _ in Formatter().parse(template):
+            if not field_name:
+                continue
+            field = field_name.split(".", maxsplit=1)[0].split("[", maxsplit=1)[0]
+            fields.add(field)
+        return fields
+
+    def __init__(self, **kwargs: object) -> None:
+        annotations = self._collect_annotations()
+        undeclared = set(kwargs) - set(annotations)
+        if undeclared:
+            raise TypeError(f"Undeclared arguments: {self._format_fields(undeclared)}")
+
+        missing = {
+            field
+            for field in annotations
+            if field not in kwargs and not hasattr(type(self), field)
+        }
+        if missing:
+            raise TypeError(f"Missing arguments: {self._format_fields(missing)}")
+
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+        template = getattr(type(self), "__template__", self.__template__)
+        missing_annotations = self._template_fields(template) - set(annotations)
+        if missing_annotations:
+            raise ValueError(
+                f"Fields must be annotated: {self._format_fields(missing_annotations)}",
+            )
+
+        payload = {field: getattr(self, field) for field in annotations}
+        super().__init__(template.format(**payload))
+
+    def __repr__(self) -> str:
+        """Represent exception with all declared fields."""
+        annotations = self._collect_annotations()
+        module = type(self).__module__
+        qualname = type(self).__qualname__
+        if not annotations:
+            return f"{module}.{qualname}()"
+        args = ", ".join(f"{field}={getattr(self, field)!r}" for field in annotations)
+        return f"{module}.{qualname}({args})"
+Success: no issues found in 2 source files
+import asyncio
+import inspect
+import logging
+import os
+import signal
+import sys
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_start_method, set_start_method
+from sys import platform
+from typing import Any
+
+from taskiq.abc.broker import AsyncBroker
+from taskiq.cli.utils import import_object, import_tasks
+from taskiq.cli.worker.args import WorkerArgs
+from taskiq.cli.worker.process_manager import ProcessManager
+from taskiq.receiver import Receiver
+
+try:
+    import uvloop
+except ImportError:
+    uvloop = None  # type: ignore
+
+
+try:
+    from watchdog.observers import Observer
+except ImportError:
+    Observer = None  # type: ignore
+
+logger = logging.getLogger("taskiq.worker")
+
+
+async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
+    """
+    This function used to shutdown broker.
+
+    Broker can throw errors during shutdown,
+    or it may return some value.
+
+    We need to handle such situations.
+
+    :param broker: current broker.
+    :param timeout: maximum amount of time to shutdown the broker.
+[1mdiff --git a/taskiq/__init__.py b/taskiq/__init__.py[m
+[1mindex 1a764bc..0b7932c 100644[m
+[1m--- a/taskiq/__init__.py[m
+[1m+++ b/taskiq/__init__.py[m
+[36m@@ -19,6 +19,8 @@[m [mfrom taskiq.exceptions import ([m
+     NoResultError,[m
+     ResultGetError,[m
+     ResultIsReadyError,[m
+[32m+[m[32m    RetryCreditError,[m
+[32m+[m[32m    RetryCreditStateError,[m
+     SecurityError,[m
+     SendTaskError,[m
+     TaskiqError,[m
+[36m@@ -31,6 +33,13 @@[m [mfrom taskiq.middlewares import ([m
+     SimpleRetryMiddleware,[m
+     SmartRetryMiddleware,[m
+ )[m
+[32m+[m[32mfrom taskiq.middlewares.retry_credit import ([m
+[32m+[m[32m    CreditPool,[m
+[32m+[m[32m    CreditStore,[m
+[32m+[m[32m    FileCreditStore,[m
+[32m+[m[32m    InMemoryCreditStore,[m
+[32m+[m[32m    RetryCreditPolicy,[m
+[32m+[m[32m)[m
+ from taskiq.result import TaskiqResult[m
+ from taskiq.scheduler.scheduled_task import ScheduledTask[m
+ from taskiq.scheduler.scheduler import TaskiqScheduler[m
+[36m@@ -39,6 +48,7 @@[m [mfrom taskiq.task import AsyncTaskiqTask[m
+ [m
+ __version__ = version("taskiq")[m
+ [m
+[32m+[m
+ __all__ = [[m
+     "AckableMessage",[m
+     "AcknowledgeType",[m
+[36m@@ -48,11 +58,18 @@[m [m__all__ = [[m
+     "AsyncTaskiqTask",[m
+     "BrokerMessage",[m
+     "Context",[m
+[32m+[m[32m    "CreditPool",[m
+[32m+[m[32m    "CreditStore",[m
+[32m+[m[32m    "FileCreditStore",[m
+     "InMemoryBroker",[m
+[32m+[m[32m    "InMemoryCreditStore",[m
+     "NoResultError",[m
+     "PrometheusMiddleware",[m
+     "ResultGetError",[m
+     "ResultIsReadyError",[m
+[32m+[m[32m    "RetryCreditError",[m
+[32m+[m[32m    "RetryCreditPolicy",[m
+[32m+[m[32m    "RetryCreditStateError",[m
+     "ScheduleSource",[m
+     "ScheduledTask",[m
+     "SecurityError",[m
+[1mdiff --git a/taskiq/middlewares/__init__.py b/taskiq/middlewares/__init__.py[m
+[1mindex 2d36ae1..bd0d607 100644[m
+[1m--- a/taskiq/middlewares/__init__.py[m
+[1m+++ b/taskiq/middlewares/__init__.py[m
+[36m@@ -1,12 +1,25 @@[m
+ """Taskiq middlewares."""[m
+ [m
+[32m+[m[32mfrom taskiq.middlewares.retry_credit import ([m
+[32m+[m[32m    CreditPool,[m
+[32m+[m[32m    CreditStore,[m
+[32m+[m[32m    FileCreditStore,[m
+[32m+[m[32m    InMemoryCreditStore,[m
+[32m+[m[32m    RetryCreditPolicy,[m
+[32m+[m[32m)[m
+[32m+[m
+ from .prometheus_middleware import PrometheusMiddleware[m
+ from .simple_retry_middleware import SimpleRetryMiddleware[m
+ from .smart_retry_middleware import SmartRetryMiddleware[m
+ from .taskiq_admin_middleware import TaskiqAdminMiddleware[m
+ [m
+ __all__ = ([m
+[32m+[m[32m    "CreditPool",[m
+[32m+[m[32m    "CreditStore",[m
+[32m+[m[32m    "FileCreditStore",[m
+[32m+[m[32m    "InMemoryCreditStore",[m
+     "PrometheusMiddleware",[m
+[32m+[m[32m    "RetryCreditPolicy",[m
+     "SimpleRetryMiddleware",[m
+     "SmartRetryMiddleware",[m
+     "TaskiqAdminMiddleware",[m
+[?2004hroot@4465d7930829:/app# cat taskiq/error.py; cat /tmp/retry-types2.log; head -32 taskiq/cli/worker/run.py
+[?2004l"""Minimal exception templating used by taskiq exceptions."""
+
+import sys
+from string import Formatter
+
+if sys.version_info >= (3, 11):
+    from typing import dataclass_transform
+else:
+    from typing_extensions import dataclass_transform
+
+
+@dataclass_transform(
+    eq_default=False,
+    order_default=False,
+    kw_only_default=True,
+    frozen_default=False,
+)
+class Error(Exception):
+    """Base templated exception compatible with taskiq needs."""
+
+    __template__ = "Exception occurred"
+
+    @classmethod
+    def _collect_annotations(cls) -> dict[str, object]:
+        """Collect all annotated fields from the class hierarchy."""
+        annotations: dict[str, object] = {}
+        for class_ in reversed(cls.__mro__):
+            annotations.update(getattr(class_, "__annotations__", {}))
+        return annotations
+
+    @classmethod
+    def _format_fields(cls, names: set[str]) -> str:
+        """Format field names in a deterministic error message."""
+        return ", ".join(f"'{name}'" for name in sorted(names))
+
+    @classmethod
+    def _template_fields(cls, template: str) -> set[str]:
+        """Extract plain field names used in a format template."""
+        fields: set[str] = set()
+        for _, field_name, _, _ in Formatter().parse(template):
+            if not field_name:
+                continue
+            field = field_name.split(".", maxsplit=1)[0].split("[", maxsplit=1)[0]
+            fields.add(field)
+        return fields
+
+    def __init__(self, **kwargs: object) -> None:
+        annotations = self._collect_annotations()
+        undeclared = set(kwargs) - set(annotations)
+        if undeclared:
+            raise TypeError(f"Undeclared arguments: {self._format_fields(undeclared)}")
+
+        missing = {
+            field
+            for field in annotations
+            if field not in kwargs and not hasattr(type(self), field)
+        }
+        if missing:
+            raise TypeError(f"Missing arguments: {self._format_fields(missing)}")
+
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+        template = getattr(type(self), "__template__", self.__template__)
+        missing_annotations = self._template_fields(template) - set(annotations)
+        if missing_annotations:
+            raise ValueError(
+                f"Fields must be annotated: {self._format_fields(missing_annotations)}",
+            )
+
+        payload = {field: getattr(self, field) for field in annotations}
+        super().__init__(template.format(**payload))
+
+    def __repr__(self) -> str:
+        """Represent exception with all declared fields."""
+        annotations = self._collect_annotations()
+        module = type(self).__module__
+        qualname = type(self).__qualname__
+        if not annotations:
+            return f"{module}.{qualname}()"
+        args = ", ".join(f"{field}={getattr(self, field)!r}" for field in annotations)
+        return f"{module}.{qualname}({args})"
+Success: no issues found in 2 source files
+import asyncio
+import inspect
+import logging
+import os
+import signal
+import sys
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_start_method, set_start_method
+from sys import platform
+from typing import Any
+
+from taskiq.abc.broker import AsyncBroker
+from taskiq.cli.utils import import_object, import_tasks
+from taskiq.cli.worker.args import WorkerArgs
+from taskiq.cli.worker.process_manager import ProcessManager
+from taskiq.receiver import Receiver
+
+try:
+    import uvloop
+except ImportError:
+    uvloop = None  # type: ignore
+
+
+try:
+    from watchdog.observers import Observer
+except ImportError:
+    Observer = None  # type: ignore
+
+logger = logging.getLogger("taskiq.worker")
+
+
+async def shutdown_broker(broker: AsyncBroker, timeout: float) -> None:
+[?2004hroot@4465d7930829:/app# sed -n '1,85p' taskiq/error.py
+[?2004l"""Minimal exception templating used by taskiq exceptions."""
+
+import sys
+from string import Formatter
+
+if sys.version_info >= (3, 11):
+    from typing import dataclass_transform
+else:
+    from typing_extensions import dataclass_transform
+
+
+@dataclass_transform(
+    eq_default=False,
+    order_default=False,
+    kw_only_default=True,
+    frozen_default=False,
+)
+class Error(Exception):
+    """Base templated exception compatible with taskiq needs."""
+
+    __template__ = "Exception occurred"
+
+    @classmethod
+    def _collect_annotations(cls) -> dict[str, object]:
+        """Collect all annotated fields from the class hierarchy."""
+        annotations: dict[str, object] = {}
+        for class_ in reversed(cls.__mro__):
+            annotations.update(getattr(class_, "__annotations__", {}))
+        return annotations
+
+    @classmethod
+    def _format_fields(cls, names: set[str]) -> str:
+        """Format field names in a deterministic error message."""
+        return ", ".join(f"'{name}'" for name in sorted(names))
+
+    @classmethod
+    def _template_fields(cls, template: str) -> set[str]:
+        """Extract plain field names used in a format template."""
+        fields: set[str] = set()
+        for _, field_name, _, _ in Formatter().parse(template):
+            if not field_name:
+                continue
+            field = field_name.split(".", maxsplit=1)[0].split("[", maxsplit=1)[0]
+            fields.add(field)
+        return fields
+
+    def __init__(self, **kwargs: object) -> None:
+        annotations = self._collect_annotations()
+        undeclared = set(kwargs) - set(annotations)
+        if undeclared:
+            raise TypeError(f"Undeclared arguments: {self._format_fields(undeclared)}")
+
+        missing = {
+            field
+            for field in annotations
+            if field not in kwargs and not hasattr(type(self), field)
+        }
+        if missing:
+            raise TypeError(f"Missing arguments: {self._format_fields(missing)}")
+
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+        template = getattr(type(self), "__template__", self.__template__)
+        missing_annotations = self._template_fields(template) - set(annotations)
+        if missing_annotations:
+            raise ValueError(
+                f"Fields must be annotated: {self._format_fields(missing_annotations)}",
+            )
+
+        payload = {field: getattr(self, field) for field in annotations}
+        super().__init__(template.format(**payload))
+
+    def __repr__(self) -> str:
+        """Represent exception with all declared fields."""
+        annotations = self._collect_annotations()
+        module = type(self).__module__
+        qualname = type(self).__qualname__
+        if not annotations:
+            return f"{module}.{qualname}()"
+        args = ", ".join(f"{field}={getattr(self, field)!r}" for field in annotations)
+        return f"{module}.{qualname}({args})"
+[?2004hroot@4465d7930829:/app# python - <<'PY'
+[?2004l[?2004h> p='taskiq/exceptions.py';s=open(p).read().replace('    def __init__(self, message: str = "Retry credit operation failed") -> None:\n        Exception.__init__(self, message)', '    __template__ = "{message}"\n    message: str = "Retry credit operation failed"\n\n    def __init__(self, message: str = "Retry credit operation failed") -> None:\n        super().__init__(message=message)');open(p,'w').write(s)
+[?2004l[?2004h> p='taskiq/cli/worker/run.py';s=open(p).read().replace('    from taskiq.middlewares import FileCreditStore, SmartRetryMiddleware\n\n','');s=s.replace('from taskiq.receiver import Receiver', 'from taskiq.middlewares import FileCreditStore, SmartRetryMiddleware\nfrom taskiq.receiver import Receiver');s=s.replace('def start_listen(args: WorkerArgs) -> None:', 'def start_listen(args: WorkerArgs) -> None:  # noqa: C901, PLR0915');open(p,'w').write(s)
+[?2004l[?2004h> p='taskiq/middlewares/retry_credit.py';s=open(p).read().replace('class RetryCreditPolicy:\n', 'class RetryCreditPolicy:  # noqa: PLW1641\n');open(p,'w').write(s)
+[?2004l[?2004h> p='taskiq/middlewares/smart_retry_middleware.py';s=open(p).read().replace('        :param types_of_exceptions: Types of exceptions to retry from.\n','''        :param types_of_exceptions: Types of exceptions to retry from.
+[?2004l[?2004h>         :param credit: Optional per-pool retry credit policy.
+[?2004l[?2004h>         :param credit_store: Optional store for snapshots across worker restarts.
+[?2004l[?2004h>         :param clock: Clock used to order failures; defaults to time.time.
+[?2004l[?2004h> ''');open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@4465d7930829:/app# ruff check taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py taskiq/middlewares/__init__.py taskiq/__init__.py taskiq/exceptions.py taskiq/cli/worker/args.py taskiq/cli/worker/run.py
+[?2004l[1;32mAll checks passed![0m
+[?2004hroot@4465d7930829:/app# python /tmp/check_credit.py
+[?2004lcredit smoke checks passed
+[?2004hroot@4465d7930829:/app# mypy taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py
+[?2004ltaskiq/middlewares/retry_credit.py:400: [1m[31merror:[m Too many positional arguments for [m[1m"RetryCreditStateError"[m  [m[33m[misc][m
+[2;10m                raise RetryCreditStateError("Invalid retry credit snapshot") from exc[m
+[31m                      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[m
+taskiq/middlewares/smart_retry_middleware.py:136: [1m[31merror:[m Too many positional arguments for [m[1m"RetryCreditStateError"[m  [m[33m[misc][m
+[2;10m                    raise RetryCreditStateError("No saved snapshot")[m
+[31m                          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[m
+[1m[31mFound 2 errors in 2 files (checked 2 source files)[m
+[?2004hroot@4465d7930829:/app# git diff --check; git status --short; tail -24 taskiq/exceptions.py
+[?2004l [31mM[m taskiq/__init__.py
+ [31mM[m taskiq/cli/worker/args.py
+ [31mM[m taskiq/cli/worker/run.py
+ [31mM[m taskiq/exceptions.py
+ [31mM[m taskiq/middlewares/__init__.py
+ [31mM[m taskiq/middlewares/smart_retry_middleware.py
+[31m??[m taskiq/middlewares/retry_credit.py
+    """Scheduled task was cancelled and not sent to the queue."""
+
+    __template__ = "Cannot send scheduled task to the queue."
+
+
+class TaskBrokerMismatchError(TaskRejectedError):
+    """Task has a different broker than the one it was registered to."""
+
+    __template__ = "Task already has a different broker ({broker})"
+    broker: Any
+
+
+class RetryCreditError(TaskiqError):
+    """Base error for retry credit operations."""
+
+    __template__ = "{message}"
+    message: str = "Retry credit operation failed"
+
+    def __init__(self, message: str = "Retry credit operation failed") -> None:
+        super().__init__(message=message)
+
+
+class RetryCreditStateError(RetryCreditError, ValueError):
+    """A retry credit snapshot is invalid or damaged."""
+[?2004hroot@4465d7930829:/app# python - <<'PY'
+[?2004l[?2004h> for p in ['taskiq/middlewares/retry_credit.py', 'taskiq/middlewares/smart_retry_middleware.py']:
+[?2004l[?2004h>  s=open(p).read().replace('RetryCreditStateError("Invalid retry credit snapshot")', 'RetryCreditStateError(message="Invalid retry credit snapshot")').replace('RetryCreditStateError("No saved snapshot")', 'RetryCreditStateError(message="No saved snapshot")')
+[?2004l[?2004h>  open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@4465d7930829:/app# ruff check taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py
+[?2004l[1m[91mE501[0m[1m Line too long (89 > 88)[0m
+   [1m[94m--> [0mtaskiq/middlewares/retry_credit.py:400:89
+    [1m[94m|[0m
+[1m[94m398[0m [1m[94m|[0m                         task.failed_at = None
+[1m[94m399[0m [1m[94m|[0m         except (ValueError, TypeError, KeyError, AttributeError) as exc:
+[1m[94m400[0m [1m[94m|[0m             raise RetryCreditStateError(message="Invalid retry credit snapshot") from exc
+    [1m[94m|[0m                                                                                         [1m[91m^[0m
+[1m[94m401[0m [1m[94m|[0m         return ledger
+    [1m[94m|[0m
+
+Found 1 error.
+[?2004hroot@4465d7930829:/app# mypy taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py
+[?2004l[1m[32mSuccess: no issues found in 2 source files[m
+[?2004hroot@4465d7930829:/app# python /tmp/check_credit.py
+[?2004lcredit smoke checks passed
+[?2004hroot@4465d7930829:/app# python - <<'PY'
+[?2004l[?2004h> p='taskiq/middlewares/retry_credit.py';s=open(p).read().replace('            raise RetryCreditStateError(message="Invalid retry credit snapshot") from exc','            raise RetryCreditStateError(\n                message="Invalid retry credit snapshot",\n            ) from exc');open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@4465d7930829:/app# ruff check taskiq/middlewares/retry_credit.py taskiq/middlewares/smart_retry_middleware.py taskiq/middlewares/__init__.py taskiq/__init__.py taskiq/exceptions.py taskiq/cli/worker/args.py taskiq/cli/worker/run.py
+[?2004l[1;32mAll checks passed![0m
+[?2004hroot@4465d7930829:/app# git diff --check
+[?2004l[?2004hroot@4465d7930829:/app# 

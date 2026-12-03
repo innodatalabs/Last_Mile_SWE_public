@@ -1,0 +1,4026 @@
+[?2004hroot@d50f037cce9d:/app# cat cylc/flow/xtrigger_mgr.py
+[?2004l# THIS FILE IS PART OF THE CYLC WORKFLOW ENGINE.
+# Copyright (C) Earth Sciences New Zealand & British Crown (Met Office)
+# & Contributors.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+from contextlib import suppress
+from enum import Enum
+from inspect import signature
+import json
+import re
+from copy import deepcopy
+from time import time
+from typing import (
+    Any,
+    Dict,
+    Optional,
+    Set,
+    Tuple,
+    List,
+    TYPE_CHECKING
+)
+
+from cylc.flow import LOG
+from cylc.flow.exceptions import WorkflowConfigError, XtriggerConfigError
+import cylc.flow.flags
+from cylc.flow.hostuserutil import get_user
+from cylc.flow.subprocctx import add_kwarg_to_sig
+from cylc.flow.subprocpool import get_xtrig_func
+from cylc.flow.xtriggers.wall_clock import _wall_clock
+from cylc.flow.xtriggers.workflow_state import (
+    workflow_state,
+    _workflow_state_backcompat,
+    _upgrade_workflow_state_sig,
+)
+
+if TYPE_CHECKING:
+    from inspect import BoundArguments, Signature
+    from cylc.flow.scheduler import Scheduler
+    from cylc.flow.subprocctx import SubFuncContext
+    from cylc.flow.task_proxy import TaskProxy
+
+
+class TemplateVariables(Enum):
+    """Templates variables for string replacement in xtrigger functions.
+
+    The following string templates are available for use, if the trigger
+    function needs any of this information, in function arguments in the
+    workflow configuration.
+
+    .. code-block:: cylc
+
+       [scheduling]
+           initial cycle point = now
+           [[xtriggers]]
+               my_xtrigger = my_xtrigger_fcn('%(workflow)s', '%(point)s')
+
+    For an explanation of the substitution syntax, see
+    `String Formatting Operations in the Python documentation
+    <https://docs.python.org/3/library/stdtypes.html
+    #printf-style-string-formatting>`_.
+
+    """
+
+    CyclePoint = 'point'
+    """The cycle point of the dependent task."""
+
+    DebugMode = 'debug'
+    """True if Cylc is being run in debug mode (--debug, -vv)."""
+
+    RunDir = 'workflow_run_dir'
+    """The path to the workflow run directory."""
+
+    ShareDir = 'workflow_share_dir'
+    """The path to the workflow share directory."""
+
+    TaskID = 'id'
+    """The ID of the dependent task."""
+
+    TaskName = 'name'
+    """The name of the dependent task."""
+
+    UserName = 'user_name'
+    """The user account under which the workflow is being run."""
+
+    Workflow = 'workflow'
+    """The workflow ID."""
+
+    # BACK COMPAT: workflow_name deprecated
+    # url:
+    #     TODO
+    # from:
+    #     Cylc 8
+    # remove at:
+    #     Cylc 8.9
+    WorkflowName = 'workflow_name'
+    """The workflow ID.
+
+    .. deprecated:: 8.0.0
+
+       Use ``workflow`` instead.
+    """
+
+    # BACK COMPAT: suite_name deprecated
+    # url:
+    #     TODO
+    # from:
+    #     Cylc 8
+    # remove at:
+    #     Cylc 8.9
+    SuiteName = 'suite_name'
+    """The workflow ID.
+
+    .. deprecated:: 8.0.0
+
+       Use ``workflow`` instead.
+    """
+
+    # BACK COMPAT: suite_run_dir deprecated
+    # url:
+    #     TODO
+    # from:
+    #     Cylc 8
+    # remove at:
+    #     Cylc 8.9
+    SuiteRunDir = 'suite_run_dir'
+    """The path to the workflow run directory.
+
+    .. deprecated:: 8.0.0
+
+       Use ``workflow_run_dir`` instead.
+    """
+
+    # BACK COMPAT: suite_share_dir deprecated
+    # url:
+    #     TODO
+    # from:
+    #     Cylc 8
+    # remove at:
+    #     Cylc 8.9
+    SuiteShareDir = 'suite_share_dir'
+    """The path to the workflow share directory.
+
+    .. deprecated:: 8.0.0
+
+       Use ``workflow_share_dir`` instead.
+    """
+
+
+# Extract 'foo' from string templates '%(foo)s', avoiding '%%' escaping
+# ('%%(foo)s` is not a string template).
+RE_STR_TMPL = re.compile(r'(?<!%)%\(([\w]+)\)s')
+
+
+class XtriggerCollator:
+    """Collate and validate parsed xtriggers.
+
+    Separate from XtriggerManager to simplify validation and testing.
+
+    """
+
+    def __init__(self):
+        # Map xtrig label to function context.
+        self.functx_map: 'Dict[str, SubFuncContext]' = {}
+        # Clock labels, to avoid repeated string comparisons
+        self.wall_clock_labels: Set[str] = set()
+        # Workflow-wide default, used when not specified in xtrigger kwargs.
+        self.sequential_xtriggers_default = False
+        # Labels whose xtriggers are sequentially checked.
+        self.sequential_xtrigger_labels: Set[str] = set()
+
+    def update(self, xtriggers: 'XtriggerCollator'):
+        self.functx_map.update(xtriggers.functx_map)
+        self.wall_clock_labels.update(xtriggers.wall_clock_labels)
+        self.sequential_xtrigger_labels.update(
+            xtriggers.sequential_xtrigger_labels)
+
+    def purge_user_xtriggers(self):
+        """Purge user-defined triggers before a reload.
+
+        User-defined triggers need to be recreated from the config file.
+        Auto-defined triggers (retries) need to be kept.
+
+        """
+        nuke = []
+        for label in self.functx_map:
+            if (
+                label.startswith("_cylc_wallclock")
+                or not label.startswith("_cylc")
+            ):
+                # _cylc_wallclock xtriggers are user-defined
+                # otherwise all _cylc xtriggers are automatic.
+                nuke.append(label)
+        for label in nuke:
+            del self.functx_map[label]
+            with suppress(KeyError):
+                self.wall_clock_labels.remove(label)
+            with suppress(KeyError):
+                self.sequential_xtrigger_labels.remove(label)
+
+    def add_trig(self, label: str, fctx: 'SubFuncContext', fdir: str) -> None:
+        """Add a new xtrigger function.
+
+        Args:
+            label: xtrigger label
+            fctx: function context
+            fdir: module directory
+
+        """
+        if (
+            not label.startswith('_cylc_retry_') and
+            not label.startswith('_cylc_submit_retry_')
+        ):
+            # (the "_wall_clock" function fails "wall_clock" validation)
+            self._validate(label, fctx, fdir)
+
+        self.functx_map[label] = fctx
+
+        if fctx.func_kwargs.pop(
+            'sequential',
+            self.sequential_xtriggers_default
+        ):
+            self.sequential_xtrigger_labels.add(label)
+
+        if fctx.func_name == "wall_clock":
+            self.wall_clock_labels.add(label)
+
+    @classmethod
+    def _validate(
+        cls,
+        label: str,
+        fctx: 'SubFuncContext',
+        fdir: str,
+    ) -> None:
+        """Check xtrigger existence, string templates and function signature.
+
+        Also call a specific xtrigger argument validation function, "validate",
+        if defined in the xtrigger module.
+
+        Args:
+            label: xtrigger label
+            fctx: function context
+            fdir: function directory
+
+        Raises:
+            XtriggerConfigError:
+                * If the function module was not found.
+                * If the function was not found in the xtrigger module.
+                * If the function is not callable.
+                * If any string template in the function context
+                  arguments are not present in the expected template values.
+                * If the arguments do not match the function signature.
+
+        """
+        sig_str = fctx.get_signature()
+
+        try:
+            func = get_xtrig_func(fctx.mod_name, fctx.func_name, fdir)
+        except (ImportError, AttributeError) as exc:
+            raise XtriggerConfigError(label, sig_str, exc) from None
+        try:
+            sig = signature(func)
+        except TypeError as exc:
+            # not callable
+            raise XtriggerConfigError(label, sig_str, exc) from None
+
+        sig = cls._handle_sequential_kwarg(label, fctx, sig)
+
+        # Validate args and kwargs against the function signature
+        try:
+            bound_args = sig.bind(*fctx.func_args, **fctx.func_kwargs)
+        except TypeError as exc:
+            err = XtriggerConfigError(label, sig_str, exc)
+            if func is workflow_state:
+                bound_args = cls._try_workflow_state_backcompat(
+                    label, fctx, err
+                )
+            else:
+                raise err from None
+
+        # Specific xtrigger.validate(), if available.
+        # Note arg string templating has not been done at this point.
+        cls._try_xtrig_validate_func(
+            label, fctx, fdir, bound_args, sig_str
+        )
+
+        # Check any string templates in the function arg values (note this
+        # won't catch bad task-specific values - which are added dynamically).
+        template_vars = set()
+        for argv in fctx.func_args + list(fctx.func_kwargs.values()):
+            if not isinstance(argv, str):
+                # Not a string arg.
+                continue
+
+            # check template variables are valid
+            for match in RE_STR_TMPL.findall(argv):
+                try:
+                    template_vars.add(TemplateVariables(match))
+                except ValueError:
+                    raise XtriggerConfigError(
+                        label, sig_str,
+                        f"Illegal template in xtrigger: {match}",
+                    ) from None
+
+        # check for deprecated template variables
+        deprecated_variables = template_vars & {
+            TemplateVariables.WorkflowName,
+            TemplateVariables.SuiteName,
+            TemplateVariables.SuiteRunDir,
+            TemplateVariables.SuiteShareDir,
+        }
+        if deprecated_variables:
+            LOG.warning(
+                f'Xtrigger "{label}" uses deprecated template variables, '
+                f"which will be removed in Cylc 8.9: "
+                f"{', '.join(t.value for t in deprecated_variables)}"
+            )
+
+    @staticmethod
+    def _handle_sequential_kwarg(
+        label: str, fctx: 'SubFuncContext', sig: 'Signature'
+    ) -> 'Signature':
+        """Handle reserved 'sequential' kwarg in xtrigger functions."""
+        sequential_param = sig.parameters.get('sequential', None)
+        if sequential_param:
+            if not isinstance(sequential_param.default, bool):
+                raise XtriggerConfigError(
+                    label, fctx.func_name,
+                    (
+                        "xtrigger has a reserved argument"
+                        " 'sequential' with no boolean default"
+                    )
+                )
+            fctx.func_kwargs.setdefault('sequential', sequential_param.default)
+
+        if 'sequential' in fctx.func_kwargs:
+            # xtrig marked as sequential in function call
+            value = fctx.func_kwargs['sequential']
+            if not isinstance(value, bool):
+                raise XtriggerConfigError(
+                    label, fctx.func_name,
+                    f"invalid argument 'sequential={value}' - must be boolean"
+                )
+            if not sequential_param:
+                sig = add_kwarg_to_sig(sig, 'sequential', value)
+        return sig
+
+    @staticmethod
+    def _try_xtrig_validate_func(
+        label: str,
+        fctx: 'SubFuncContext',
+        fdir: str,
+        bound_args: 'BoundArguments',
+        signature_str: str,
+    ):
+        """Call an xtrigger's `validate()` function if it is implemented.
+
+        Raise XtriggerConfigError if validation fails.
+
+        """
+        vname = "validate"
+        if fctx.func_name == _workflow_state_backcompat.__name__:
+            vname = "_validate_backcompat"
+
+        try:
+            xtrig_validate_func = get_xtrig_func(fctx.mod_name, vname, fdir)
+        except (AttributeError, ImportError):
+            return
+        bound_args.apply_defaults()
+        try:
+            xtrig_validate_func(bound_args.arguments)
+        except Exception as exc:  # Note: catch all errors
+            if not isinstance(exc, WorkflowConfigError):
+                LOG.exception(exc)
+            raise XtriggerConfigError(label, signature_str, exc) from None
+
+    # BACK COMPAT: workflow_state_backcompat
+    # from: 8.0.0
+    # to: 8.3.0
+    # remove at: 8.9
+    @classmethod
+    def _try_workflow_state_backcompat(
+        cls,
+        label: str,
+        fctx: 'SubFuncContext',
+        err: XtriggerConfigError,
+    ) -> 'BoundArguments':
+        """Try to validate args against the old workflow_state signature.
+
+        Raise the original signature check error if this signature check fails.
+
+        Returns the bound arguments for the old signature.
+        """
+        sig = cls._handle_sequential_kwarg(
+            label, fctx, signature(_workflow_state_backcompat)
+        )
+        try:
+            bound_args = sig.bind(*fctx.func_args, **fctx.func_kwargs)
+        except TypeError:
+            # failed signature check for backcompat function
+            raise err from None  # original signature check error
+
+        old_sig_str = fctx.get_signature()
+        upg_sig_str = "workflow_state({})".format(
+            ", ".join(
+                f'{k}={v}' for k, v in
+                _upgrade_workflow_state_sig(bound_args.arguments).items()
+                if v is not None
+            )
+        )
+        LOG.warning(
+            "(8.3.0) Deprecated function signature used for "
+            "workflow_state xtrigger was automatically upgraded. "
+            "Alter your workflow to use the new syntax before Cylc 8.9:\n"
+            f"    {old_sig_str} --> {upg_sig_str}"
+        )
+        fctx.func_name = _workflow_state_backcompat.__name__
+        return bound_args
+
+
+class XtriggerManager:
+    """Manage clock triggers and xtrigger functions.
+
+    # Example:
+    [scheduling]
+        [[xtriggers]]
+            clock_0 = wall_clock()  # offset PT0H
+            clock_1 = wall_clock(offset=PT1H)
+                 # or wall_clock(PT1H)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @clock_1 & @workflow_x => foo & bar
+                @wall_clock = baz  # pre-defined zero-offset clock
+            '''
+
+    Task proxies store xtriggers labels: clock_0, workflow_x, etc. above, and
+    record whether or not their dependence on xtriggers is satisfied.
+
+    Labels are mapped to the defined function call signatures.
+
+    The interval ("name(args):INTVL") determines call frequency.
+
+    This XtriggerManager class handles all xtrigger execution logic centrally,
+    to avoid duplication when multiple tasks depend on the same xtrigger.
+
+    Uniqueness is determined by function signature (name and arguments). So
+    workflow_x above defines a different xtrigger for each cycle point. A new
+    call will not be made before the previous one has returned.
+
+    Xtrigger functions are called asynchronously in the subprocess pool,
+    except for clock triggers, called synchronously because they're quick.
+
+    If parentless tasks have xtriggers that are fundamentally sequential in
+    nature, spawning them out to the runahead limit can result in unnecessary
+    xtrigger activity and UI clutter, so clock-triggered tasks get spawned
+    sequentially (as each xtrigger completes) by default, and other xtriggers
+    can optionally be configured to spawn sequentially.
+
+    # Example:
+    [scheduling]
+        sequential xtriggers = True
+        [[xtriggers]]
+            # "sequential=False" here overrides workflow and function default.
+            clock_0 = wall_clock(sequential=False)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @workflow_x => foo & bar  # spawned on workflow_x satisfaction
+                @clock_0 => baz  # baz spawned out to RH
+            '''
+
+    Args:
+        schd: Scheduler
+        workflow_run_dir: workflow run directory
+        workflow_share_dir: workflow share directory
+
+    """
+
+    def __init__(
+        self,
+        schd: 'Scheduler',
+        workflow_run_dir: Optional[str] = None,
+        workflow_share_dir: Optional[str] = None,
+    ):
+        self.schd = schd
+        workflow = schd.workflow
+        user = schd.owner
+        # When next to call a function, by signature.
+        self.t_next_call: dict = {}
+        # Succeeded triggers and their function results, by signature.
+        self.sat_xtrig: dict = {}
+        # Signatures of active functions (waiting on callback).
+        self.active: list = []
+
+        self.workflow_run_dir = workflow_run_dir
+
+        # For function arg templating.
+        if not user:
+            user = get_user()
+        self.farg_templ: Dict[str, Any] = {
+            TemplateVariables.Workflow.value: workflow,
+            TemplateVariables.UserName.value: user,
+            TemplateVariables.RunDir.value: workflow_run_dir,
+            TemplateVariables.ShareDir.value: workflow_share_dir,
+            TemplateVariables.DebugMode.value: cylc.flow.flags.verbosity > 1,
+            # deprecated
+            TemplateVariables.WorkflowName.value: workflow,
+            TemplateVariables.SuiteName.value: workflow,
+            TemplateVariables.SuiteRunDir.value: workflow,
+            TemplateVariables.SuiteShareDir.value: workflow,
+        }
+
+        self.proc_pool = schd.proc_pool
+        self.workflow_db_mgr = schd.workflow_db_mgr
+        self.broadcast_mgr = schd.broadcast_mgr
+        self.data_store_mgr = schd.data_store_mgr
+        self.do_housekeeping = False
+        self.xtriggers = XtriggerCollator()
+
+    def add_xtriggers(self, xtriggers: 'XtriggerCollator', reload=False):
+        """Add validated xtriggers, parsed from the workflow config."""
+        if reload:
+            self.xtriggers.purge_user_xtriggers()
+        self.xtriggers.update(xtriggers)
+        self.xtriggers.sequential_xtriggers_default = (
+            xtriggers.sequential_xtriggers_default
+        )
+
+    def mutate_trig(self, label, kwargs):
+        self.xtriggers.functx_map[label].func_kwargs.update(kwargs)
+
+    def load_xtrigger_for_restart(self, row_idx: int, row: Tuple[str, str]):
+        """Load succeeded xtrigger results from workflow DB.
+
+        Note this is succeeded xtriggers, not task xtrigger prerequisites
+        (which can be manually satisfied independently of the xtrigger).
+
+        Args:
+            row_idx (int): row index (used for logging)
+            row (Tuple[str, str]): tuple with the signature and results (json)
+        Raises:
+            ValueError: if the row cannot be parsed as JSON
+        """
+        if row_idx == 0:
+            LOG.info("LOADING succeeded xtriggers")
+        sig, results = row
+        self.sat_xtrig[sig] = json.loads(results)
+        # Tell the datastore this xtrigger succeeded.
+        self.data_store_mgr.delta_xtrigger(sig, True)
+
+    def _get_xtrigs(
+        self, itask: 'TaskProxy', unsat_only: bool = False,
+        sigs_only: bool = False
+    ) -> 'List[Any]':
+        """(Internal helper method.)
+
+        Args:
+            itask: the task instance
+            unsat_only: retrieve only unsatisfied xtrigger prerequisites
+            sigs_only: append only the xtrigger function signature
+
+        Returns:
+            List[Union[str, Tuple[str, str, SubFuncContext, bool]]]: a list
+                with either signature (if sigs_only True) or with tuples of
+                label, signature, function context, and flag for satisfied.
+        """
+        res: 'List[Any]' = []
+        for label, satisfied in itask.state.xtriggers.items():
+            if unsat_only and satisfied:
+                continue
+            ctx = self.get_xtrig_ctx(itask, label)
+            sig = ctx.get_signature()
+            if sigs_only:
+                res.append(sig)
+            else:
+                res.append((label, sig, ctx, satisfied))
+        return res
+
+    def get_xtrig_ctx(
+        self,
+        itask: 'TaskProxy',
+        label: str,
+    ) -> 'SubFuncContext':
+        """Get a real function context from the template.
+
+        Args:
+            itask: task proxy
+            label: xtrigger label
+        Returns:
+            function context
+        """
+        farg_templ = {
+            TemplateVariables.CyclePoint.value: str(itask.point),
+            TemplateVariables.TaskName.value: str(itask.tdef.name),
+            TemplateVariables.TaskID.value: str(itask.identity)
+        }
+        farg_templ.update(self.farg_templ)
+        ctx = deepcopy(self.xtriggers.functx_map[label])
+
+        args = []
+        kwargs = {}
+        if label in self.xtriggers.wall_clock_labels:
+            if "trigger_time" in ctx.func_kwargs:  # noqa: SIM401 (readability)
+                # Internal (retry timer): trigger_time already set.
+                kwargs["trigger_time"] = ctx.func_kwargs["trigger_time"]
+            else:
+                # External (clock xtrigger): convert offset to trigger_time.
+                # Datetime cycling only.
+                kwargs["trigger_time"] = itask.get_clock_trigger_time(
+                    itask.point,
+                    ctx.func_kwargs.get(
+                        "offset",
+                        ctx.func_args[0] if ctx.func_args else None
+                    )
+                )
+        else:
+            # Other xtrig functions: substitute template values.
+            for val in ctx.func_args:
+                with suppress(TypeError):
+                    val = val % farg_templ
+                args.append(val)
+            for key, val in ctx.func_kwargs.items():
+                with suppress(TypeError):
+                    val = val % farg_templ
+                kwargs[key] = val
+        ctx.func_args = args
+        ctx.func_kwargs = kwargs
+
+        ctx.update_command(self.workflow_run_dir)
+        return ctx
+
+    def call_xtriggers_async(self, itask: 'TaskProxy'):
+        """Call itask's xtrigger functions via the process pool...
+
+        ...if previous call not still in-process and retry period is up.
+
+        Args:
+            itask: task proxy to check.
+        """
+        for label, sig, ctx, _ in self._get_xtrigs(itask, unsat_only=True):
+            if label in self.xtriggers.wall_clock_labels:
+                # Special case: quick synchronous clock check.
+                if sig in self.sat_xtrig:
+                    # Already satisfied, just update the task
+                    itask.state.xtriggers[label] = True
+                elif _wall_clock(*ctx.func_args, **ctx.func_kwargs):
+                    # Newly satisfied
+                    itask.state.xtriggers[label] = True
+                    self.sat_xtrig[sig] = {}
+                    self.data_store_mgr.delta_xtrigger(sig, True)
+                    self.workflow_db_mgr.put_xtriggers({sig: {}})
+                    LOG.info('xtrigger succeeded: %s = %s', label, sig)
+                    self.do_housekeeping = True
+                continue
+            # General case: potentially slow asynchronous function call.
+            if sig in self.sat_xtrig:
+                # Already satisfied, just update the task
+                LOG.info(f"[{itask}] satisfying xtrigger prerequisite: {sig}")
+                if not itask.state.xtriggers[label]:
+                    itask.state.xtriggers[label] = True
+                    res = {}
+                    for key, val in self.sat_xtrig[sig].items():
+                        res["%s_%s" % (label, key)] = val
+                    if res:
+                        xtrigger_env = [{'environment': {key: str(val)}} for
+                                        key, val in res.items()]
+                        self.broadcast_mgr.put_broadcast(
+                            [str(itask.point)],
+                            [itask.tdef.name],
+                            xtrigger_env
+                        )
+                continue
+
+            # Call the function to check the xtrigger.
+            if sig in self.active:
+                # Already waiting on this result.
+                continue
+
+            if sig not in self.t_next_call:
+                # Log at first call only.
+                LOG.info(f"Commencing xtrigger, {ctx.get_description(True)}")
+
+            now = time()
+            if sig in self.t_next_call and now < self.t_next_call[sig]:
+                # Too soon to call this one again.
+                continue
+            self.t_next_call[sig] = now + ctx.intvl
+            # Queue to the process pool, and record as active.
+            self.active.append(sig)
+            self.proc_pool.put_command(ctx, callback=self.callback)
+
+    def housekeep(self, itasks):
+        """Forget succeeded xtriggers no longer needed by any task.
+
+        Check self.do_housekeeping before calling this method.
+
+        Args:
+            itasks: list of all task proxies.
+        """
+        all_xtrig = []
+        for itask in itasks:
+            all_xtrig += self._get_xtrigs(
+                itask, sigs_only=True, unsat_only=True)
+        for sig in list(self.sat_xtrig):
+            if sig not in all_xtrig:
+                LOG.debug(f"Housekeeping xtrigger result: {sig}")
+                del self.sat_xtrig[sig]
+                with suppress(KeyError):
+                    del self.t_next_call[sig]
+        self.do_housekeeping = False
+
+    def all_task_seq_xtriggers_satisfied(self, itask: 'TaskProxy') -> bool:
+        """Check if all sequential xtriggers are satisfied for a task."""
+        return itask.is_xtrigger_sequential and all(
+            itask.state.xtriggers[label]
+            for label in itask.state.xtriggers
+            if label in self.xtriggers.sequential_xtrigger_labels
+        )
+
+    def callback(self, ctx: 'SubFuncContext'):
+        """Callback for asynchronous xtrigger functions.
+
+        Record completion status (succeeded) and function results dict.
+
+        Log a warning if the xtrigger functions errors, to distinguish
+        errors from not-succeeded.
+
+        Args:
+            ctx (SubFuncContext): function context
+        """
+        sig = ctx.get_signature()
+        self.active.remove(sig)
+
+        if ctx.ret_code != 0:
+            msg = f"ERROR in xtrigger {sig}"
+            if ctx.err:
+                msg += f"\n{ctx.err}"
+            LOG.warning(msg)
+
+        try:
+            succeeded, results = json.loads(ctx.out)
+        except (ValueError, TypeError):
+            return
+
+        LOG.debug('%s: returned %s', sig, results)
+        if not succeeded:
+            return
+
+        self.data_store_mgr.delta_xtrigger(sig, succeeded)
+        self.workflow_db_mgr.put_xtriggers({sig: results})
+        LOG.info(f"xtrigger succeeded: {ctx.get_description()}")
+        self.sat_xtrig[sig] = results
+
+        self.do_housekeeping = True
+
+    def force_satisfy(
+        self,
+        itask: 'TaskProxy',
+        xtriggers: 'Dict[str, bool]',
+        log: bool = True,
+    ) -> None:
+        """Force un/satisfy one or all xtrigger prerequisites of itask.
+
+        Ignores xtriggers not valid for itask.
+        (However, these are now weeded out by the caller).
+
+        Args:
+            itask: task proxy
+            xtriggers: xtrigger prerequisites to un/satisfy
+            log: if True outcome will be logged
+
+        """
+        # [(label, satisfied), ]
+        xtrigs = list(xtriggers.items())
+
+        if len(xtrigs) == 1 and xtrigs[0][0] == 'all':
+            xtrigs = [(x, xtrigs[0][1]) for x in itask.state.xtriggers]
+
+        for label, satisfied in xtrigs:
+            if label not in itask.state.xtriggers:
+                continue
+
+            if label not in self.xtriggers.functx_map:
+                # This xtrigger's definition was removed (e.g. by reload).
+                # Just satisfy it directly without context lookup.
+                itask.state.xtriggers[label] = satisfied
+                continue
+
+            ctx = self.get_xtrig_ctx(itask, label)
+            sig = ctx.get_signature()
+
+            # Un/satisfy the xtrigger prerequisite and log what we did.
+            # (Say "prerequisite": the xtrigger itself is not touched).
+
+            prefix = f"[{itask}] prerequisite"
+            suffix = ctx.get_description()
+            state = "satisfied" if satisfied else "unsatisfied"
+
+            if itask.state.xtriggers[label] == satisfied:
+                if log:
+                    LOG.info(f"{prefix} already {state}: {suffix}")
+                continue
+
+            itask.state.xtriggers[label] = satisfied
+
+            self.data_store_mgr.delta_task_xtrigger(
+                itask, label, sig, satisfied)
+            if log:
+                LOG.info(f"{prefix} force-{state}: {suffix}")
+
+    def force_satisfy_all(self, itask: 'TaskProxy', log: bool = True):
+        """Force satisfy all xtriggers for the provided task."""
+        self.force_satisfy(
+            itask,
+            dict.fromkeys(itask.state.xtriggers, True),
+            log=log,
+        )
+[?2004hroot@d50f037cce9d:/app# rg -n 'xtrigger|XTRIGGER' cylc/flow/{config.py,rundb.py,workflow_db_mgr.py,scheduler.py,cfgspec/workflow.py,subprocpool.py}
+[?2004lbash: rg: command not found
+[?2004hroot@d50f037cce9d:/app# grep -nE 'xtrigger|XTRIGGER' cylc/flow/{config.py,rundb.py,workflow_db_mgr.py,scheduler.py,cfgspec/workflow.py}; grep -nE 'def |callback|ret_code' cylc/flow/subprocpool.py
+[?2004lcylc/flow/config.py:156:from cylc.flow.xtrigger_mgr import XtriggerCollator
+cylc/flow/config.py:313:        self.xtrigger_collator = XtriggerCollator()
+cylc/flow/config.py:1584:                " Please convert to workflow_state xtriggers:\n * "
+cylc/flow/config.py:1855:        conditional_xtriggers = []
+cylc/flow/config.py:1872:                conditional_xtriggers.append(f'{lexpr} => {right}')
+cylc/flow/config.py:1875:        if conditional_xtriggers:
+cylc/flow/config.py:1879:                '\n * '.join(conditional_xtriggers)
+cylc/flow/config.py:1987:        xtrigs = self.cfg['scheduling']['xtriggers']
+cylc/flow/config.py:1992:                    f'Invalid xtrigger name "{label}" - {msg}'
+cylc/flow/config.py:1995:        self.xtrigger_collator.sequential_xtriggers_default = (
+cylc/flow/config.py:1996:            self.cfg['scheduling']['sequential xtriggers']
+cylc/flow/config.py:2004:                        f"xtrigger not defined: {label}"
+cylc/flow/config.py:2015:                    "Clock xtriggers require datetime cycling:"
+cylc/flow/config.py:2019:            self.xtrigger_collator.add_trig(label, xtrig, self.fdir)
+cylc/flow/config.py:2164:                        # @xtrigger node.
+cylc/flow/config.py:2428:        # Detect use of xtrigger names with '@' prefix (creates a task).
+cylc/flow/config.py:2430:            list(self.cfg['scheduling']['xtriggers']))
+cylc/flow/config.py:2433:            raise WorkflowConfigError('task and @xtrigger names clash')
+cylc/flow/config.py:2478:                # taskdefs with right only. Right is never None or @xtrigger.
+cylc/flow/config.py:2806:        """Convert old-style clock triggers to clock xtriggers.
+cylc/flow/config.py:2813:        [[xtriggers]]
+cylc/flow/config.py:2828:            # Derive an xtrigger label.
+cylc/flow/config.py:2830:            # Define the xtrigger function.
+cylc/flow/config.py:2833:            self.xtrigger_collator.add_trig(label, xtrig, self.fdir)
+cylc/flow/rundb.py:230:    TABLE_XTRIGGERS = "xtriggers"
+cylc/flow/rundb.py:331:        # The xtriggers table holds the function signature and result of
+cylc/flow/rundb.py:333:        TABLE_XTRIGGERS: [
+cylc/flow/rundb.py:896:    def select_xtriggers_for_restart(self, callback):
+cylc/flow/rundb.py:901:                {self.TABLE_XTRIGGERS}
+cylc/flow/workflow_db_mgr.py:70:from cylc.flow.scripts.set import XTRIGGER_PREREQ_PREFIX
+cylc/flow/workflow_db_mgr.py:127:    TABLE_XTRIGGERS = CylcWorkflowDAO.TABLE_XTRIGGERS
+cylc/flow/workflow_db_mgr.py:152:            self.TABLE_XTRIGGERS: []}
+cylc/flow/workflow_db_mgr.py:166:            self.TABLE_XTRIGGERS: [],
+cylc/flow/workflow_db_mgr.py:438:    def put_xtriggers(self, sat_xtrig):
+cylc/flow/workflow_db_mgr.py:439:        """Put statements to update xtriggers table."""
+cylc/flow/workflow_db_mgr.py:442:                self.db_inserts_map[self.TABLE_XTRIGGERS].append({
+cylc/flow/workflow_db_mgr.py:520:            for x_label, x_satisfied in itask.state.xtriggers.items():
+cylc/flow/workflow_db_mgr.py:524:                        "prereq_cycle": XTRIGGER_PREREQ_PREFIX,
+cylc/flow/scheduler.py:180:from cylc.flow.xtrigger_mgr import XtriggerManager
+cylc/flow/scheduler.py:251:    xtrigger_mgr: XtriggerManager
+cylc/flow/scheduler.py:411:        self.xtrigger_mgr = XtriggerManager(
+cylc/flow/scheduler.py:422:            self.xtrigger_mgr,
+cylc/flow/scheduler.py:515:            self.xtrigger_mgr,
+cylc/flow/scheduler.py:902:        self.workflow_db_mgr.pri_dao.select_xtriggers_for_restart(
+cylc/flow/scheduler.py:903:            self.xtrigger_mgr.load_xtrigger_for_restart)
+cylc/flow/scheduler.py:1039:                    # ensure parentless / sequential xtrigger tasks are not
+cylc/flow/scheduler.py:1849:        # xtriggers or ext_triggers. Check these and queue tasks if ready.
+cylc/flow/scheduler.py:1859:                itask.state.xtriggers
+cylc/flow/scheduler.py:1860:                and not itask.state.xtriggers_all_satisfied()
+cylc/flow/scheduler.py:1862:                self.xtrigger_mgr.call_xtriggers_async(itask)
+cylc/flow/scheduler.py:1874:        if self.xtrigger_mgr.do_housekeeping:
+cylc/flow/scheduler.py:1875:            self.xtrigger_mgr.housekeep(self.pool.get_tasks())
+cylc/flow/scheduler.py:2243:            # runahead, then held, queued, or xtriggered).
+cylc/flow/cfgspec/workflow.py:802:               These are now auto-upgraded to the newer wall_clock xtriggers
+cylc/flow/cfgspec/workflow.py:867:        Conf('sequential xtriggers', VDR.V_BOOLEAN, False,
+cylc/flow/cfgspec/workflow.py:869:            If ``True``, tasks that only depend on xtriggers will not spawn
+cylc/flow/cfgspec/workflow.py:870:            until the xtrigger of previous (cycle point) instance is satisfied.
+cylc/flow/cfgspec/workflow.py:874:            ``sequential`` in individual xtrigger declarations.
+cylc/flow/cfgspec/workflow.py:876:            One sequential xtrigger on a parentless task with multiple
+cylc/flow/cfgspec/workflow.py:877:            xtriggers will cause sequential spawning.
+cylc/flow/cfgspec/workflow.py:881:        with Conf('xtriggers', desc='''
+cylc/flow/cfgspec/workflow.py:885:            Conf('<xtrigger name>', VDR.V_XTRIGGER, desc='''
+cylc/flow/cfgspec/workflow.py:1909:                   Please use the :ref:`workflow_state xtrigger
+70:def _killpg(proc, signal):
+92:def get_xtrig_mod(mod_name, src_dir):
+128:def get_xtrig_func(mod_name, func_name, src_dir):
+146:def run_function(mod_name, func_name, json_args, json_kwargs, src_dir):
+185:    context object using the SubProcPool.put_command method. A callback can
+197:    only be written to the workflow log by the callback function when the
+198:    command exits (and only if the callback function has the logic to do so).
+206:    def __init__(self):
+218:    def close(self):
+226:    def get_temporary_file():
+230:    def is_not_done(self):
+234:    def _is_stopping(self):
+243:    def _proc_exit(
+248:        callback: Callable,
+249:        callback_args: list,
+251:        callback_255: Optional[Callable] = None,
+252:        callback_255_args: Optional[list] = None,
+254:        """Get ret_code, out, err of exited command, and call its callback."""
+255:        ctx.ret_code = proc.wait()
+270:            callback=callback, callback_args=callback_args,
+271:            callback_255=callback_255, callback_255_args=callback_255_args
+274:    def process(self):
+281:                callback, callback_args,
+282:                callback_255, callback_255_args
+288:                    callback=callback, callback_args=callback_args,
+290:                    callback_255=callback_255,
+291:                    callback_255_args=callback_255_args
+303:                    callback=callback,
+304:                    callback_args=callback_args,
+314:                    callback,
+315:                    callback_args,
+316:                    callback_255,
+317:                    callback_255_args,
+330:                ctx, bad_hosts, callback, callback_args,
+331:                callback_255, callback_255_args
+335:                ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+339:                    ctx, bad_hosts, callback, callback_args,
+340:                    callback_255, callback_255_args
+345:                        proc, ctx, bad_hosts, callback, callback_args,
+346:                        callback_255, callback_255_args
+349:    def put_command(
+350:        self, ctx, bad_hosts=None, callback=None, callback_args=None,
+351:        callback_255=None, callback_255_args=None
+358:            callback (callable):
+361:                    callback(ctx, *callback_args) -> None
+362:            callback_args (list):
+363:                Extra arguments to the callback function.
+368:            ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+371:                callback=callback, callback_args=callback_args,
+372:                callback_255=callback_255, callback_255_args=callback_255_args
+377:                    ctx, bad_hosts, callback, callback_args,
+378:                    callback_255, callback_255_args
+383:    def run_command(cls, ctx, callback: Optional[Callable] = None):
+391:            callback:
+392:                Optional callback function.
+408:            ctx.ret_code = proc.wait()
+410:            ctx.ret_code = proc.wait()
+412:        if callback is not None:
+413:            callback(ctx)
+416:    def set_stopping(self):
+421:    def terminate(self):
+428:            ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+439:    def _poll_proc_pipes(
+487:    def _run_command_init(
+488:        cls, ctx, bad_hosts=None, callback=None, callback_args=None,
+489:        callback_255=None, callback_255_args=None
+529:            ctx.ret_code = 1
+533:                callback=callback, callback_args=callback_args,
+534:                callback_255=callback_255, callback_255_args=callback_255_args
+542:    def _run_command_exit(
+546:        callback: Optional[Callable] = None,
+547:        callback_args: Optional[List[Any]] = None,
+548:        callback_255: Optional[Callable] = None,
+549:        callback_255_args: Optional[List[Any]] = None
+553:        If task has failed with a 255 error, run an alternative callback if
+558:            callback: Function to run on command exit.
+559:            callback_args: Arguments to provide to callback
+560:            callback_255: Function to run if command exits with a 255
+563:            callback_255_args: Arguments for the 255 callback function.
+566:        def _run_callback(callback, args_=None):
+567:            if callable(callback):
+570:                callback(ctx, *args_)
+588:        elif callback_args:
+589:            platform = callback_args[0]
+598:                for arg in callback_args:
+624:            # If callback_255 takes the same args as callback, we don't
+626:            if callable(callback_255) and callback_255_args is None:
+627:                callback_255_args = callback_args
+633:            res = _run_callback(callback_255, callback_255_args)
+635:                _run_callback(callback, callback_args)
+637:            # For every other return code run default callback.
+638:            _run_callback(callback, callback_args)
+641:    def ssh_255_fail(ctx) -> bool:
+646:            and ctx.ret_code == 255
+652:    def rsync_255_fail(ctx, platform=None) -> bool:
+669:            and ctx.ret_code not in [0, 255]
+690:            and ctx.ret_code == 255
+[?2004hroot@d50f037cce9d:/app# sed -n '180,225p' cylc/flow/xtrigger_mgr.py; sed -n '430,770p' cylc/flow/xtrigger_mgr.py
+[?2004l        # Labels whose xtriggers are sequentially checked.
+        self.sequential_xtrigger_labels: Set[str] = set()
+
+    def update(self, xtriggers: 'XtriggerCollator'):
+        self.functx_map.update(xtriggers.functx_map)
+        self.wall_clock_labels.update(xtriggers.wall_clock_labels)
+        self.sequential_xtrigger_labels.update(
+            xtriggers.sequential_xtrigger_labels)
+
+    def purge_user_xtriggers(self):
+        """Purge user-defined triggers before a reload.
+
+        User-defined triggers need to be recreated from the config file.
+        Auto-defined triggers (retries) need to be kept.
+
+        """
+        nuke = []
+        for label in self.functx_map:
+            if (
+                label.startswith("_cylc_wallclock")
+                or not label.startswith("_cylc")
+            ):
+                # _cylc_wallclock xtriggers are user-defined
+                # otherwise all _cylc xtriggers are automatic.
+                nuke.append(label)
+        for label in nuke:
+            del self.functx_map[label]
+            with suppress(KeyError):
+                self.wall_clock_labels.remove(label)
+            with suppress(KeyError):
+                self.sequential_xtrigger_labels.remove(label)
+
+    def add_trig(self, label: str, fctx: 'SubFuncContext', fdir: str) -> None:
+        """Add a new xtrigger function.
+
+        Args:
+            label: xtrigger label
+            fctx: function context
+            fdir: module directory
+
+        """
+        if (
+            not label.startswith('_cylc_retry_') and
+            not label.startswith('_cylc_submit_retry_')
+        ):
+            # (the "_wall_clock" function fails "wall_clock" validation)
+
+
+class XtriggerManager:
+    """Manage clock triggers and xtrigger functions.
+
+    # Example:
+    [scheduling]
+        [[xtriggers]]
+            clock_0 = wall_clock()  # offset PT0H
+            clock_1 = wall_clock(offset=PT1H)
+                 # or wall_clock(PT1H)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @clock_1 & @workflow_x => foo & bar
+                @wall_clock = baz  # pre-defined zero-offset clock
+            '''
+
+    Task proxies store xtriggers labels: clock_0, workflow_x, etc. above, and
+    record whether or not their dependence on xtriggers is satisfied.
+
+    Labels are mapped to the defined function call signatures.
+
+    The interval ("name(args):INTVL") determines call frequency.
+
+    This XtriggerManager class handles all xtrigger execution logic centrally,
+    to avoid duplication when multiple tasks depend on the same xtrigger.
+
+    Uniqueness is determined by function signature (name and arguments). So
+    workflow_x above defines a different xtrigger for each cycle point. A new
+    call will not be made before the previous one has returned.
+
+    Xtrigger functions are called asynchronously in the subprocess pool,
+    except for clock triggers, called synchronously because they're quick.
+
+    If parentless tasks have xtriggers that are fundamentally sequential in
+    nature, spawning them out to the runahead limit can result in unnecessary
+    xtrigger activity and UI clutter, so clock-triggered tasks get spawned
+    sequentially (as each xtrigger completes) by default, and other xtriggers
+    can optionally be configured to spawn sequentially.
+
+    # Example:
+    [scheduling]
+        sequential xtriggers = True
+        [[xtriggers]]
+            # "sequential=False" here overrides workflow and function default.
+            clock_0 = wall_clock(sequential=False)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @workflow_x => foo & bar  # spawned on workflow_x satisfaction
+                @clock_0 => baz  # baz spawned out to RH
+            '''
+
+    Args:
+        schd: Scheduler
+        workflow_run_dir: workflow run directory
+        workflow_share_dir: workflow share directory
+
+    """
+
+    def __init__(
+        self,
+        schd: 'Scheduler',
+        workflow_run_dir: Optional[str] = None,
+        workflow_share_dir: Optional[str] = None,
+    ):
+        self.schd = schd
+        workflow = schd.workflow
+        user = schd.owner
+        # When next to call a function, by signature.
+        self.t_next_call: dict = {}
+        # Succeeded triggers and their function results, by signature.
+        self.sat_xtrig: dict = {}
+        # Signatures of active functions (waiting on callback).
+        self.active: list = []
+
+        self.workflow_run_dir = workflow_run_dir
+
+        # For function arg templating.
+        if not user:
+            user = get_user()
+        self.farg_templ: Dict[str, Any] = {
+            TemplateVariables.Workflow.value: workflow,
+            TemplateVariables.UserName.value: user,
+            TemplateVariables.RunDir.value: workflow_run_dir,
+            TemplateVariables.ShareDir.value: workflow_share_dir,
+            TemplateVariables.DebugMode.value: cylc.flow.flags.verbosity > 1,
+            # deprecated
+            TemplateVariables.WorkflowName.value: workflow,
+            TemplateVariables.SuiteName.value: workflow,
+            TemplateVariables.SuiteRunDir.value: workflow,
+            TemplateVariables.SuiteShareDir.value: workflow,
+        }
+
+        self.proc_pool = schd.proc_pool
+        self.workflow_db_mgr = schd.workflow_db_mgr
+        self.broadcast_mgr = schd.broadcast_mgr
+        self.data_store_mgr = schd.data_store_mgr
+        self.do_housekeeping = False
+        self.xtriggers = XtriggerCollator()
+
+    def add_xtriggers(self, xtriggers: 'XtriggerCollator', reload=False):
+        """Add validated xtriggers, parsed from the workflow config."""
+        if reload:
+            self.xtriggers.purge_user_xtriggers()
+        self.xtriggers.update(xtriggers)
+        self.xtriggers.sequential_xtriggers_default = (
+            xtriggers.sequential_xtriggers_default
+        )
+
+    def mutate_trig(self, label, kwargs):
+        self.xtriggers.functx_map[label].func_kwargs.update(kwargs)
+
+    def load_xtrigger_for_restart(self, row_idx: int, row: Tuple[str, str]):
+        """Load succeeded xtrigger results from workflow DB.
+
+        Note this is succeeded xtriggers, not task xtrigger prerequisites
+        (which can be manually satisfied independently of the xtrigger).
+
+        Args:
+            row_idx (int): row index (used for logging)
+            row (Tuple[str, str]): tuple with the signature and results (json)
+        Raises:
+            ValueError: if the row cannot be parsed as JSON
+        """
+        if row_idx == 0:
+            LOG.info("LOADING succeeded xtriggers")
+        sig, results = row
+        self.sat_xtrig[sig] = json.loads(results)
+        # Tell the datastore this xtrigger succeeded.
+        self.data_store_mgr.delta_xtrigger(sig, True)
+
+    def _get_xtrigs(
+        self, itask: 'TaskProxy', unsat_only: bool = False,
+        sigs_only: bool = False
+    ) -> 'List[Any]':
+        """(Internal helper method.)
+
+        Args:
+            itask: the task instance
+            unsat_only: retrieve only unsatisfied xtrigger prerequisites
+            sigs_only: append only the xtrigger function signature
+
+        Returns:
+            List[Union[str, Tuple[str, str, SubFuncContext, bool]]]: a list
+                with either signature (if sigs_only True) or with tuples of
+                label, signature, function context, and flag for satisfied.
+        """
+        res: 'List[Any]' = []
+        for label, satisfied in itask.state.xtriggers.items():
+            if unsat_only and satisfied:
+                continue
+            ctx = self.get_xtrig_ctx(itask, label)
+            sig = ctx.get_signature()
+            if sigs_only:
+                res.append(sig)
+            else:
+                res.append((label, sig, ctx, satisfied))
+        return res
+
+    def get_xtrig_ctx(
+        self,
+        itask: 'TaskProxy',
+        label: str,
+    ) -> 'SubFuncContext':
+        """Get a real function context from the template.
+
+        Args:
+            itask: task proxy
+            label: xtrigger label
+        Returns:
+            function context
+        """
+        farg_templ = {
+            TemplateVariables.CyclePoint.value: str(itask.point),
+            TemplateVariables.TaskName.value: str(itask.tdef.name),
+            TemplateVariables.TaskID.value: str(itask.identity)
+        }
+        farg_templ.update(self.farg_templ)
+        ctx = deepcopy(self.xtriggers.functx_map[label])
+
+        args = []
+        kwargs = {}
+        if label in self.xtriggers.wall_clock_labels:
+            if "trigger_time" in ctx.func_kwargs:  # noqa: SIM401 (readability)
+                # Internal (retry timer): trigger_time already set.
+                kwargs["trigger_time"] = ctx.func_kwargs["trigger_time"]
+            else:
+                # External (clock xtrigger): convert offset to trigger_time.
+                # Datetime cycling only.
+                kwargs["trigger_time"] = itask.get_clock_trigger_time(
+                    itask.point,
+                    ctx.func_kwargs.get(
+                        "offset",
+                        ctx.func_args[0] if ctx.func_args else None
+                    )
+                )
+        else:
+            # Other xtrig functions: substitute template values.
+            for val in ctx.func_args:
+                with suppress(TypeError):
+                    val = val % farg_templ
+                args.append(val)
+            for key, val in ctx.func_kwargs.items():
+                with suppress(TypeError):
+                    val = val % farg_templ
+                kwargs[key] = val
+        ctx.func_args = args
+        ctx.func_kwargs = kwargs
+
+        ctx.update_command(self.workflow_run_dir)
+        return ctx
+
+    def call_xtriggers_async(self, itask: 'TaskProxy'):
+        """Call itask's xtrigger functions via the process pool...
+
+        ...if previous call not still in-process and retry period is up.
+
+        Args:
+            itask: task proxy to check.
+        """
+        for label, sig, ctx, _ in self._get_xtrigs(itask, unsat_only=True):
+            if label in self.xtriggers.wall_clock_labels:
+                # Special case: quick synchronous clock check.
+                if sig in self.sat_xtrig:
+                    # Already satisfied, just update the task
+                    itask.state.xtriggers[label] = True
+                elif _wall_clock(*ctx.func_args, **ctx.func_kwargs):
+                    # Newly satisfied
+                    itask.state.xtriggers[label] = True
+                    self.sat_xtrig[sig] = {}
+                    self.data_store_mgr.delta_xtrigger(sig, True)
+                    self.workflow_db_mgr.put_xtriggers({sig: {}})
+                    LOG.info('xtrigger succeeded: %s = %s', label, sig)
+                    self.do_housekeeping = True
+                continue
+            # General case: potentially slow asynchronous function call.
+            if sig in self.sat_xtrig:
+                # Already satisfied, just update the task
+                LOG.info(f"[{itask}] satisfying xtrigger prerequisite: {sig}")
+                if not itask.state.xtriggers[label]:
+                    itask.state.xtriggers[label] = True
+                    res = {}
+                    for key, val in self.sat_xtrig[sig].items():
+                        res["%s_%s" % (label, key)] = val
+                    if res:
+                        xtrigger_env = [{'environment': {key: str(val)}} for
+                                        key, val in res.items()]
+                        self.broadcast_mgr.put_broadcast(
+                            [str(itask.point)],
+                            [itask.tdef.name],
+                            xtrigger_env
+                        )
+                continue
+
+            # Call the function to check the xtrigger.
+            if sig in self.active:
+                # Already waiting on this result.
+                continue
+
+            if sig not in self.t_next_call:
+                # Log at first call only.
+                LOG.info(f"Commencing xtrigger, {ctx.get_description(True)}")
+
+            now = time()
+            if sig in self.t_next_call and now < self.t_next_call[sig]:
+                # Too soon to call this one again.
+                continue
+            self.t_next_call[sig] = now + ctx.intvl
+            # Queue to the process pool, and record as active.
+            self.active.append(sig)
+            self.proc_pool.put_command(ctx, callback=self.callback)
+
+    def housekeep(self, itasks):
+        """Forget succeeded xtriggers no longer needed by any task.
+
+        Check self.do_housekeeping before calling this method.
+
+        Args:
+            itasks: list of all task proxies.
+        """
+        all_xtrig = []
+        for itask in itasks:
+            all_xtrig += self._get_xtrigs(
+                itask, sigs_only=True, unsat_only=True)
+        for sig in list(self.sat_xtrig):
+            if sig not in all_xtrig:
+                LOG.debug(f"Housekeeping xtrigger result: {sig}")
+                del self.sat_xtrig[sig]
+                with suppress(KeyError):
+                    del self.t_next_call[sig]
+        self.do_housekeeping = False
+
+    def all_task_seq_xtriggers_satisfied(self, itask: 'TaskProxy') -> bool:
+        """Check if all sequential xtriggers are satisfied for a task."""
+        return itask.is_xtrigger_sequential and all(
+            itask.state.xtriggers[label]
+            for label in itask.state.xtriggers
+            if label in self.xtriggers.sequential_xtrigger_labels
+        )
+
+    def callback(self, ctx: 'SubFuncContext'):
+        """Callback for asynchronous xtrigger functions.
+
+        Record completion status (succeeded) and function results dict.
+
+        Log a warning if the xtrigger functions errors, to distinguish
+        errors from not-succeeded.
+
+        Args:
+            ctx (SubFuncContext): function context
+        """
+        sig = ctx.get_signature()
+        self.active.remove(sig)
+
+        if ctx.ret_code != 0:
+            msg = f"ERROR in xtrigger {sig}"
+            if ctx.err:
+                msg += f"\n{ctx.err}"
+            LOG.warning(msg)
+
+        try:
+            succeeded, results = json.loads(ctx.out)
+        except (ValueError, TypeError):
+            return
+
+        LOG.debug('%s: returned %s', sig, results)
+        if not succeeded:
+            return
+
+        self.data_store_mgr.delta_xtrigger(sig, succeeded)
+        self.workflow_db_mgr.put_xtriggers({sig: results})
+        LOG.info(f"xtrigger succeeded: {ctx.get_description()}")
+        self.sat_xtrig[sig] = results
+
+        self.do_housekeeping = True
+
+    def force_satisfy(
+[?2004hroot@d50f037cce9d:/app# sed -n '190,210p' cylc/flow/xtrigger_mgr.py; sed -n '420,535p' cylc/flow/xtrigger_mgr.py; sed -n '180,370p' cylc/flow/subprocpool.py
+[?2004l        """Purge user-defined triggers before a reload.
+
+        User-defined triggers need to be recreated from the config file.
+        Auto-defined triggers (retries) need to be kept.
+
+        """
+        nuke = []
+        for label in self.functx_map:
+            if (
+                label.startswith("_cylc_wallclock")
+                or not label.startswith("_cylc")
+            ):
+                # _cylc_wallclock xtriggers are user-defined
+                # otherwise all _cylc xtriggers are automatic.
+                nuke.append(label)
+        for label in nuke:
+            del self.functx_map[label]
+            with suppress(KeyError):
+                self.wall_clock_labels.remove(label)
+            with suppress(KeyError):
+                self.sequential_xtrigger_labels.remove(label)
+            )
+        )
+        LOG.warning(
+            "(8.3.0) Deprecated function signature used for "
+            "workflow_state xtrigger was automatically upgraded. "
+            "Alter your workflow to use the new syntax before Cylc 8.9:\n"
+            f"    {old_sig_str} --> {upg_sig_str}"
+        )
+        fctx.func_name = _workflow_state_backcompat.__name__
+        return bound_args
+
+
+class XtriggerManager:
+    """Manage clock triggers and xtrigger functions.
+
+    # Example:
+    [scheduling]
+        [[xtriggers]]
+            clock_0 = wall_clock()  # offset PT0H
+            clock_1 = wall_clock(offset=PT1H)
+                 # or wall_clock(PT1H)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @clock_1 & @workflow_x => foo & bar
+                @wall_clock = baz  # pre-defined zero-offset clock
+            '''
+
+    Task proxies store xtriggers labels: clock_0, workflow_x, etc. above, and
+    record whether or not their dependence on xtriggers is satisfied.
+
+    Labels are mapped to the defined function call signatures.
+
+    The interval ("name(args):INTVL") determines call frequency.
+
+    This XtriggerManager class handles all xtrigger execution logic centrally,
+    to avoid duplication when multiple tasks depend on the same xtrigger.
+
+    Uniqueness is determined by function signature (name and arguments). So
+    workflow_x above defines a different xtrigger for each cycle point. A new
+    call will not be made before the previous one has returned.
+
+    Xtrigger functions are called asynchronously in the subprocess pool,
+    except for clock triggers, called synchronously because they're quick.
+
+    If parentless tasks have xtriggers that are fundamentally sequential in
+    nature, spawning them out to the runahead limit can result in unnecessary
+    xtrigger activity and UI clutter, so clock-triggered tasks get spawned
+    sequentially (as each xtrigger completes) by default, and other xtriggers
+    can optionally be configured to spawn sequentially.
+
+    # Example:
+    [scheduling]
+        sequential xtriggers = True
+        [[xtriggers]]
+            # "sequential=False" here overrides workflow and function default.
+            clock_0 = wall_clock(sequential=False)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @workflow_x => foo & bar  # spawned on workflow_x satisfaction
+                @clock_0 => baz  # baz spawned out to RH
+            '''
+
+    Args:
+        schd: Scheduler
+        workflow_run_dir: workflow run directory
+        workflow_share_dir: workflow share directory
+
+    """
+
+    def __init__(
+        self,
+        schd: 'Scheduler',
+        workflow_run_dir: Optional[str] = None,
+        workflow_share_dir: Optional[str] = None,
+    ):
+        self.schd = schd
+        workflow = schd.workflow
+        user = schd.owner
+        # When next to call a function, by signature.
+        self.t_next_call: dict = {}
+        # Succeeded triggers and their function results, by signature.
+        self.sat_xtrig: dict = {}
+        # Signatures of active functions (waiting on callback).
+        self.active: list = []
+
+        self.workflow_run_dir = workflow_run_dir
+
+        # For function arg templating.
+        if not user:
+            user = get_user()
+        self.farg_templ: Dict[str, Any] = {
+            TemplateVariables.Workflow.value: workflow,
+            TemplateVariables.UserName.value: user,
+            TemplateVariables.RunDir.value: workflow_run_dir,
+            TemplateVariables.ShareDir.value: workflow_share_dir,
+            TemplateVariables.DebugMode.value: cylc.flow.flags.verbosity > 1,
+            # deprecated
+            TemplateVariables.WorkflowName.value: workflow,
+            TemplateVariables.SuiteName.value: workflow,
+            TemplateVariables.SuiteRunDir.value: workflow,
+            TemplateVariables.SuiteShareDir.value: workflow,
+        }
+
+        self.proc_pool = schd.proc_pool
+        self.workflow_db_mgr = schd.workflow_db_mgr
+        self.broadcast_mgr = schd.broadcast_mgr
+        self.data_store_mgr = schd.data_store_mgr
+        self.do_housekeeping = False
+        self.xtriggers = XtriggerCollator()
+
+    def add_xtriggers(self, xtriggers: 'XtriggerCollator', reload=False):
+        """Add validated xtriggers, parsed from the workflow config."""
+    the SubProcPool.run_command can be used as a standalone utility function
+    to run the command in a cylc.flow.subprocctx.SubProcContext.
+
+    A command to run under a subprocess in the pool is expected to be wrapped
+    using a cylc.flow.subprocctx.SubProcContext object. The caller will add the
+    context object using the SubProcPool.put_command method. A callback can
+    be specified to notify the caller on exit of the subprocess.
+
+    A command launched by the pool is expected to write to STDOUT and STDERR.
+    These are captured while the command runs and/or when the command exits.
+    The contents are appended to the `.out` and `.err` attributes of the
+    SubProcContext object as they are read. STDIN can also be specified for the
+    command. This is currently fed into the command using a temporary file.
+
+    Note: For a cylc command that uses
+    `cylc.flow.option_parsers.CylcOptionParser`, the default logging handler
+    writes to the STDERR via a StreamHandler. Therefore, log messages will
+    only be written to the workflow log by the callback function when the
+    command exits (and only if the callback function has the logic to do so).
+
+    """
+
+    ERR_WORKFLOW_STOPPING = 'workflow stopping, command not run'
+    JOBS_SUBMIT = 'jobs-submit'
+    RET_CODE_WORKFLOW_STOPPING = 999
+
+    def __init__(self):
+        self.size = glbl_cfg().get(['scheduler', 'process pool size'])
+        self.proc_pool_timeout = glbl_cfg().get(
+            ['scheduler', 'process pool timeout'])
+        self.closed = False  # Close queue
+        self.stopping = False  # No more job submit if True
+        # .stopping may be set by an API command in a different thread
+        self.stopping_lock = RLock()
+        self.queuings = deque()
+        self.runnings = []
+        self.pipepoller = selectors.DefaultSelector()
+
+    def close(self):
+        """Mark the pool as closed, which will prevent putting new commands,
+        but not affect existing queued or running commands.
+        """
+        self.set_stopping()
+        self.closed = True
+
+    @staticmethod
+    def get_temporary_file():
+        """Return a SpooledTemporaryFile for feeding data to command STDIN."""
+        return SpooledTemporaryFile()
+
+    def is_not_done(self):
+        """Return True if queuings or runnings not empty."""
+        return self.queuings or self.runnings
+
+    def _is_stopping(self):
+        """Return whether .stopping is True or not.
+
+        Returns:
+            bool: Whether the pool is stopping or not.
+        """
+        with self.stopping_lock:
+            return self.stopping
+
+    def _proc_exit(
+        self,
+        proc: 'Popen[bytes]',
+        err_xtra: str,
+        ctx: 'SubProcContext',
+        callback: Callable,
+        callback_args: list,
+        bad_hosts: Optional[Set[str]] = None,
+        callback_255: Optional[Callable] = None,
+        callback_255_args: Optional[list] = None,
+    ):
+        """Get ret_code, out, err of exited command, and call its callback."""
+        ctx.ret_code = proc.wait()
+        out, err = (f.decode() for f in proc.communicate())
+        if out:
+            if ctx.out is None:
+                ctx.out = ''
+            ctx.out += out
+        if err + err_xtra:
+            if ctx.err is None:
+                ctx.err = ''
+            ctx.err += err + err_xtra
+        LOG.debug(
+            ctx.dump() if isinstance(ctx, SubFuncContext) else ctx
+        )
+        self._run_command_exit(
+            ctx, bad_hosts=bad_hosts,
+            callback=callback, callback_args=callback_args,
+            callback_255=callback_255, callback_255_args=callback_255_args
+        )
+
+    def process(self):
+        """Process done child processes and submit more."""
+        # Handle child processes that are done
+        runnings = []
+        for running in self.runnings:
+            (
+                proc, ctx, bad_hosts,
+                callback, callback_args,
+                callback_255, callback_255_args
+            ) = running
+            # Command completed/exited
+            if proc.poll() is not None:
+                self._proc_exit(
+                    proc, "", ctx,
+                    callback=callback, callback_args=callback_args,
+                    bad_hosts=bad_hosts,
+                    callback_255=callback_255,
+                    callback_255_args=callback_255_args
+                )
+                continue
+            # Command timed out, kill it
+            if time() > ctx.timeout:
+                err_xtra = ""
+                if _killpg(proc, SIGKILL):
+                    err_xtra = (
+                        f"\nkilled on timeout ({self.proc_pool_timeout})"
+                    )
+                self._proc_exit(
+                    proc, err_xtra, ctx,
+                    callback=callback,
+                    callback_args=callback_args,
+                    bad_hosts=bad_hosts
+                )
+                continue
+            # Command still running, see if STDOUT/STDERR are readable or not
+            runnings.append(
+                [
+                    proc,
+                    ctx,
+                    bad_hosts,
+                    callback,
+                    callback_args,
+                    callback_255,
+                    callback_255_args,
+                ]
+            )
+            # Unblock proc's STDOUT/STDERR if necessary. Otherwise, a full
+            # STDOUT or STDERR may stop command from proceeding.
+            self._poll_proc_pipes(proc, ctx)
+
+        # Update list of running items
+        self.runnings[:] = runnings
+        # Create more child processes, if items in queue and space in pool
+        stopping = self._is_stopping()
+        while self.queuings and len(self.runnings) < self.size:
+            (
+                ctx, bad_hosts, callback, callback_args,
+                callback_255, callback_255_args
+            ) = self.queuings.popleft()
+            if stopping and ctx.cmd_key == self.JOBS_SUBMIT:
+                ctx.err = self.ERR_WORKFLOW_STOPPING
+                ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+                self._run_command_exit(ctx)
+            else:
+                proc = self._run_command_init(
+                    ctx, bad_hosts, callback, callback_args,
+                    callback_255, callback_255_args
+                )
+                if proc is not None:
+                    ctx.timeout = time() + self.proc_pool_timeout
+                    self.runnings.append([
+                        proc, ctx, bad_hosts, callback, callback_args,
+                        callback_255, callback_255_args
+                    ])
+
+    def put_command(
+        self, ctx, bad_hosts=None, callback=None, callback_args=None,
+        callback_255=None, callback_255_args=None
+    ):
+        """Queue a new shell command to execute.
+
+        Arguments:
+            ctx (cylc.flow.subprocctx.SubProcContext):
+                A context object containing the command to run and its status.
+            callback (callable):
+                Function to call back when command exits or on error.
+                Should have signature:
+                    callback(ctx, *callback_args) -> None
+            callback_args (list):
+                Extra arguments to the callback function.
+        """
+        if (self.closed or self._is_stopping() and
+                ctx.cmd_key == self.JOBS_SUBMIT):
+            ctx.err = self.ERR_WORKFLOW_STOPPING
+            ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+            self._run_command_exit(
+                ctx, bad_hosts=bad_hosts,
+[?2004hroot@d50f037cce9d:/app# sed -n '125,175p' cylc/flow/workflow_db_mgr.py; sed -n '425,455p' cylc/flow/workflow_db_mgr.py; sed -n '325,350p' cylc/flow/rundb.py; sed -n '885,915p' cylc/flow/rundb.py
+[?2004l    TABLE_TASK_TIMEOUT_TIMERS = CylcWorkflowDAO.TABLE_TASK_TIMEOUT_TIMERS
+    TABLE_TASKS_TO_HOLD = CylcWorkflowDAO.TABLE_TASKS_TO_HOLD
+    TABLE_XTRIGGERS = CylcWorkflowDAO.TABLE_XTRIGGERS
+    TABLE_ABS_OUTPUTS = CylcWorkflowDAO.TABLE_ABS_OUTPUTS
+
+    def __init__(self, pri_d=None, pub_d=None):
+        self.pri_path = None
+        if pri_d:
+            self.pri_path = os.path.join(
+                pri_d, CylcWorkflowDAO.DB_FILE_BASE_NAME)
+        self.pub_path = None
+        if pub_d:
+            self.pub_path = os.path.join(
+                pub_d, CylcWorkflowDAO.DB_FILE_BASE_NAME)
+        self.pri_dao = None
+        self.pub_dao = None
+        self.n_restart = 0
+
+        self.db_deletes_map: Dict[str, List[DbArgDict]] = {
+            self.TABLE_BROADCAST_STATES: [],
+            self.TABLE_WORKFLOW_PARAMS: [],
+            self.TABLE_TASK_POOL: [],
+            self.TABLE_TASK_ACTION_TIMERS: [],
+            self.TABLE_TASK_OUTPUTS: [],
+            self.TABLE_TASK_PREREQUISITES: [],
+            self.TABLE_TASK_TIMEOUT_TIMERS: [],
+            self.TABLE_TASKS_TO_HOLD: [],
+            self.TABLE_XTRIGGERS: []}
+        self.db_inserts_map: Dict[str, List[DbArgDict]] = {
+            self.TABLE_BROADCAST_EVENTS: [],
+            self.TABLE_BROADCAST_STATES: [],
+            self.TABLE_INHERITANCE: [],
+            self.TABLE_WORKFLOW_PARAMS: [],
+            self.TABLE_WORKFLOW_FLOWS: [],
+            self.TABLE_WORKFLOW_TEMPLATE_VARS: [],
+            self.TABLE_TASK_POOL: [],
+            self.TABLE_TASK_ACTION_TIMERS: [],
+            self.TABLE_TASK_OUTPUTS: [],
+            self.TABLE_TASK_PREREQUISITES: [],
+            self.TABLE_TASK_TIMEOUT_TIMERS: [],
+            self.TABLE_TASKS_TO_HOLD: [],
+            self.TABLE_XTRIGGERS: [],
+            self.TABLE_ABS_OUTPUTS: []}
+        self.db_updates_map: DefaultDict[
+            str, List[DbUpdateTuple]
+        ] = defaultdict(list)
+
+    def copy_pri_to_pub(self) -> None:
+        """Copy content of primary database file to public database file."""
+        self.pub_dao.close()
+        # Use temporary file to ensure that we do not end up with a
+                key1 = (id_key.handler, id_key.event)
+                self.db_inserts_map[self.TABLE_TASK_ACTION_TIMERS].append({
+                    "name": id_key.tokens['task'],
+                    "cycle": id_key.tokens['cycle'],
+                    "ctx_key": json.dumps((key1, int(id_key.tokens['job']),)),
+                    "ctx": self._namedtuple2json(timer.ctx),
+                    "delays": json.dumps(timer.delays),
+                    "num": timer.num,
+                    "delay": timer.delay,
+                    "timeout": timer.timeout
+                })
+            task_events_mgr.event_timers_updated = False
+
+    def put_xtriggers(self, sat_xtrig):
+        """Put statements to update xtriggers table."""
+        for sig, res in sat_xtrig.items():
+            if not sig.startswith('wall_clock('):
+                self.db_inserts_map[self.TABLE_XTRIGGERS].append({
+                    "signature": sig,
+                    "results": json.dumps(res)})
+
+    def put_update_task_state(self, itask: 'TaskProxy') -> None:
+        """Update task_states table for current state of itask.
+
+        NOTE the task_states table is normally updated along with the task pool
+        table. This method is only needed as a final update for finished tasks,
+        when they get removed from the task_pool.
+        """
+        set_args = {
+            "time_updated": itask.state.time_updated,
+            "status": itask.state.status,
+            ["flow_nums", {"is_primary_key": True}],
+            ["prereq_name", {"is_primary_key": True}],
+            ["prereq_cycle", {"is_primary_key": True}],
+            ["prereq_output", {"is_primary_key": True}],
+            ["satisfied"],
+        ],
+        # The xtriggers table holds the function signature and result of
+        # already-satisfied (the scheduler no longer needs to call them).
+        TABLE_XTRIGGERS: [
+            ["signature", {"is_primary_key": True}],
+            ["results"],
+        ],
+        TABLE_TASK_STATES: [
+            ["name", {"is_primary_key": True}],
+            ["cycle", {"is_primary_key": True}],
+            ["flow_nums", {"is_primary_key": True}],
+            ["time_created"],
+            ["time_updated"],
+            ["submit_num", {"datatype": "INTEGER"}],
+            ["status"],
+            ["flow_wait", {"datatype": "INTEGER"}],
+            ["is_manual_submit", {"datatype": "INTEGER"}],
+        ],
+        TABLE_TASK_TIMEOUT_TIMERS: [
+            ["cycle", {"is_primary_key": True}],
+            ["name", {"is_primary_key": True}],
+               flow_nums,outputs
+            FROM
+               {self.TABLE_TASK_OUTPUTS}
+            WHERE
+                name==? AND cycle==?
+        '''  # nosec B608 (table name is code constant)
+        for flow_nums, outputs in self.connect().execute(
+            stmt, (name, point,)
+        ):
+            yield (outputs, deserialise_set(flow_nums))
+
+    def select_xtriggers_for_restart(self, callback):
+        stmt = rf'''
+            SELECT
+                signature, results
+            FROM
+                {self.TABLE_XTRIGGERS}
+        '''  # nosec B608 (table name is code constant)
+        for row_idx, row in enumerate(self.connect().execute(stmt, [])):
+            callback(row_idx, list(row))
+
+    def select_abs_outputs_for_restart(self, callback):
+        stmt = rf'''
+            SELECT
+                cycle, name, output
+            FROM
+                {self.TABLE_ABS_OUTPUTS}
+        '''  # nosec B608 (table name is code constant)
+        for row_idx, row in enumerate(self.connect().execute(stmt, [])):
+            callback(row_idx, list(row))
+
+[?2004hroot@d50f037cce9d:/app# sed -n '850,890p' cylc/flow/cfgspec/workflow.py; sed -n '1965,2005p' cylc/flow/config.py; sed -n '875,915p' cylc/flow/scheduler.py; grep -nE 'put_command|callback|ret_code' cylc/flow/subprocpool.py
+[?2004l                ``bar(-PT5M)`` - expire task ``bar`` if the current wall clock
+                time has reached 5 minutes *before* the task's cycle point.
+            ''')
+            Conf('sequential', VDR.V_STRING_LIST, desc='''
+                A list of tasks which automatically depend on their own
+                previous-cycle instance.
+
+                .. tip::
+
+                   Recommend best practice is now to use explicit inter-cycle
+                   triggers rather than sequential tasks.
+
+                .. seealso::
+
+                    :ref:`SequentialTasks`.
+            ''')
+
+        Conf('sequential xtriggers', VDR.V_BOOLEAN, False,
+             desc='''
+            If ``True``, tasks that only depend on xtriggers will not spawn
+            until the xtrigger of previous (cycle point) instance is satisfied.
+            Otherwise, they will all spawn at once out to the runahead limit.
+
+            This setting can be overridden by the reserved keyword argument
+            ``sequential`` in individual xtrigger declarations.
+
+            One sequential xtrigger on a parentless task with multiple
+            xtriggers will cause sequential spawning.
+
+            .. versionadded:: 8.3.0
+        ''')
+        with Conf('xtriggers', desc='''
+            This section is for *External Trigger* function declarations -
+            see :ref:`Section External Triggers`.
+        '''):
+            Conf('<xtrigger name>', VDR.V_XTRIGGER, desc='''
+                Any user-defined event trigger function declarations and
+                corresponding labels for use in the graph.
+
+                See :ref:`Section External Triggers` for details.
+
+
+            # (name is left name)
+            self.taskdefs[name].add_graph_child(task_trigger, right, seq)
+            # graph_parents not currently used but might be needed soon:
+            self.taskdefs[right].add_graph_parent(task_trigger, name, seq)
+
+        # Walk down "expr_list" depth first, and replace any items matching a
+        # key in "triggers" ("left" values) with the trigger.
+        stack = [expr_list]
+        while stack:
+            item_list = stack.pop()
+            for i, item in enumerate(item_list):
+                if isinstance(item, list):
+                    stack.append(item)
+                elif item in triggers:
+                    item_list[i] = triggers[item]
+
+        if triggers:
+            dependency = Dependency(expr_list, set(triggers.values()), suicide)
+            self.taskdefs[right].add_dependency(dependency, seq)
+
+        validator = XtriggerNameValidator.validate
+        xtrigs = self.cfg['scheduling']['xtriggers']
+        for label in xtrigs:
+            valid, msg = validator(label)
+            if not valid:
+                raise WorkflowConfigError(
+                    f'Invalid xtrigger name "{label}" - {msg}'
+                )
+
+        self.xtrigger_collator.sequential_xtriggers_default = (
+            self.cfg['scheduling']['sequential xtriggers']
+        )
+        for label in xtrig_labels:
+            try:
+                xtrig = xtrigs[label]
+            except KeyError:
+                if label != 'wall_clock':
+                    raise WorkflowConfigError(
+                        f"xtrigger not defined: {label}"
+                    ) from None
+
+        (Later on, tasks with parents will be spawned on demand, and tasks with
+        no parents will be auto-spawned when their previous instances are
+        released from runhead.)
+
+        """
+        start_type = (
+            "Warm" if self.config.start_point > self.config.initial_point
+            else "Cold"
+        )
+        LOG.info(f"{start_type} start from {self.config.start_point}")
+        self.pool.load_from_point()
+
+    async def _load_pool_from_db(self):
+        """Load task pool from DB, for a restart."""
+        self.workflow_db_mgr.pri_dao.select_broadcast_states(
+            self.broadcast_mgr.load_db_broadcast_states)
+        self.broadcast_mgr.post_load_db_coerce()
+        self.workflow_db_mgr.pri_dao.select_task_job_run_times(
+            self._load_task_run_times)
+        await self.load_db_task_pool_for_restart(
+            self.workflow_db_mgr.pri_dao.select_task_pool_for_restart()
+        )
+        self.workflow_db_mgr.pri_dao.select_jobs_for_restart(
+            self.data_store_mgr.insert_db_job)
+        self.workflow_db_mgr.pri_dao.select_task_action_timers(
+            self.pool.load_db_task_action_timers)
+        self.workflow_db_mgr.pri_dao.select_xtriggers_for_restart(
+            self.xtrigger_mgr.load_xtrigger_for_restart)
+        self.workflow_db_mgr.pri_dao.select_abs_outputs_for_restart(
+            self.pool.load_abs_outputs_for_restart)
+
+        self.pool.load_db_tasks_to_hold()
+        self.pool.update_flow_mgr()
+
+    async def load_db_task_pool_for_restart(self, tasks):
+        """Load tasks from DB task pool/states/jobs tables.
+
+        Output completion status is loaded from the DB, and tasks recorded
+        as submitted or running are polled to confirm their true status.
+        Tasks are added to queues again on release from runahead pool.
+185:    context object using the SubProcPool.put_command method. A callback can
+197:    only be written to the workflow log by the callback function when the
+198:    command exits (and only if the callback function has the logic to do so).
+248:        callback: Callable,
+249:        callback_args: list,
+251:        callback_255: Optional[Callable] = None,
+252:        callback_255_args: Optional[list] = None,
+254:        """Get ret_code, out, err of exited command, and call its callback."""
+255:        ctx.ret_code = proc.wait()
+270:            callback=callback, callback_args=callback_args,
+271:            callback_255=callback_255, callback_255_args=callback_255_args
+281:                callback, callback_args,
+282:                callback_255, callback_255_args
+288:                    callback=callback, callback_args=callback_args,
+290:                    callback_255=callback_255,
+291:                    callback_255_args=callback_255_args
+303:                    callback=callback,
+304:                    callback_args=callback_args,
+314:                    callback,
+315:                    callback_args,
+316:                    callback_255,
+317:                    callback_255_args,
+330:                ctx, bad_hosts, callback, callback_args,
+331:                callback_255, callback_255_args
+335:                ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+339:                    ctx, bad_hosts, callback, callback_args,
+340:                    callback_255, callback_255_args
+345:                        proc, ctx, bad_hosts, callback, callback_args,
+346:                        callback_255, callback_255_args
+349:    def put_command(
+350:        self, ctx, bad_hosts=None, callback=None, callback_args=None,
+351:        callback_255=None, callback_255_args=None
+358:            callback (callable):
+361:                    callback(ctx, *callback_args) -> None
+362:            callback_args (list):
+363:                Extra arguments to the callback function.
+368:            ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+371:                callback=callback, callback_args=callback_args,
+372:                callback_255=callback_255, callback_255_args=callback_255_args
+377:                    ctx, bad_hosts, callback, callback_args,
+378:                    callback_255, callback_255_args
+383:    def run_command(cls, ctx, callback: Optional[Callable] = None):
+391:            callback:
+392:                Optional callback function.
+408:            ctx.ret_code = proc.wait()
+410:            ctx.ret_code = proc.wait()
+412:        if callback is not None:
+413:            callback(ctx)
+428:            ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+488:        cls, ctx, bad_hosts=None, callback=None, callback_args=None,
+489:        callback_255=None, callback_255_args=None
+529:            ctx.ret_code = 1
+533:                callback=callback, callback_args=callback_args,
+534:                callback_255=callback_255, callback_255_args=callback_255_args
+546:        callback: Optional[Callable] = None,
+547:        callback_args: Optional[List[Any]] = None,
+548:        callback_255: Optional[Callable] = None,
+549:        callback_255_args: Optional[List[Any]] = None
+553:        If task has failed with a 255 error, run an alternative callback if
+558:            callback: Function to run on command exit.
+559:            callback_args: Arguments to provide to callback
+560:            callback_255: Function to run if command exits with a 255
+563:            callback_255_args: Arguments for the 255 callback function.
+566:        def _run_callback(callback, args_=None):
+567:            if callable(callback):
+570:                callback(ctx, *args_)
+588:        elif callback_args:
+589:            platform = callback_args[0]
+598:                for arg in callback_args:
+624:            # If callback_255 takes the same args as callback, we don't
+626:            if callable(callback_255) and callback_255_args is None:
+627:                callback_255_args = callback_args
+633:            res = _run_callback(callback_255, callback_255_args)
+635:                _run_callback(callback, callback_args)
+637:            # For every other return code run default callback.
+638:            _run_callback(callback, callback_args)
+646:            and ctx.ret_code == 255
+669:            and ctx.ret_code not in [0, 255]
+690:            and ctx.ret_code == 255
+[?2004hroot@d50f037cce9d:/app# sed -n '190,205p' cylc/flow/xtrigger_mgr.py; sed -n '425,525p' cylc/flow/xtrigger_mgr.py; sed -n '290,345p' cylc/flow/subprocpool.py
+[?2004l        """Purge user-defined triggers before a reload.
+
+        User-defined triggers need to be recreated from the config file.
+        Auto-defined triggers (retries) need to be kept.
+
+        """
+        nuke = []
+        for label in self.functx_map:
+            if (
+                label.startswith("_cylc_wallclock")
+                or not label.startswith("_cylc")
+            ):
+                # _cylc_wallclock xtriggers are user-defined
+                # otherwise all _cylc xtriggers are automatic.
+                nuke.append(label)
+        for label in nuke:
+            "Alter your workflow to use the new syntax before Cylc 8.9:\n"
+            f"    {old_sig_str} --> {upg_sig_str}"
+        )
+        fctx.func_name = _workflow_state_backcompat.__name__
+        return bound_args
+
+
+class XtriggerManager:
+    """Manage clock triggers and xtrigger functions.
+
+    # Example:
+    [scheduling]
+        [[xtriggers]]
+            clock_0 = wall_clock()  # offset PT0H
+            clock_1 = wall_clock(offset=PT1H)
+                 # or wall_clock(PT1H)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @clock_1 & @workflow_x => foo & bar
+                @wall_clock = baz  # pre-defined zero-offset clock
+            '''
+
+    Task proxies store xtriggers labels: clock_0, workflow_x, etc. above, and
+    record whether or not their dependence on xtriggers is satisfied.
+
+    Labels are mapped to the defined function call signatures.
+
+    The interval ("name(args):INTVL") determines call frequency.
+
+    This XtriggerManager class handles all xtrigger execution logic centrally,
+    to avoid duplication when multiple tasks depend on the same xtrigger.
+
+    Uniqueness is determined by function signature (name and arguments). So
+    workflow_x above defines a different xtrigger for each cycle point. A new
+    call will not be made before the previous one has returned.
+
+    Xtrigger functions are called asynchronously in the subprocess pool,
+    except for clock triggers, called synchronously because they're quick.
+
+    If parentless tasks have xtriggers that are fundamentally sequential in
+    nature, spawning them out to the runahead limit can result in unnecessary
+    xtrigger activity and UI clutter, so clock-triggered tasks get spawned
+    sequentially (as each xtrigger completes) by default, and other xtriggers
+    can optionally be configured to spawn sequentially.
+
+    # Example:
+    [scheduling]
+        sequential xtriggers = True
+        [[xtriggers]]
+            # "sequential=False" here overrides workflow and function default.
+            clock_0 = wall_clock(sequential=False)
+            workflow_x = workflow_state(
+                workflow_task_id=other, point=%(task_cycle_point)s):PT30S
+        [[graph]]
+            PT1H = '''
+                @workflow_x => foo & bar  # spawned on workflow_x satisfaction
+                @clock_0 => baz  # baz spawned out to RH
+            '''
+
+    Args:
+        schd: Scheduler
+        workflow_run_dir: workflow run directory
+        workflow_share_dir: workflow share directory
+
+    """
+
+    def __init__(
+        self,
+        schd: 'Scheduler',
+        workflow_run_dir: Optional[str] = None,
+        workflow_share_dir: Optional[str] = None,
+    ):
+        self.schd = schd
+        workflow = schd.workflow
+        user = schd.owner
+        # When next to call a function, by signature.
+        self.t_next_call: dict = {}
+        # Succeeded triggers and their function results, by signature.
+        self.sat_xtrig: dict = {}
+        # Signatures of active functions (waiting on callback).
+        self.active: list = []
+
+        self.workflow_run_dir = workflow_run_dir
+
+        # For function arg templating.
+        if not user:
+            user = get_user()
+        self.farg_templ: Dict[str, Any] = {
+            TemplateVariables.Workflow.value: workflow,
+            TemplateVariables.UserName.value: user,
+            TemplateVariables.RunDir.value: workflow_run_dir,
+            TemplateVariables.ShareDir.value: workflow_share_dir,
+            TemplateVariables.DebugMode.value: cylc.flow.flags.verbosity > 1,
+            # deprecated
+            TemplateVariables.WorkflowName.value: workflow,
+            TemplateVariables.SuiteName.value: workflow,
+            TemplateVariables.SuiteRunDir.value: workflow,
+            TemplateVariables.SuiteShareDir.value: workflow,
+        }
+                    callback_255=callback_255,
+                    callback_255_args=callback_255_args
+                )
+                continue
+            # Command timed out, kill it
+            if time() > ctx.timeout:
+                err_xtra = ""
+                if _killpg(proc, SIGKILL):
+                    err_xtra = (
+                        f"\nkilled on timeout ({self.proc_pool_timeout})"
+                    )
+                self._proc_exit(
+                    proc, err_xtra, ctx,
+                    callback=callback,
+                    callback_args=callback_args,
+                    bad_hosts=bad_hosts
+                )
+                continue
+            # Command still running, see if STDOUT/STDERR are readable or not
+            runnings.append(
+                [
+                    proc,
+                    ctx,
+                    bad_hosts,
+                    callback,
+                    callback_args,
+                    callback_255,
+                    callback_255_args,
+                ]
+            )
+            # Unblock proc's STDOUT/STDERR if necessary. Otherwise, a full
+            # STDOUT or STDERR may stop command from proceeding.
+            self._poll_proc_pipes(proc, ctx)
+
+        # Update list of running items
+        self.runnings[:] = runnings
+        # Create more child processes, if items in queue and space in pool
+        stopping = self._is_stopping()
+        while self.queuings and len(self.runnings) < self.size:
+            (
+                ctx, bad_hosts, callback, callback_args,
+                callback_255, callback_255_args
+            ) = self.queuings.popleft()
+            if stopping and ctx.cmd_key == self.JOBS_SUBMIT:
+                ctx.err = self.ERR_WORKFLOW_STOPPING
+                ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+                self._run_command_exit(ctx)
+            else:
+                proc = self._run_command_init(
+                    ctx, bad_hosts, callback, callback_args,
+                    callback_255, callback_255_args
+                )
+                if proc is not None:
+                    ctx.timeout = time() + self.proc_pool_timeout
+                    self.runnings.append([
+                        proc, ctx, bad_hosts, callback, callback_args,
+[?2004hroot@d50f037cce9d:/app# sed -n '208,225p' cylc/flow/xtrigger_mgr.py; sed -n '525,582p' cylc/flow/xtrigger_mgr.py; sed -n '195,255p' cylc/flow/subprocpool.py; sed -n '125,170p' cylc/flow/workflow_db_mgr.py; sed -n '438,453p' cylc/flow/workflow_db_mgr.py
+[?2004l                self.wall_clock_labels.remove(label)
+            with suppress(KeyError):
+                self.sequential_xtrigger_labels.remove(label)
+
+    def add_trig(self, label: str, fctx: 'SubFuncContext', fdir: str) -> None:
+        """Add a new xtrigger function.
+
+        Args:
+            label: xtrigger label
+            fctx: function context
+            fdir: module directory
+
+        """
+        if (
+            not label.startswith('_cylc_retry_') and
+            not label.startswith('_cylc_submit_retry_')
+        ):
+            # (the "_wall_clock" function fails "wall_clock" validation)
+        }
+
+        self.proc_pool = schd.proc_pool
+        self.workflow_db_mgr = schd.workflow_db_mgr
+        self.broadcast_mgr = schd.broadcast_mgr
+        self.data_store_mgr = schd.data_store_mgr
+        self.do_housekeeping = False
+        self.xtriggers = XtriggerCollator()
+
+    def add_xtriggers(self, xtriggers: 'XtriggerCollator', reload=False):
+        """Add validated xtriggers, parsed from the workflow config."""
+        if reload:
+            self.xtriggers.purge_user_xtriggers()
+        self.xtriggers.update(xtriggers)
+        self.xtriggers.sequential_xtriggers_default = (
+            xtriggers.sequential_xtriggers_default
+        )
+
+    def mutate_trig(self, label, kwargs):
+        self.xtriggers.functx_map[label].func_kwargs.update(kwargs)
+
+    def load_xtrigger_for_restart(self, row_idx: int, row: Tuple[str, str]):
+        """Load succeeded xtrigger results from workflow DB.
+
+        Note this is succeeded xtriggers, not task xtrigger prerequisites
+        (which can be manually satisfied independently of the xtrigger).
+
+        Args:
+            row_idx (int): row index (used for logging)
+            row (Tuple[str, str]): tuple with the signature and results (json)
+        Raises:
+            ValueError: if the row cannot be parsed as JSON
+        """
+        if row_idx == 0:
+            LOG.info("LOADING succeeded xtriggers")
+        sig, results = row
+        self.sat_xtrig[sig] = json.loads(results)
+        # Tell the datastore this xtrigger succeeded.
+        self.data_store_mgr.delta_xtrigger(sig, True)
+
+    def _get_xtrigs(
+        self, itask: 'TaskProxy', unsat_only: bool = False,
+        sigs_only: bool = False
+    ) -> 'List[Any]':
+        """(Internal helper method.)
+
+        Args:
+            itask: the task instance
+            unsat_only: retrieve only unsatisfied xtrigger prerequisites
+            sigs_only: append only the xtrigger function signature
+
+        Returns:
+            List[Union[str, Tuple[str, str, SubFuncContext, bool]]]: a list
+                with either signature (if sigs_only True) or with tuples of
+                label, signature, function context, and flag for satisfied.
+        """
+        res: 'List[Any]' = []
+        for label, satisfied in itask.state.xtriggers.items():
+    `cylc.flow.option_parsers.CylcOptionParser`, the default logging handler
+    writes to the STDERR via a StreamHandler. Therefore, log messages will
+    only be written to the workflow log by the callback function when the
+    command exits (and only if the callback function has the logic to do so).
+
+    """
+
+    ERR_WORKFLOW_STOPPING = 'workflow stopping, command not run'
+    JOBS_SUBMIT = 'jobs-submit'
+    RET_CODE_WORKFLOW_STOPPING = 999
+
+    def __init__(self):
+        self.size = glbl_cfg().get(['scheduler', 'process pool size'])
+        self.proc_pool_timeout = glbl_cfg().get(
+            ['scheduler', 'process pool timeout'])
+        self.closed = False  # Close queue
+        self.stopping = False  # No more job submit if True
+        # .stopping may be set by an API command in a different thread
+        self.stopping_lock = RLock()
+        self.queuings = deque()
+        self.runnings = []
+        self.pipepoller = selectors.DefaultSelector()
+
+    def close(self):
+        """Mark the pool as closed, which will prevent putting new commands,
+        but not affect existing queued or running commands.
+        """
+        self.set_stopping()
+        self.closed = True
+
+    @staticmethod
+    def get_temporary_file():
+        """Return a SpooledTemporaryFile for feeding data to command STDIN."""
+        return SpooledTemporaryFile()
+
+    def is_not_done(self):
+        """Return True if queuings or runnings not empty."""
+        return self.queuings or self.runnings
+
+    def _is_stopping(self):
+        """Return whether .stopping is True or not.
+
+        Returns:
+            bool: Whether the pool is stopping or not.
+        """
+        with self.stopping_lock:
+            return self.stopping
+
+    def _proc_exit(
+        self,
+        proc: 'Popen[bytes]',
+        err_xtra: str,
+        ctx: 'SubProcContext',
+        callback: Callable,
+        callback_args: list,
+        bad_hosts: Optional[Set[str]] = None,
+        callback_255: Optional[Callable] = None,
+        callback_255_args: Optional[list] = None,
+    ):
+        """Get ret_code, out, err of exited command, and call its callback."""
+        ctx.ret_code = proc.wait()
+    TABLE_TASK_TIMEOUT_TIMERS = CylcWorkflowDAO.TABLE_TASK_TIMEOUT_TIMERS
+    TABLE_TASKS_TO_HOLD = CylcWorkflowDAO.TABLE_TASKS_TO_HOLD
+    TABLE_XTRIGGERS = CylcWorkflowDAO.TABLE_XTRIGGERS
+    TABLE_ABS_OUTPUTS = CylcWorkflowDAO.TABLE_ABS_OUTPUTS
+
+    def __init__(self, pri_d=None, pub_d=None):
+        self.pri_path = None
+        if pri_d:
+            self.pri_path = os.path.join(
+                pri_d, CylcWorkflowDAO.DB_FILE_BASE_NAME)
+        self.pub_path = None
+        if pub_d:
+            self.pub_path = os.path.join(
+                pub_d, CylcWorkflowDAO.DB_FILE_BASE_NAME)
+        self.pri_dao = None
+        self.pub_dao = None
+        self.n_restart = 0
+
+        self.db_deletes_map: Dict[str, List[DbArgDict]] = {
+            self.TABLE_BROADCAST_STATES: [],
+            self.TABLE_WORKFLOW_PARAMS: [],
+            self.TABLE_TASK_POOL: [],
+            self.TABLE_TASK_ACTION_TIMERS: [],
+            self.TABLE_TASK_OUTPUTS: [],
+            self.TABLE_TASK_PREREQUISITES: [],
+            self.TABLE_TASK_TIMEOUT_TIMERS: [],
+            self.TABLE_TASKS_TO_HOLD: [],
+            self.TABLE_XTRIGGERS: []}
+        self.db_inserts_map: Dict[str, List[DbArgDict]] = {
+            self.TABLE_BROADCAST_EVENTS: [],
+            self.TABLE_BROADCAST_STATES: [],
+            self.TABLE_INHERITANCE: [],
+            self.TABLE_WORKFLOW_PARAMS: [],
+            self.TABLE_WORKFLOW_FLOWS: [],
+            self.TABLE_WORKFLOW_TEMPLATE_VARS: [],
+            self.TABLE_TASK_POOL: [],
+            self.TABLE_TASK_ACTION_TIMERS: [],
+            self.TABLE_TASK_OUTPUTS: [],
+            self.TABLE_TASK_PREREQUISITES: [],
+            self.TABLE_TASK_TIMEOUT_TIMERS: [],
+            self.TABLE_TASKS_TO_HOLD: [],
+            self.TABLE_XTRIGGERS: [],
+            self.TABLE_ABS_OUTPUTS: []}
+        self.db_updates_map: DefaultDict[
+            str, List[DbUpdateTuple]
+        ] = defaultdict(list)
+    def put_xtriggers(self, sat_xtrig):
+        """Put statements to update xtriggers table."""
+        for sig, res in sat_xtrig.items():
+            if not sig.startswith('wall_clock('):
+                self.db_inserts_map[self.TABLE_XTRIGGERS].append({
+                    "signature": sig,
+                    "results": json.dumps(res)})
+
+    def put_update_task_state(self, itask: 'TaskProxy') -> None:
+        """Update task_states table for current state of itask.
+
+        NOTE the task_states table is normally updated along with the task pool
+        table. This method is only needed as a final update for finished tasks,
+        when they get removed from the task_pool.
+        """
+        set_args = {
+[?2004hroot@d50f037cce9d:/app# sed -n '208,224p' cylc/flow/xtrigger_mgr.py; sed -n '535,568p' cylc/flow/xtrigger_mgr.py; sed -n '195,230p' cylc/flow/subprocpool.py
+[?2004l                self.wall_clock_labels.remove(label)
+            with suppress(KeyError):
+                self.sequential_xtrigger_labels.remove(label)
+
+    def add_trig(self, label: str, fctx: 'SubFuncContext', fdir: str) -> None:
+        """Add a new xtrigger function.
+
+        Args:
+            label: xtrigger label
+            fctx: function context
+            fdir: module directory
+
+        """
+        if (
+            not label.startswith('_cylc_retry_') and
+            not label.startswith('_cylc_submit_retry_')
+        ):
+        """Add validated xtriggers, parsed from the workflow config."""
+        if reload:
+            self.xtriggers.purge_user_xtriggers()
+        self.xtriggers.update(xtriggers)
+        self.xtriggers.sequential_xtriggers_default = (
+            xtriggers.sequential_xtriggers_default
+        )
+
+    def mutate_trig(self, label, kwargs):
+        self.xtriggers.functx_map[label].func_kwargs.update(kwargs)
+
+    def load_xtrigger_for_restart(self, row_idx: int, row: Tuple[str, str]):
+        """Load succeeded xtrigger results from workflow DB.
+
+        Note this is succeeded xtriggers, not task xtrigger prerequisites
+        (which can be manually satisfied independently of the xtrigger).
+
+        Args:
+            row_idx (int): row index (used for logging)
+            row (Tuple[str, str]): tuple with the signature and results (json)
+        Raises:
+            ValueError: if the row cannot be parsed as JSON
+        """
+        if row_idx == 0:
+            LOG.info("LOADING succeeded xtriggers")
+        sig, results = row
+        self.sat_xtrig[sig] = json.loads(results)
+        # Tell the datastore this xtrigger succeeded.
+        self.data_store_mgr.delta_xtrigger(sig, True)
+
+    def _get_xtrigs(
+        self, itask: 'TaskProxy', unsat_only: bool = False,
+        sigs_only: bool = False
+    ) -> 'List[Any]':
+    `cylc.flow.option_parsers.CylcOptionParser`, the default logging handler
+    writes to the STDERR via a StreamHandler. Therefore, log messages will
+    only be written to the workflow log by the callback function when the
+    command exits (and only if the callback function has the logic to do so).
+
+    """
+
+    ERR_WORKFLOW_STOPPING = 'workflow stopping, command not run'
+    JOBS_SUBMIT = 'jobs-submit'
+    RET_CODE_WORKFLOW_STOPPING = 999
+
+    def __init__(self):
+        self.size = glbl_cfg().get(['scheduler', 'process pool size'])
+        self.proc_pool_timeout = glbl_cfg().get(
+            ['scheduler', 'process pool timeout'])
+        self.closed = False  # Close queue
+        self.stopping = False  # No more job submit if True
+        # .stopping may be set by an API command in a different thread
+        self.stopping_lock = RLock()
+        self.queuings = deque()
+        self.runnings = []
+        self.pipepoller = selectors.DefaultSelector()
+
+    def close(self):
+        """Mark the pool as closed, which will prevent putting new commands,
+        but not affect existing queued or running commands.
+        """
+        self.set_stopping()
+        self.closed = True
+
+    @staticmethod
+    def get_temporary_file():
+        """Return a SpooledTemporaryFile for feeding data to command STDIN."""
+        return SpooledTemporaryFile()
+
+    def is_not_done(self):
+[?2004hroot@d50f037cce9d:/app# grep -A18 'def add_xtriggers' cylc/flow/xtrigger_mgr.py; grep -A12 'def update(' cylc/flow/xtrigger_mgr.py; grep -A48 'def put_command' cylc/flow/subprocpool.py | tail -20
+[?2004l    def add_xtriggers(self, xtriggers: 'XtriggerCollator', reload=False):
+        """Add validated xtriggers, parsed from the workflow config."""
+        if reload:
+            self.xtriggers.purge_user_xtriggers()
+        self.xtriggers.update(xtriggers)
+        self.xtriggers.sequential_xtriggers_default = (
+            xtriggers.sequential_xtriggers_default
+        )
+
+    def mutate_trig(self, label, kwargs):
+        self.xtriggers.functx_map[label].func_kwargs.update(kwargs)
+
+    def load_xtrigger_for_restart(self, row_idx: int, row: Tuple[str, str]):
+        """Load succeeded xtrigger results from workflow DB.
+
+        Note this is succeeded xtriggers, not task xtrigger prerequisites
+        (which can be manually satisfied independently of the xtrigger).
+
+        Args:
+    def update(self, xtriggers: 'XtriggerCollator'):
+        self.functx_map.update(xtriggers.functx_map)
+        self.wall_clock_labels.update(xtriggers.wall_clock_labels)
+        self.sequential_xtrigger_labels.update(
+            xtriggers.sequential_xtrigger_labels)
+
+    def purge_user_xtriggers(self):
+        """Purge user-defined triggers before a reload.
+
+        User-defined triggers need to be recreated from the config file.
+        Auto-defined triggers (retries) need to be kept.
+
+        """
+                    callback_255, callback_255_args
+                ]
+            )
+
+    @classmethod
+    def run_command(cls, ctx, callback: Optional[Callable] = None):
+        """Execute command in ctx and capture its output and exit status.
+
+        Kills the subprocess if it exceeds the subprocess pool timeout.
+
+        Arguments:
+            ctx (cylc.flow.subprocctx.SubProcContext):
+                A context object containing the command to run and its status.
+            callback:
+                Optional callback function.
+        """
+        timeout = glbl_cfg().get(['scheduler', 'process pool timeout'])
+
+        proc = cls._run_command_init(ctx)
+        if not proc:
+[?2004hroot@d50f037cce9d:/app# cat > cylc/flow/xtrigger_book.py <<'PY'
+[?2004l[?2004h> # THIS FILE IS PART OF THE CYLC WORKFLOW ENGINE.
+[?2004l[?2004h> # Copyright (C) Earth Sciences New Zealand & British Crown (Met Office)
+[?2004l[?2004h> # & Contributors. See COPYING for licensing details.
+[?2004l[?2004h> """Deterministic bookkeeping for consecutive xtrigger errors.
+[?2004l[?2004h> 
+[?2004lv[?2004h> The caller supplies all instants. Outstanding calls are persisted as the
+[?2004l[?2004h>  difference between calls and errors, so an interrupted call can be recovered
+[?2004l[?2004h>  as an error on restart.
+[?2004l[?2004h> """
+[?2004l[?2004h> 
+[?2004l[?2004h> from collections.abc import Sequence
+[?2004l[?2004h> from dataclasses import dataclass
+[?2004l[?2004h> from typing import Dict, Iterable, List, Optional, Tuple
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l[?2004h> @dataclass(frozen=True)
+[?2004l[?2004h> class ErrorPolicy:
+[?2004l[?2004h>     """Workflow-wide tolerance and backoff for consecutive errors."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     limit: Optional[int] = None
+[?2004l[?2004h>     delays: Tuple[float, ...] = ()
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __post_init__(self):
+[?2004l[?2004h>         if self.limit is not None and (
+[?2004l[?2004h>             not isinstance(self.limit, int)
+[?2004l[?2004h>             or isinstance(self.limit, bool)
+[?2004l[?2004h>             or self.limit < 1
+[?2004l[?2004h>         ):
+[?2004l[?2004h>             raise ValueError('xtrigger error limit must be an integer >= 1')
+[?2004l[?2004h>         if (
+[?2004l[?2004h>             not isinstance(self.delays, Sequence)
+[?2004l[?2004h>             or isinstance(self.delays, (str, bytes))
+[?2004l[?2004h>             or any(
+[?2004l[?2004h>                 isinstance(delay, bool)
+[?2004llf.vi[?2004h>                 or not isinstance(delay, (int, float))
+[?2004l[?2004h>                 or not delay >= 0
+[?2004l[?2004h>                 for delay in self.delays
+[?2004l[?2004h>             )
+[?2004l[?2004h>         ):
+[?2004l[?2004h>             raise ValueError('xtrigger error delays must be non-negative numbers')
+[?2004l[?2004h>         object.__setattr__(self, 'delays', tuple(map(float, self.delays)))
+[?2004lu[?2004h> 
+[?2004l[?2004h>     def delay_for(self, errors: int) -> Optional[float]:
+[?2004l[?2004h>         """Return the delay after this many errors, repeating the last."""
+[?2004l[?2004h>         if errors < 1 or not self.delays:
+[?2004l[?2004h>             return None
+[?2004l[?2004h>         return self.delays[min(errors, len(self.delays)) - 1]
+[?2004lr[?2004h> 
+[?2004l_[?2004h>     def exhausted(self, errors: int) -> bool:
+[?2004l[?2004h>         """Whether the error tolerance has been used up."""
+[?2004l[?2004h>         return self.limit is not None and errors >= self.limit
+[?2004l[?2004h> 
+[?2004lO[?2004h> 
+[?2004l[?2004h> @dataclass(frozen=True)
+[?2004l[?2004h> class SeriesView:
+[?2004l[?2004h>     """An immutable snapshot of a series under the current policy."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     signature: str
+[?2004l[?2004h>     calls: int
+[?2004l[?2004h>     errors: int
+[?2004l[?2004h>     given_up: bool
+[?2004l[?2004h>     next_call: Optional[float]
+[?2004l[?2004h> 
+[?2004l[?2004h> 
+[?2004l [?2004h> @dataclass
+[?2004l[?2004h> class _Series:
+[?2004l[?2004h>     calls: int = 0
+[?2004l[?2004h>     errors: int = 0
+[?2004l  [?2004h>     error_at: Optional[float] = None
+[?2004l[?2004h>     outstanding: bool = False
+[?2004l[?2004h> 
+[?2004lo[?2004h> 
+[?2004lw[?2004h> class XtriggerBook:
+[?2004l[?2004h>     """One consecutive-error series per signature, with at most one call out."""
+[?2004l[?2004h> 
+[?2004l[?2004h>     def __init__(self, policy: Optional[ErrorPolicy] = None) -> None:
+[?2004l[?2004h>         if policy is None:
+[?2004l[?2004h>             policy = ErrorPolicy()
+[?2004l[?2004h>         self._check_policy(policy)
+[?2004l[?2004h>         self._policy = policy
+[?2004l[?2004h>         self._series: Dict[str, _Series] = {}
+[?2004l[?2004h> 
+[?2004l[?2004h>     @staticmethod
+[?2004l[?2004h>     def _check_policy(policy):
+[?2004l [?2004h>         if not isinstance(policy, ErrorPolicy):
+[?2004l[?2004h>             raise TypeError('policy must be an ErrorPolicy')
+[?2004l[?2004h> 
+[?2004l[?2004h>     @property
+[?2004l[?2004h>     def policy(self) -> ErrorPolicy:
+[?2004l[?2004h>         return self._policy
+[?2004l[?2004h> 
+[?2004l[?2004h>     def reconfigure(self, policy: ErrorPolicy) -> List[str]:
+[?2004l[?2004h>         """Apply a policy without losing history or outstanding calls."""
+[?2004l[?2004h>         self._check_policy(policy)
+[?2004l[?2004h>         previous = set(self.given_up())
+[?2004l[?2004h>         self._policy = policy
+[?2004l[?2004h>         return sorted(set(self.given_up()) - previous)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def view(self, signature: str) -> Optional[SeriesView]:
+[?2004l[?2004h>         series = self._series.get(signature)
+[?2004l[?2004h>         if series is None:
+[?2004l[?2004h>             return None
+[?2004l[?2004h>         given_up = (
+[?2004l[?2004h>             not series.outstanding and self.policy.exhausted(series.errors)
+[?2004l[?2004h>         )
+[?2004l[?2004h>         next_call = None
+[?2004l[?2004h>         if not series.outstanding and not given_up:
+[?2004l[?2004h>             next_call = (
+[?2004l[?2004h>                 (series.error_at if series.error_at is not None else 0.0)
+[?2004l[?2004h>                 + (self.policy.delay_for(series.errors) or 0.0)
+[?2004l[?2004h>             )
+[?2004l[?2004h>         return SeriesView(
+[?2004l[?2004h>             signature, series.calls, series.errors, given_up, next_call
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>     def signatures(self) -> List[str]:
+[?2004l[?2004h>         return sorted(self._series)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def given_up(self) -> List[str]:
+[?2004l[?2004h>         return [sig for sig in self.signatures() if self.view(sig).given_up]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def errors_left(self, signature: str) -> Optional[int]:
+[?2004l[?2004h>         if self.policy.limit is None:
+[?2004l[?2004h>             return None
+[?2004l[?2004h>         series = self._series.get(signature)
+[?2004l[?2004h>         return max(0, self.policy.limit - (series.errors if series else 0))
+[?2004l[?2004h> 
+[?2004l[?2004h>     def may_call(self, signature: str, now: float) -> bool:
+[?2004l[?2004h>         view = self.view(signature)
+[?2004l[?2004h>         return view is None or (
+[?2004l[?2004h>             view.next_call is not None and now >= view.next_call
+[?2004l[?2004h>         )
+[?2004l[?2004h> 
+[?2004l[?2004h>     def called(self, signature: str, now: float) -> None:
+[?2004l[?2004h>         if not self.may_call(signature, now):
+[?2004l[?2004h>             raise ValueError(f'xtrigger call not allowed: {signature}')
+[?2004l[?2004h>         series = self._series.setdefault(signature, _Series())
+[?2004l[?2004h>         series.calls += 1
+[?2004l[?2004h>         series.outstanding = True
+[?2004l[?2004h> 
+[?2004l[?2004h>     def answered(self, signature: str, now: float) -> bool:
+[?2004l[?2004h>         series = self._series.get(signature)
+[?2004l[?2004h>         if series is None or not series.outstanding:
+[?2004l[?2004h>             return False
+[?2004l[?2004h>         del self._series[signature]
+[?2004l[?2004h>         return True
+[?2004l[?2004h> 
+[?2004l[?2004h>     def errored(self, signature: str, now: float) -> Optional[SeriesView]:
+[?2004l[?2004h>         series = self._series.get(signature)
+[?2004l[?2004h>         if series is None or not series.outstanding:
+[?2004l[?2004h>             return None
+[?2004l[?2004h>         series.errors += 1
+[?2004l[?2004h>         series.error_at = now
+[?2004l[?2004h>         series.outstanding = False
+[?2004l[?2004h>         return self.view(signature)
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forgive(self, signature: str) -> bool:
+[?2004l[?2004h>         series = self._series.get(signature)
+[?2004l[?2004h>         if series is None:
+[?2004l[?2004h>             return False
+[?2004l[?2004h>         if series.outstanding:
+[?2004l[?2004h>             self._series[signature] = _Series(calls=1, outstanding=True)
+[?2004l[?2004h>         else:
+[?2004l[?2004h>             del self._series[signature]
+[?2004l[?2004h>         return True
+[?2004l[?2004h> 
+[?2004l[?2004h>     def forget(self, signature: str) -> bool:
+[?2004l[?2004h>         return self._series.pop(signature, None) is not None
+[?2004l[?2004h> 
+[?2004l[?2004h>     def rows(self) -> List[Tuple[str, int, int, Optional[float]]]:
+[?2004l[?2004h>         return [
+[?2004l[?2004h>             (sig, s.calls, s.errors, s.error_at)
+[?2004l[?2004h>             for sig, s in sorted(self._series.items())
+[?2004l[?2004h>         ]
+[?2004l[?2004h> 
+[?2004l[?2004h>     @classmethod
+[?2004l[?2004h>     def from_rows(
+[?2004l[?2004h>         cls,
+[?2004l[?2004h>         rows: Iterable[Sequence],
+[?2004l[?2004h>         policy: Optional[ErrorPolicy] = None,
+[?2004l[?2004h>         now: float = 0.0,
+[?2004l[?2004h>     ) -> 'XtriggerBook':
+[?2004l[?2004h>         """Restore series, counting calls interrupted by shutdown as errors."""
+[?2004l[?2004h>         book = cls(policy)
+[?2004l[?2004h>         for row in rows:
+[?2004l[?2004h>             if (
+[?2004l[?2004h>                 not isinstance(row, Sequence)
+[?2004l[?2004h>                 or isinstance(row, (str, bytes))
+[?2004l[?2004h>                 or len(row) != 4
+[?2004l[?2004h>             ):
+[?2004l[?2004h>                 raise ValueError('invalid xtrigger error row')
+[?2004l[?2004h>             sig, calls, errors, error_at = row
+[?2004l[?2004h>             if (
+[?2004l[?2004h>                 not isinstance(sig, str) or not sig
+[?2004l[?2004h>                 or any(
+[?2004l[?2004h>                     not isinstance(n, int) or isinstance(n, bool)
+[?2004l[?2004h>                     for n in (calls, errors)
+[?2004l[?2004h>                 )
+[?2004l[?2004h>                 or calls < 1 or errors < 0 or errors > calls
+[?2004l[?2004h>                 or (error_at is not None and (
+[?2004l[?2004h>                     not isinstance(error_at, (int, float))
+[?2004l[?2004h>                     or isinstance(error_at, bool)
+[?2004l[?2004h>                 ))
+[?2004l[?2004h>                 or sig in book._series
+[?2004l[?2004h>             ):
+[?2004l[?2004h>                 raise ValueError(f'invalid xtrigger error row: {row!r}')
+[?2004l[?2004h>             if calls > errors:
+[?2004l[?2004h>                 errors = calls
+[?2004l[?2004h>                 error_at = now
+[?2004l[?2004h>             book._series[sig] = _Series(calls, errors, error_at)
+[?2004l[?2004h>         return book
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@d50f037cce9d:/app# grep -A32 'def put_command' cylc/flow/subprocpool.py; sed -n '331,340p' cylc/flow/rundb.py; sed -n '896,909p' cylc/flow/rundb.py
+[?2004l    def put_command(
+        self, ctx, bad_hosts=None, callback=None, callback_args=None,
+        callback_255=None, callback_255_args=None
+    ):
+        """Queue a new shell command to execute.
+
+        Arguments:
+            ctx (cylc.flow.subprocctx.SubProcContext):
+                A context object containing the command to run and its status.
+            callback (callable):
+                Function to call back when command exits or on error.
+                Should have signature:
+                    callback(ctx, *callback_args) -> None
+            callback_args (list):
+                Extra arguments to the callback function.
+        """
+        if (self.closed or self._is_stopping() and
+                ctx.cmd_key == self.JOBS_SUBMIT):
+            ctx.err = self.ERR_WORKFLOW_STOPPING
+            ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+            self._run_command_exit(
+                ctx, bad_hosts=bad_hosts,
+                callback=callback, callback_args=callback_args,
+                callback_255=callback_255, callback_255_args=callback_255_args
+            )
+        else:
+            self.queuings.append(
+                [
+                    ctx, bad_hosts, callback, callback_args,
+                    callback_255, callback_255_args
+                ]
+            )
+
+        # The xtriggers table holds the function signature and result of
+        # already-satisfied (the scheduler no longer needs to call them).
+        TABLE_XTRIGGERS: [
+            ["signature", {"is_primary_key": True}],
+            ["results"],
+        ],
+        TABLE_TASK_STATES: [
+            ["name", {"is_primary_key": True}],
+            ["cycle", {"is_primary_key": True}],
+            ["flow_nums", {"is_primary_key": True}],
+    def select_xtriggers_for_restart(self, callback):
+        stmt = rf'''
+            SELECT
+                signature, results
+            FROM
+                {self.TABLE_XTRIGGERS}
+        '''  # nosec B608 (table name is code constant)
+        for row_idx, row in enumerate(self.connect().execute(stmt, [])):
+            callback(row_idx, list(row))
+
+    def select_abs_outputs_for_restart(self, callback):
+        stmt = rf'''
+            SELECT
+                cycle, name, output
+[?2004hroot@d50f037cce9d:/app# cat > /tmp/edit_xtrigger.py <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('cylc/flow/xtrigger_mgr.py')
+[?2004l[?2004h> s = p.read_text()
+[?2004l[?2004h> s = s.replace('from cylc.flow.xtriggers.wall_clock import _wall_clock', 'from cylc.flow.xtrigger_book import ErrorPolicy, XtriggerBook\nfrom cylc.flow.xtriggers.wall_clock import _wall_clock')
+[?2004l[?2004h> s = s.replace('        # Map xtrig label to function context.', '        self.error_policy = ErrorPolicy()\n        # Map xtrig label to function context.')
+[?2004l[?2004h> s = s.replace("    def update(self, xtriggers: 'XtriggerCollator'):\n", "    def update(self, xtriggers: 'XtriggerCollator'):\n        self.error_policy = xtriggers.error_policy\n")
+[?2004l[?2004h> s = s.replace('        self.schd = schd', '        self.error_book = XtriggerBook()\n        self.schd = schd', 1)
+[?2004l[?2004h> s = s.replace('        self.xtriggers.update(xtriggers)', '''        self.xtriggers.update(xtriggers)
+[?2004l[?2004h>         for sig in self.error_book.reconfigure(xtriggers.error_policy):
+[?2004l[?2004h>             self._log_given_up(sig)
+[?2004l[?2004h>         self._write_error_book()''', 1)
+[?2004l[?2004h> start = s.index('    def mutate_trig(')
+[?2004l[?2004h> s = s[:start] + '''    def _write_error_book(self):
+[?2004l[?2004h>         """Queue a complete snapshot, including outstanding calls."""
+[?2004l[?2004h>         self.workflow_db_mgr.put_xtrigger_errors(self.error_book.rows())
+[?2004l[?2004h> 
+[?2004l[?2004h>     @staticmethod
+[?2004l[?2004h>     def _log_given_up(sig):
+[?2004l[?2004h>         LOG.error(f"xtrigger given up after consecutive errors: {sig}")
+[?2004l[?2004h> 
+[?2004l[?2004h>     def load_error_book(self, rows, now: float) -> None:
+[?2004l[?2004h>         """Restore error history using the configured policy."""
+[?2004l[?2004h>         self.error_book = XtriggerBook.from_rows(
+[?2004l[?2004h>             rows, self.error_book.policy, now
+[?2004l[?2004h>         )
+[?2004l[?2004h>         for sig in self.error_book.given_up():
+[?2004l[?2004h>             self._log_given_up(sig)
+[?2004l[?2004h>         self._write_error_book()
+[?2004l[?2004h>         self.do_housekeeping = True
+[?2004l[?2004h> 
+[?2004l[?2004h> ''' + s[start:]
+[?2004l[?2004h> s = s.replace('            now = time()\n            if sig in self.t_next_call', '            now = time()\n            if not self.error_book.may_call(sig, now):\n                continue\n            if sig in self.t_next_call')
+[?2004l[?2004h> s = s.replace('            self.proc_pool.put_command(ctx, callback=self.callback)', '''            self.error_book.called(sig, now)
+[?2004l[?2004h>             self._write_error_book()
+[?2004l[?2004h>             if self.proc_pool.put_command(ctx, callback=self.callback) is False:
+[?2004l[?2004h>                 # Some pools report refusal rather than invoking the callback.
+[?2004l[?2004h>                 if sig in self.active:
+[?2004l[?2004h>                     ctx.ret_code = 1
+[?2004l[?2004h>                     self.callback(ctx)''')
+[?2004l[?2004h> s = s.replace('        self.do_housekeeping = False\n\n    def all_task_seq', '''        for sig in self.error_book.signatures():
+[?2004l[?2004h>             if sig not in all_xtrig and sig not in self.active:
+[?2004l[?2004h>                 self.error_book.forget(sig)
+[?2004l[?2004h>                 self._write_error_book()
+[?2004l[?2004h>                 self.t_next_call.pop(sig, None)
+[?2004l[?2004h>         self.do_housekeeping = False
+[?2004l[?2004h> 
+[?2004l[?2004h>     def all_task_seq''')
+[?2004l[?2004h> a = s.index('        self.active.remove(sig)', s.index('    def callback('))
+[?2004l[?2004h> b = s.index("        LOG.debug('%s: returned %s'", a)
+[?2004l[?2004h> s = s[:a] + '''        with suppress(ValueError):
+[?2004l[?2004h>             self.active.remove(sig)
+[?2004l[?2004h>         now = time()
+[?2004l[?2004h>         failed = ctx.ret_code not in (0, None)
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             answer = json.loads(ctx.out)
+[?2004l[?2004h>             if not isinstance(answer, list) or len(answer) != 2:
+[?2004l[?2004h>                 raise ValueError('not a JSON pair')
+[?2004l[?2004h>             succeeded, results = answer
+[?2004l[?2004h>         except (ValueError, TypeError):
+[?2004l[?2004h>             failed = True
+[?2004l[?2004h> 
+[?2004l[?2004h>         if failed:
+[?2004l[?2004h>             view = self.error_book.errored(sig, now)
+[?2004l[?2004h>             if view is not None:
+[?2004l[?2004h>                 self._write_error_book()
+[?2004l[?2004h>                 self.do_housekeeping = True
+[?2004l[?2004h>                 if view.given_up:
+[?2004l[?2004h>                     self._log_given_up(sig)
+[?2004l[?2004h>             # Keep this warning last, including when this error exhausts the
+[?2004l[?2004h>             # policy, so that the function's stderr remains visible.
+[?2004l[?2004h>             if ctx.ret_code not in (0, None):
+[?2004l[?2004h>                 msg = f"ERROR in xtrigger {sig}"
+[?2004l[?2004h>                 if ctx.err:
+[?2004l[?2004h>                     msg += f"\\n{ctx.err}"
+[?2004l[?2004h>                 LOG.warning(msg)
+[?2004l[?2004h>             return
+[?2004l[?2004h> 
+[?2004l[?2004h>         if self.error_book.answered(sig, now):
+[?2004l[?2004h>             self._write_error_book()
+[?2004l[?2004h> ''' + s[b:]
+[?2004l[?2004h> s = s.replace('            # Un/satisfy the xtrigger prerequisite and log what we did.', '''            if not satisfied and self.error_book.forgive(sig):
+[?2004l[?2004h>                 self._write_error_book()
+[?2004l[?2004h> 
+[?2004l[?2004h>             # Un/satisfy the xtrigger prerequisite and log what we did.''')
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@d50f037cce9d:/app# python /tmp/edit_xtrigger.py
+[?2004l[?2004hroot@d50f037cce9d:/app# sed -n '1978,2000p' cylc/flow/config.py; sed -n '857,870p' cylc/flow/cfgspec/workflow.py; grep -n 'datatype.*INTEGER\|datatype.*REAL' cylc/flow/rundb.py | head
+[?2004l                    stack.append(item)
+                elif item in triggers:
+                    item_list[i] = triggers[item]
+
+        if triggers:
+            dependency = Dependency(expr_list, set(triggers.values()), suicide)
+            self.taskdefs[right].add_dependency(dependency, seq)
+
+        validator = XtriggerNameValidator.validate
+        xtrigs = self.cfg['scheduling']['xtriggers']
+        for label in xtrigs:
+            valid, msg = validator(label)
+            if not valid:
+                raise WorkflowConfigError(
+                    f'Invalid xtrigger name "{label}" - {msg}'
+                )
+
+        self.xtrigger_collator.sequential_xtriggers_default = (
+            self.cfg['scheduling']['sequential xtriggers']
+        )
+        for label in xtrig_labels:
+            try:
+                xtrig = xtrigs[label]
+                .. tip::
+
+                   Recommend best practice is now to use explicit inter-cycle
+                   triggers rather than sequential tasks.
+
+                .. seealso::
+
+                    :ref:`SequentialTasks`.
+            ''')
+
+        Conf('sequential xtriggers', VDR.V_BOOLEAN, False,
+             desc='''
+            If ``True``, tasks that only depend on xtriggers will not spawn
+            until the xtrigger of previous (cycle point) instance is satisfied.
+257:            ["flow_num", {"datatype": "INTEGER", "is_primary_key": True}],
+271:            ["num", {"datatype": "INTEGER"}],
+279:            ["submit_num", {"datatype": "INTEGER", "is_primary_key": True}],
+281:            ["is_manual_submit", {"datatype": "INTEGER"}],
+282:            ["try_num", {"datatype": "INTEGER"}],
+286:            ["submit_status", {"datatype": "INTEGER"}],
+290:            ["run_status", {"datatype": "INTEGER"}],
+300:            ["submit_num", {"datatype": "INTEGER"}],
+307:            ["value", {"datatype": "INTEGER"}],
+320:            ["is_held", {"datatype": "INTEGER"}],
+[?2004hroot@d50f037cce9d:/app# grep -n 'self.cfg =\|V_INTERVAL_LIST\|V_INTEGER' cylc/flow/config.py cylc/flow/cfgspec/workflow.py | head -18; sed -n '892,908p' cylc/flow/scheduler.py; grep -n 'db_deletes_map.*=\|db_inserts_map.*=' cylc/flow/workflow_db_mgr.py | head -20; ls tests/unit/*xtrig* tests/unit/*rundb* tests/unit/*workflow_db* 
+[?2004lcylc/flow/config.py:363:        self.cfg = self.pcfg.get(sparse=True)
+cylc/flow/config.py:468:        self.cfg = self.pcfg.get(sparse=False)
+cylc/flow/cfgspec/workflow.py:342:        Conf('cycle point num expanded year digits', VDR.V_INTEGER, 0, desc='''
+cylc/flow/cfgspec/workflow.py:778:                Conf('limit', VDR.V_INTEGER, 0, desc='''
+cylc/flow/cfgspec/workflow.py:787:                Conf('limit', VDR.V_INTEGER, 100, desc='''
+cylc/flow/cfgspec/workflow.py:1377:                'execution polling intervals', VDR.V_INTERVAL_LIST, None,
+cylc/flow/cfgspec/workflow.py:1383:            Conf('execution retry delays', VDR.V_INTERVAL_LIST, None, desc=f'''
+cylc/flow/cfgspec/workflow.py:1420:                'submission polling intervals', VDR.V_INTERVAL_LIST, None,
+cylc/flow/cfgspec/workflow.py:1427:                'submission retry delays', VDR.V_INTERVAL_LIST, None,
+cylc/flow/cfgspec/workflow.py:1735:                     VDR.V_INTERVAL_LIST, None,
+cylc/flow/cfgspec/workflow.py:1755:                Conf('handler retry delays', VDR.V_INTERVAL_LIST, None, desc=(
+cylc/flow/cfgspec/workflow.py:1915:                Conf('max-polls', VDR.V_INTEGER, desc='''
+        self.broadcast_mgr.post_load_db_coerce()
+        self.workflow_db_mgr.pri_dao.select_task_job_run_times(
+            self._load_task_run_times)
+        await self.load_db_task_pool_for_restart(
+            self.workflow_db_mgr.pri_dao.select_task_pool_for_restart()
+        )
+        self.workflow_db_mgr.pri_dao.select_jobs_for_restart(
+            self.data_store_mgr.insert_db_job)
+        self.workflow_db_mgr.pri_dao.select_task_action_timers(
+            self.pool.load_db_task_action_timers)
+        self.workflow_db_mgr.pri_dao.select_xtriggers_for_restart(
+            self.xtrigger_mgr.load_xtrigger_for_restart)
+        self.workflow_db_mgr.pri_dao.select_abs_outputs_for_restart(
+            self.pool.load_abs_outputs_for_restart)
+
+        self.pool.load_db_tasks_to_hold()
+        self.pool.update_flow_mgr()
+143:        self.db_deletes_map: Dict[str, List[DbArgDict]] = {
+153:        self.db_inserts_map: Dict[str, List[DbArgDict]] = {
+314:                self.db_inserts_map[self.TABLE_BROADCAST_STATES] = inserts
+592:        self.db_deletes_map[self.TABLE_TASKS_TO_HOLD] = [{}]
+593:        self.db_inserts_map[self.TABLE_TASKS_TO_HOLD] = [
+tests/unit/test_rundb.py  tests/unit/test_workflow_db_mgr.py  tests/unit/test_xtrigger_mgr.py
+
+tests/unit/xtriggers:
+__init__.py  test_echo.py  test_wall_clock.py  test_workflow_state.py  test_xrandom.py
+[?2004hroot@d50f037cce9d:/app# cat > /tmp/edit_xtrigger_db.py <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('cylc/flow/cfgspec/workflow.py')
+[?2004l[?2004h> s = p.read_text().replace("        Conf('sequential xtriggers',", """        Conf('xtrigger error limit', VDR.V_INTEGER, None, desc='''
+[?2004l[?2004h>             Maximum consecutive xtrigger errors before giving up. If unset,
+[?2004l[?2004h>             xtrigger functions are retried without a limit.
+[?2004l[?2004h>         ''')
+[?2004l[?2004h>         Conf('xtrigger error delays', VDR.V_INTERVAL_LIST, None, desc='''
+[?2004l[?2004h>             Delays after consecutive xtrigger errors, e.g. PT1M, 2*PT5M.
+[?2004l[?2004h>             The last delay repeats for subsequent errors. The normal xtrigger
+[?2004l[?2004h>             interval also applies. Unset means no additional delay.
+[?2004l[?2004h>         ''')
+[?2004l[?2004h>         Conf('sequential xtriggers',""", 1)
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> p = Path('cylc/flow/config.py')
+[?2004l[?2004h> s = p.read_text().replace('from cylc.flow.xtrigger_mgr import XtriggerCollator', 'from cylc.flow.xtrigger_mgr import XtriggerCollator\nfrom cylc.flow.xtrigger_book import ErrorPolicy')
+[?2004l[?2004h> s = s.replace('        self.cfg = self.pcfg.get(sparse=False)', '''        self.cfg = self.pcfg.get(sparse=False)
+[?2004l[?2004h>         try:
+[?2004l[?2004h>             self.xtrigger_collator.error_policy = ErrorPolicy(
+[?2004l[?2004h>                 self.cfg['scheduling']['xtrigger error limit'],
+[?2004l[?2004h>                 self.cfg['scheduling']['xtrigger error delays'] or (),
+[?2004l[?2004h>             )
+[?2004l[?2004h>         except ValueError as exc:
+[?2004l[?2004h>             raise WorkflowConfigError(str(exc)) from None''', 1)
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> p = Path('cylc/flow/rundb.py')
+[?2004l[?2004h> s = p.read_text().replace('    TABLE_XTRIGGERS = "xtriggers"', '    TABLE_XTRIGGERS = "xtriggers"\n    TABLE_XTRIGGER_ERRORS = "xtrigger_errors"')
+[?2004l[?2004h> s = s.replace('        TABLE_XTRIGGERS: [', '''        TABLE_XTRIGGER_ERRORS: [
+[?2004l[?2004h>             ["signature", {"is_primary_key": True}],
+[?2004l[?2004h>             ["calls", {"datatype": "INTEGER"}],
+[?2004l[?2004h>             ["errors", {"datatype": "INTEGER"}],
+[?2004l[?2004h>             ["error_at", {"datatype": "REAL"}],
+[?2004l[?2004h>         ],
+[?2004l[?2004h>         TABLE_XTRIGGERS: [''', 1)
+[?2004l[?2004h> s = s.replace('    def select_xtriggers_for_restart(self, callback):', '''    def select_xtrigger_errors_for_restart(self):
+[?2004l[?2004h>         """Return the open xtrigger error series in signature order."""
+[?2004l[?2004h>         stmt = f"""
+[?2004l[?2004h>             SELECT signature, calls, errors, error_at
+[?2004l[?2004h>             FROM {self.TABLE_XTRIGGER_ERRORS} ORDER BY signature
+[?2004l[?2004h>         """  # nosec B608 (table name is code constant)
+[?2004l[?2004h>         return list(self.connect().execute(stmt))
+[?2004l[?2004h> 
+[?2004l[?2004h>     def select_xtriggers_for_restart(self, callback):''', 1)
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> p = Path('cylc/flow/workflow_db_mgr.py')
+[?2004l[?2004h> s = p.read_text().replace('    TABLE_XTRIGGERS = CylcWorkflowDAO.TABLE_XTRIGGERS', '    TABLE_XTRIGGERS = CylcWorkflowDAO.TABLE_XTRIGGERS\n    TABLE_XTRIGGER_ERRORS = CylcWorkflowDAO.TABLE_XTRIGGER_ERRORS')
+[?2004l[?2004h> s = s.replace('            self.TABLE_XTRIGGERS: []', '            self.TABLE_XTRIGGER_ERRORS: [],\n            self.TABLE_XTRIGGERS: []')
+[?2004l[?2004h> s = s.replace('    def put_xtriggers(self, sat_xtrig):', '''    def put_xtrigger_errors(self, rows) -> None:
+[?2004l[?2004h>         """Replace the error book, including any pending snapshot."""
+[?2004l[?2004h>         self.db_deletes_map[self.TABLE_XTRIGGER_ERRORS] = [{}]
+[?2004l[?2004h>         self.db_inserts_map[self.TABLE_XTRIGGER_ERRORS] = [
+[?2004l[?2004h>             dict(zip(('signature', 'calls', 'errors', 'error_at'), row))
+[?2004l[?2004h>             for row in rows
+[?2004l[?2004h>         ]
+[?2004l[?2004h> 
+[?2004l[?2004h>     def put_xtriggers(self, sat_xtrig):''', 1)
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> p = Path('cylc/flow/scheduler.py')
+[?2004l[?2004h> s = p.read_text().replace('        self.workflow_db_mgr.pri_dao.select_xtriggers_for_restart(', '''        self.xtrigger_mgr.load_error_book(
+[?2004l[?2004h>             self.workflow_db_mgr.pri_dao.select_xtrigger_errors_for_restart(),
+[?2004l[?2004h>             time(),
+[?2004l[?2004h>         )
+[?2004l[?2004h>         self.workflow_db_mgr.pri_dao.select_xtriggers_for_restart(''', 1)
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@d50f037cce9d:/app# python /tmp/edit_xtrigger_db.py
+[?2004l[?2004hroot@d50f037cce9d:/app# pytest -q tests/unit/test_xtrigger_mgr.py tests/unit/test_rundb.py tests/unit/test_workflow_db_mgr.py > /tmp/xtrigger-tests.log 2>&1
+[?2004l[?2004hroot@d50f037cce9d:/app# tail -35 /tmp/xtrigger-tests.log; git diff --stat; grep -n 'add_xtriggers\|create_tables\|restart_check\|load_db_for_restart\|configure.*workflow' cylc/flow/{task_pool.py,scheduler.py,workflow_db_mgr.py,rundb.py}; command -v ruff; command -v flake8
+[?2004l============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.1.1, pluggy-1.7.0
+rootdir: /app
+configfile: pytest.ini
+plugins: cov-7.1.0, mock-3.17.0, xdist-3.8.0, asyncio-1.4.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+created: 1/1 worker
+1 worker [28 items]
+
+...........F................                                             [100%]
+=================================== FAILURES ===================================
+___________________________ test_callback_not_active ___________________________
+[gw0] linux -- Python 3.12.14 /usr/local/bin/python3.12
+
+xtrigger_mgr = <cylc.flow.xtrigger_mgr.XtriggerManager object at 0x771905c35490>
+
+    def test_callback_not_active(xtrigger_mgr):
+        """Test callback with no active contexts."""
+        # calling callback with a SubFuncContext with none active
+        # results in a ValueError
+    
+        get_name = SubFuncContext(
+            label="get_name",
+            func_name="get_name",
+            func_args=[],
+            func_kwargs={}
+        )
+>       with pytest.raises(ValueError):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/unit/test_xtrigger_mgr.py:290: Failed
+=========================== short test summary info ============================
+FAILED tests/unit/test_xtrigger_mgr.py::test_callback_not_active - Failed: DI...
+========================= 1 failed, 27 passed in 2.86s =========================
+ cylc/flow/cfgspec/workflow.py |  9 [32m+++++++++[m
+ cylc/flow/config.py           |  8 [32m++++++++[m
+ cylc/flow/rundb.py            | 15 [32m+++++++++++++++[m
+ cylc/flow/scheduler.py        |  4 [32m++++[m
+ cylc/flow/workflow_db_mgr.py  | 11 [32m+++++++++++[m
+ cylc/flow/xtrigger_mgr.py     | 78 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[31m----------[m
+ 6 files changed, 115 insertions(+), 10 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[KMost commands optionally preceded by integer argument k.  Defaults in brackets.
+Star (*) indicates argument becomes new default.
+-------------------------------------------------------------------------------
+<space>                 Display next k lines of text [current screen size]
+z                       Display next k lines of text [current screen size]*
+<return>                Display next k lines of text [1]*
+d or ctrl-D             Scroll k lines [current scroll size, initially 11]*
+q or Q or <interrupt>   Exit from more
+s                       Skip forward k lines of text [1]
+f                       Skip forward k screenfuls of text [1]
+b or ctrl-B             Skip backwards k screenfuls of text [1]
+'                       Go to place where previous search started
+=                       Display current line number
+/<regular expression>   Search for kth occurrence of regular expression [1]
+n                       Search for kth occurrence of last r.e [1]
+!<cmd> or :!<cmd>       Execute <cmd> in a subshell
+v                       Start up '/usr/bin/vi' at current line
+ctrl-L                  Redraw screen
+:n                      Go to kth next file [1]
+:p                      Go to kth previous file [1]
+:f                      Display current file name and line number
+.                       Repeat previous command
+-------------------------------------------------------------------------------
+[7m--More--[K(END)[27m[K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K/flow/xtrigger_mgr.py')
+Pattern not found
+[Kcylc/flow/task_pool.py:180:        self.xtrigger_mgr.add_xtriggers(self.config.xtrigger_collator)
+cylc/flow/task_pool.py:1073:        self.xtrigger_mgr.add_xtriggers(
+cylc/flow/scheduler.py:360:            self.workflow_db_mgr.restart_check()
+cylc/flow/scheduler.py:1299:            self.workflow_db_mgr.restart_check()
+cylc/flow/workflow_db_mgr.py:210:        return CylcWorkflowDAO(self.pri_path, create_tables=True)
+cylc/flow/workflow_db_mgr.py:818:    def restart_check(self) -> None:
+cylc/flow/workflow_db_mgr.py:916:        with CylcWorkflowDAO(db_file, create_tables=True) as pri_dao:
+cylc/flow/rundb.py:375:        create_tables: bool = False
+cylc/flow/rundb.py:385:            create_tables: If True, create the tables if they
+cylc/flow/rundb.py:399:        if create_tables:
+cylc/flow/rundb.py:400:            self.create_tables()
+cylc/flow/rundb.py:461:    def create_tables(self):
+/usr/local/bin/flake8
+[?2004hroot@d50f037cce9d:/app# s = p.read_text().replace('        with suppress(ValueError):\n            self.active.remove(sig)', '        self.active.remove(sig)')
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@d50f037cce9d:/app# p.write_text(s)
+[?2004lbash: syntax error near unexpected token `s'
+[?2004hroot@d50f037cce9d:/app# PY
+[?2004lbash: PY: command not found
+[?2004hroot@d50f037cce9d:/app# git diff --stat; grep -n 'add_xtriggers\|create_tables\|restart_check\|load_db_for_restart' cylc/flow/{task_pool.py,scheduler.py,workflow_db_mgr.py,rundb.py}; command -v flake8
+[?2004l cylc/flow/cfgspec/workflow.py |  9 [32m+++++++++[m
+ cylc/flow/config.py           |  8 [32m++++++++[m
+ cylc/flow/rundb.py            | 15 [32m+++++++++++++++[m
+ cylc/flow/scheduler.py        |  4 [32m++++[m
+ cylc/flow/workflow_db_mgr.py  | 11 [32m+++++++++++[m
+ cylc/flow/xtrigger_mgr.py     | 78 [32m++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++[m[31m----------[m
+ 6 files changed, 115 insertions(+), 10 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[Kcylc/flow/task_pool.py:180:        self.xtrigger_mgr.add_xtriggers(self.config.xtrigger_collator)
+cylc/flow/task_pool.py:1073:        self.xtrigger_mgr.add_xtriggers(
+cylc/flow/scheduler.py:360:            self.workflow_db_mgr.restart_check()
+cylc/flow/scheduler.py:1299:            self.workflow_db_mgr.restart_check()
+cylc/flow/workflow_db_mgr.py:210:        return CylcWorkflowDAO(self.pri_path, create_tables=True)
+cylc/flow/workflow_db_mgr.py:818:    def restart_check(self) -> None:
+cylc/flow/workflow_db_mgr.py:916:        with CylcWorkflowDAO(db_file, create_tables=True) as pri_dao:
+cylc/flow/rundb.py:375:        create_tables: bool = False
+cylc/flow/rundb.py:385:            create_tables: If True, create the tables if they
+cylc/flow/rundb.py:399:        if create_tables:
+cylc/flow/rundb.py:400:            self.create_tables()
+cylc/flow/rundb.py:461:    def create_tables(self):
+/usr/local/bin/flake8
+[?2004hroot@d50f037cce9d:/app# export GIT_PAGER=cat; grep -n 'add_xtriggers\|create_tables\|restart_check\|load_db_for_restart' cylc/flow/{task_pool.py,scheduler.py,workflow_db_mgr.py,rundb.py}; command -v flake8; ls tests/unit | grep -E 'config|scheduler'; git status --short
+[?2004lcylc/flow/task_pool.py:180:        self.xtrigger_mgr.add_xtriggers(self.config.xtrigger_collator)
+cylc/flow/task_pool.py:1073:        self.xtrigger_mgr.add_xtriggers(
+cylc/flow/scheduler.py:360:            self.workflow_db_mgr.restart_check()
+cylc/flow/scheduler.py:1299:            self.workflow_db_mgr.restart_check()
+cylc/flow/workflow_db_mgr.py:210:        return CylcWorkflowDAO(self.pri_path, create_tables=True)
+cylc/flow/workflow_db_mgr.py:818:    def restart_check(self) -> None:
+cylc/flow/workflow_db_mgr.py:916:        with CylcWorkflowDAO(db_file, create_tables=True) as pri_dao:
+cylc/flow/rundb.py:375:        create_tables: bool = False
+cylc/flow/rundb.py:385:            create_tables: If True, create the tables if they
+cylc/flow/rundb.py:399:        if create_tables:
+cylc/flow/rundb.py:400:            self.create_tables()
+cylc/flow/rundb.py:461:    def create_tables(self):
+/usr/local/bin/flake8
+test_config.py
+test_config_upgrader.py
+test_scheduler.py
+test_scheduler_cli.py
+ [31mM[m cylc/flow/cfgspec/workflow.py
+ [31mM[m cylc/flow/config.py
+ [31mM[m cylc/flow/rundb.py
+ [31mM[m cylc/flow/scheduler.py
+ [31mM[m cylc/flow/workflow_db_mgr.py
+ [31mM[m cylc/flow/xtrigger_mgr.py
+[31m??[m cylc/flow/xtrigger_book.py
+[?2004hroot@d50f037cce9d:/app# pytest -q tests/unit/test_xtrigger_mgr.py tests/unit/test_rundb.py tests/unit/test_workflow_db_mgr.py tests/unit/test_config.py tests/unit/test_scheduler.py > /tmp/xtrigger-tests.log 2>&1
+[?2004lflake8 cylc/flow/xtrigger_book.py cylc/flow/xtrigger_mgr.py cylc/flow/config.py cylc/flow/cfgspec/workflow.py cylc/flow/rundb.py cylc/flow/workflow_db_mgr.py cylc/flow/scheduler.py > /tmp/xtrigger-lint.log 2>&1; cat /tmp/xtrigger-lint.log; grep -n 'process_queued_ops\|load.*restart\|TaskPool(' cylc/flow/scheduler.py
+[?2004hroot@d50f037cce9d:/app# flake8 cylc/flow/xtrigger_book.py cylc/flow/xtrigger_mgr.py cylc/flow/config.py cylc/flow/cfgspec/workflow.py cylc/flow/rundb.py cylc/flow/workflow_db_mgr.py cylc/flow/scheduler.py > /tmp/xtrigger-lint.log 2>&1; cat /tmp/xtrigger-lint.log; grep -n 'process_queued_ops\|load.*restart\|TaskPool(' cylc/flow/scheduler.py
+[?2004lcylc/flow/xtrigger_book.py:40:80: E501 line too long (82 > 79 characters)
+cylc/flow/xtrigger_book.py:74:80: E501 line too long (80 > 79 characters)
+cylc/flow/xtrigger_mgr.py:733:13: SIM102 Use a single if-statement instead of nested if-statements
+cylc/flow/xtrigger_mgr.py:733:80: E501 line too long (80 > 79 characters)
+510:        self.pool = TaskPool(
+895:        await self.load_db_task_pool_for_restart(
+907:            self.xtrigger_mgr.load_xtrigger_for_restart)
+909:            self.pool.load_abs_outputs_for_restart)
+914:    async def load_db_task_pool_for_restart(self, tasks):
+963:                # `load_restart_task`, so this test may only return `True`
+967:                if itask := self.pool.load_restart_task(
+1013:        cause: Literal['reload'] | Literal['restart'],
+1259:            reload or restart so do not belong to a family and may have a blank
+1392:            load_type = "restart"
+1394:            load_type_num = f'{restart_num:02d}'
+1617:        self.workflow_db_mgr.process_queued_ops()
+2383:                        f"option --{opt}=reload is only valid for restart"
+[?2004hroot@d50f037cce9d:/app# tail -12 /tmp/xtrigger-tests.log; cat /tmp/xtrigger-lint.log; sed -n '495,545p' cylc/flow/scheduler.py; sed -n '818,842p' cylc/flow/workflow_db_mgr.py
+[?2004l            func_name="get_name",
+            func_args=[],
+            func_kwargs={}
+        )
+>       with pytest.raises(ValueError):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+/app/tests/unit/test_xtrigger_mgr.py:290: Failed
+=========================== short test summary info ============================
+FAILED tests/unit/test_xtrigger_mgr.py::test_callback_not_active - Failed: DI...
+=================== 1 failed, 218 passed, 1 xfailed in 5.58s ===================
+cylc/flow/xtrigger_book.py:40:80: E501 line too long (82 > 79 characters)
+cylc/flow/xtrigger_book.py:74:80: E501 line too long (80 > 79 characters)
+cylc/flow/xtrigger_mgr.py:733:13: SIM102 Use a single if-statement instead of nested if-statements
+cylc/flow/xtrigger_mgr.py:733:80: E501 line too long (80 > 79 characters)
+
+        self.broadcast_mgr.linearized_ancestors.update(
+            self.config.get_linearized_ancestors())
+        self.task_events_mgr.mail_interval = self.cylc_config['mail'][
+            "task event batch interval"]
+        self.task_events_mgr.mail_smtp = self._get_events_conf("smtp")
+        self.task_events_mgr.mail_footer = self._get_events_conf("footer")
+        self.task_events_mgr.workflow_cfg = self.config.cfg
+        if self.options.genref:
+            LOG.addHandler(ReferenceLogFileHandler(
+                self.config.get_ref_log_name()))
+        elif self.options.reftest:
+            LOG.addHandler(ReferenceLogFileHandler(
+                get_workflow_test_log_path(self.workflow)))
+
+        self.pool = TaskPool(
+            self.tokens,
+            self.config,
+            self.workflow_db_mgr,
+            self.task_events_mgr,
+            self.xtrigger_mgr,
+            self.data_store_mgr,
+            self.flow_mgr
+        )
+
+        self.data_store_mgr.initiate_data_model()
+
+        self.profiler.log_memory("scheduler.py: before load_tasks")
+        if self.is_restart:
+            await self._load_pool_from_db()
+            if self.restored_stop_task_id is not None:
+                self.pool.set_stop_task(self.restored_stop_task_id)
+        elif self.options.starttask:
+            self._load_pool_from_tasks()
+        else:
+            self._load_pool_from_point()
+
+        # BACK COMPAT: spawn the task pool out to RH limit on startup.
+        # Not strictly necessary, it will spawn ahead per main loop iteration,
+        # but useful back-compat for tests that expect this prior to
+        # https://github.com/cylc/cylc-flow/pull/7237
+        # URL: https://github.com/cylc/cylc-flow/issues/7359
+        # FROM: 8.6.x
+        # TO: 8.7.0
+        # REMOVE AT: >=8.8
+        self.pool.compute_runahead()
+        for _ in range(10):
+            # (Arbitrary limit to avoid infinite loop if something goes wrong)
+            if not self.pool.release_runahead_tasks():
+                for itask in self.pool.get_tasks():
+                    self.pool.queue_if_ready(itask)
+    def restart_check(self) -> None:
+        """Check & vacuum the runtime DB for a restart.
+
+        Increments the restart number in the DB. Sets self.n_restart.
+        """
+        if self.n_restart != 0:
+            # This will not raise unless the method is mistakenly called twice
+            raise RuntimeError("restart check must only happen once")
+        with self.get_pri_dao() as pri_dao:
+            pri_dao.vacuum()
+            self.n_restart = pri_dao.select_workflow_params_restart_count() + 1
+            self.put_workflow_params_1(self.KEY_RESTART_COUNT, self.n_restart)
+            self.process_queued_ops()
+
+    @classmethod
+    def _get_last_run_version(cls, pri_dao: CylcWorkflowDAO) -> 'Version':
+        """Return the version of Cylc this DB was last run with.
+
+        Args:
+            pri_dao: Open private database connection object.
+
+        """
+        try:
+            last_run_ver = pri_dao.connect().execute(
+                rf'''
+[?2004hroot@d50f037cce9d:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('cylc/flow/xtrigger_mgr.py')
+[?2004l[?2004h> s = p.read_text().replace('        with suppress(ValueError):\n            self.active.remove(sig)', '        self.active.remove(sig)')
+[?2004l[?2004h> s = s.replace('''            if self.proc_pool.put_command(ctx, callback=self.callback) is False:
+[?2004l[?2004h>                 # Some pools report refusal rather than invoking the callback.
+[?2004l[?2004h>                 if sig in self.active:
+[?2004l[?2004h>                     ctx.ret_code = 1
+[?2004l[?2004h>                     self.callback(ctx)''', '''            if (
+[?2004l[?2004h>                 self.proc_pool.put_command(ctx, callback=self.callback) is False
+[?2004l[?2004h>                 and sig in self.active
+[?2004l[?2004h>             ):
+[?2004l[?2004h>                 # Some pools report refusal rather than invoking the callback.
+[?2004l[?2004h>                 ctx.ret_code = 1
+[?2004l[?2004h>                 self.callback(ctx)''')
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> p = Path('cylc/flow/xtrigger_book.py')
+[?2004l[?2004h> s = p.read_text().replace(' difference', 'difference').replace(' as an error', 'as an error')
+[?2004l[?2004h> s = s.replace("            raise ValueError('xtrigger error delays must be non-negative numbers')", "            raise ValueError(\n                'xtrigger error delays must be non-negative numbers'\n            )")
+[?2004l[?2004h> s = s.replace('    """One consecutive-error series per signature, with at most one call out."""', '    """One consecutive-error series per signature, at most one call out."""')
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@d50f037cce9d:/app# pytest -q tests/unit/test_xtrigger_mgr.py tests/unit/test_rundb.py tests/unit/test_workflow_db_mgr.py > /tmp/xtrigger-tests.log 2>&1
+[?2004lflake8 cylc/flow/xtrigger_book.py cylc/flow/xtrigger_mgr.py; git diff --check
+[?2004hroot@d50f037cce9d:/app# flake8 cylc/flow/xtrigger_book.py cylc/flow/xtrigger_mgr.py; git diff --check
+[?2004l[1mcylc/flow/xtrigger_mgr.py[m[36m:[m734[36m:[m80[36m:[m [1m[31mE501[m line too long (80 > 79 characters)
+[?2004hroot@d50f037cce9d:/app# tail -4 /tmp/xtrigger-tests.log; sed -n '292,365p' tests/unit/test_xtrigger_mgr.py; sed -n '1,65p' tests/unit/test_config.py; head -12 cylc/flow/xtrigger_book.py
+[?2004l1 worker [28 items]
+
+............................                                             [100%]
+============================== 28 passed in 2.86s ==============================
+
+
+def test_callback_invalid_json(xtrigger_mgr):
+    """Test callback with invalid JSON."""
+    get_name = SubFuncContext(
+        label="get_name",
+        func_name="get_name",
+        func_args=[],
+        func_kwargs={}
+    )
+    get_name.out = "{no_quotes: \"mom!\"}"
+    xtrigger_mgr.active.append(get_name.get_signature())
+    xtrigger_mgr.callback(get_name)
+    # this means that the xtrigger was not satisfied
+    # TODO: this means site admins are only aware of this if they
+    #       look at the debug log. Is that OK?
+    assert not xtrigger_mgr.sat_xtrig
+
+
+def test_callback(xtrigger_mgr):
+    """Test callback."""
+    get_name = SubFuncContext(
+        label="get_name",
+        func_name="get_name",
+        func_args=[],
+        func_kwargs={}
+    )
+    get_name.out = "[\"True\", \"1\"]"
+    xtrigger_mgr.active.append(get_name.get_signature())
+    xtrigger_mgr.callback(get_name)
+    # this means that the xtrigger was satisfied
+    assert xtrigger_mgr.sat_xtrig
+# THIS FILE IS PART OF THE CYLC WORKFLOW ENGINE.
+# Copyright (C) Earth Sciences New Zealand & British Crown (Met Office)
+# & Contributors.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+from contextlib import suppress
+import logging
+from optparse import Values
+import os
+from pathlib import Path
+from textwrap import dedent
+from types import SimpleNamespace
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Type,
+)
+from unittest.mock import Mock
+
+import pytest
+
+from cylc.flow import (
+    CYLC_LOG,
+)
+from cylc.flow.config import WorkflowConfig
+from cylc.flow.cycling import loader
+from cylc.flow.cycling.iso8601 import ISO8601Point
+from cylc.flow.cycling.loader import (
+    INTEGER_CYCLING_TYPE,
+    ISO8601_CYCLING_TYPE,
+)
+from cylc.flow.exceptions import (
+    InputError,
+    PointParsingError,
+    WorkflowConfigError,
+    XtriggerConfigError,
+)
+from cylc.flow.parsec.exceptions import (
+    Jinja2Error,
+)
+from cylc.flow.scheduler_cli import RunOptions
+from cylc.flow.scripts.validate import ValidateOptions
+from cylc.flow.task_outputs import (
+    TASK_OUTPUT_SUCCEEDED,
+)
+from cylc.flow.wallclock import (
+    get_utc_mode,
+    set_utc_mode,
+)
+# THIS FILE IS PART OF THE CYLC WORKFLOW ENGINE.
+# Copyright (C) Earth Sciences New Zealand & British Crown (Met Office)
+# & Contributors. See COPYING for licensing details.
+"""Deterministic bookkeeping for consecutive xtrigger errors.
+
+The caller supplies all instants. Outstanding calls are persisted as the
+difference between calls and errors, so an interrupted call can be recovered
+as an error on restart.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+[?2004hroot@d50f037cce9d:/app# tail -5 /tmp/xtrigger-tests.log; grep -A35 'def terminate' cylc/flow/subprocpool.py; sed -n '290,330p' tests/unit/test_xtrigger_mgr.py
+[?2004lcreated: 1/1 worker
+1 worker [28 items]
+
+............................                                             [100%]
+============================== 28 passed in 2.86s ==============================
+    def terminate(self):
+        """Drain queue, and kill and process remaining child processes."""
+        self.close()
+        # Drain queue
+        while self.queuings:
+            ctx = self.queuings.popleft()[0]
+            ctx.err = self.ERR_WORKFLOW_STOPPING
+            ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+            self._run_command_exit(ctx)
+        # Kill remaining processes
+        for value in self.runnings:
+            proc = value[0]
+            if proc:
+                _killpg(proc, SIGKILL)
+        # Wait for child processes
+        self.process()
+        self.pipepoller.close()
+
+    def _poll_proc_pipes(
+        self, proc: 'Popen[bytes]', ctx: 'SubProcContext'
+    ) -> None:
+        """Poll STDOUT/ERR of proc and read some data if possible.
+
+        This helps to unblock the command by unblocking its pipes.
+        """
+        for handle in (proc.stdout, proc.stderr):
+            if handle and not handle.closed:
+                self.pipepoller.register(handle, selectors.EVENT_READ)
+        try:
+            while selection := self.pipepoller.select(0):
+                received_data: set[bool] = set()
+                for key, _event in selection:
+                    # If a file handle is readable, read something from it, add
+                    # results into the command context object's `.out` or
+                    # `.err`, whichever is relevant. To avoid blocking:
+                    # 1. Use `os.read` here instead of `file.read` to avoid any
+    with pytest.raises(ValueError):
+        xtrigger_mgr.callback(get_name)
+
+
+def test_callback_invalid_json(xtrigger_mgr):
+    """Test callback with invalid JSON."""
+    get_name = SubFuncContext(
+        label="get_name",
+        func_name="get_name",
+        func_args=[],
+        func_kwargs={}
+    )
+    get_name.out = "{no_quotes: \"mom!\"}"
+    xtrigger_mgr.active.append(get_name.get_signature())
+    xtrigger_mgr.callback(get_name)
+    # this means that the xtrigger was not satisfied
+    # TODO: this means site admins are only aware of this if they
+    #       look at the debug log. Is that OK?
+    assert not xtrigger_mgr.sat_xtrig
+
+
+def test_callback(xtrigger_mgr):
+    """Test callback."""
+    get_name = SubFuncContext(
+        label="get_name",
+        func_name="get_name",
+        func_args=[],
+        func_kwargs={}
+    )
+    get_name.out = "[\"True\", \"1\"]"
+    xtrigger_mgr.active.append(get_name.get_signature())
+    xtrigger_mgr.callback(get_name)
+    # this means that the xtrigger was satisfied
+    assert xtrigger_mgr.sat_xtrig
+[?2004hroot@d50f037cce9d:/app# python - <<'PY'
+[?2004l[?2004h> from tempfile import TemporaryDirectory
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> from cylc.flow.xtrigger_book import ErrorPolicy, XtriggerBook
+[?2004l[?2004h> from cylc.flow.rundb import CylcWorkflowDAO
+[?2004l[?2004h> from cylc.flow.workflow_db_mgr import WorkflowDatabaseManager
+[?2004l[?2004h> b = XtriggerBook(ErrorPolicy(2, [10, 20]))
+[?2004l[?2004h> b.called('a', 1)
+[?2004l[?2004h> assert not b.may_call('a', 100)
+[?2004l[?2004h> assert b.errored('a', 2).next_call == 12
+[?2004l[?2004h> assert not b.may_call('a', 11)
+[?2004l[?2004h> b.called('a', 12)
+[?2004l[?2004h> assert b.errored('a', 13).given_up
+[?2004l[?2004h> assert b.reconfigure(ErrorPolicy(3, [1])) == []
+[?2004l[?2004h> assert b.may_call('a', 14)
+[?2004l[?2004h> b.called('a', 14)
+[?2004l[?2004h> assert b.forgive('a') and b.rows() == [('a', 1, 0, None)]
+[?2004l[?2004h> b = XtriggerBook.from_rows(b.rows(), ErrorPolicy(1), 20)
+[?2004l[?2004h> assert b.rows() == [('a', 1, 1, 20)] and b.given_up() == ['a']
+[?2004l[?2004h> b.forgive('a')
+[?2004l[?2004h> b.called('a', 21)
+[?2004l[?2004h> assert b.answered('a', 22) and not b.rows()
+[?2004l[?2004h> with TemporaryDirectory() as tmp:
+[?2004l[?2004h>     dao = CylcWorkflowDAO(str(Path(tmp) / 'db'), create_tables=True)
+[?2004l[?2004h>     db = WorkflowDatabaseManager()
+[?2004l[?2004h>     db.pri_dao = dao
+[?2004l[?2004h>     db.pub_dao = CylcWorkflowDAO(str(Path(tmp) / 'pub'), create_tables=True)
+[?2004l[?2004h>     db.put_xtrigger_errors([('a', 1, 1, 2)])
+[?2004l[?2004h>     db.put_xtrigger_errors([('b', 2, 2, 3)])
+[?2004l[?2004h>     db.process_queued_ops()
+[?2004l[?2004h>     assert dao.select_xtrigger_errors_for_restart() == [('b', 2, 2, 3.0)]
+[?2004l[?2004h>     db.put_xtrigger_errors([])
+[?2004l[?2004h>     db.process_queued_ops()
+[?2004l[?2004h>     assert not dao.select_xtrigger_errors_for_restart()
+[?2004l[?2004h> print('Book transitions and database snapshots passed')
+[?2004l[?2004h> PY
+[?2004lBook transitions and database snapshots passed
+[?2004hroot@d50f037cce9d:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('cylc/flow/subprocpool.py')
+[?2004l[?2004h> s = p.read_text().replace('''            ctx = self.queuings.popleft()[0]
+[?2004l[?2004h>             ctx.err = self.ERR_WORKFLOW_STOPPING
+[?2004l[?2004h>             ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+[?2004l[?2004h>             self._run_command_exit(ctx)''', '''            (
+[?2004l[?2004h>                 ctx, bad_hosts, callback, callback_args,
+[?2004l[?2004h>                 callback_255, callback_255_args
+[?2004l[?2004h>             ) = self.queuings.popleft()
+[?2004l[?2004h>             ctx.err = self.ERR_WORKFLOW_STOPPING
+[?2004l[?2004h>             ctx.ret_code = self.RET_CODE_WORKFLOW_STOPPING
+[?2004l[?2004h>             self._run_command_exit(
+[?2004l[?2004h>                 ctx, bad_hosts=bad_hosts,
+[?2004l[?2004h>                 callback=callback, callback_args=callback_args,
+[?2004l[?2004h>                 callback_255=callback_255, callback_255_args=callback_255_args
+[?2004l[?2004h>             )''', 1)
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@d50f037cce9d:/app# pytest -q tests/unit > /tmp/xtrigger-all-tests.log 2>&1
+[?2004ltail -15 /tmp/xtrigger-all-tests.log; flake8 cylc/flow/xtrigger_book.py cylc/flow/xtrigger_mgr.py cylc/flow/subprocpool.py cylc/flow/config.py cylc/flow/cfgspec/workflow.py cylc/flow/rundb.py cylc/flow/workflow_db_mgr.py cylc/flow/scheduler.py; git diff --check
+[?2004hroot@d50f037cce9d:/app# tail -15 /tmp/xtrigger-all-tests.log; flake8 cylc/flow/xtrigger_book.py cylc/flow/xtrigger_mgr.py cylc/flow/subprocpool.py cylc/flow/config.py cylc/flow/cfgspec/workflow.py cylc/flow/rundb.py cylc/flow/workflow_db_mgr.py cylc/flow/scheduler.py; git diff --check
+[?2004lFAILED tests/unit/test_install.py::test_install_workflow__next_to_flow_file[None-None]
+FAILED tests/unit/test_install.py::test_reinstall_workflow - FileNotFoundErro...
+FAILED tests/unit/test_install.py::test_install_workflow_failif_reserved_name
+FAILED tests/unit/test_subprocpool.py::test__run_command_exit_rsync_fails - F...
+FAILED tests/unit/test_subprocpool.py::test_rsync_255_fail[True-ctx_kwargs0]
+FAILED tests/unit/test_host_select.py::test_get_metrics_no_hosts_error - Syst...
+FAILED tests/unit/test_hostuserutil.py::test_get_user - AssertionError: asser...
+FAILED tests/unit/main_loop/test_log_main_loop.py::test_plot - AssertionError...
+ERROR tests/unit/main_loop/test_log_db.py - ImportError while importing test ...
+ERROR tests/unit/post_install/test_log_vc_info.py::test_get_git_commit - subp...
+ERROR tests/unit/post_install/test_log_vc_info.py::test_get_status_git - subp...
+ERROR tests/unit/post_install/test_log_vc_info.py::test_get_vc_info_git - sub...
+ERROR tests/unit/post_install/test_log_vc_info.py::test_write_diff_git - subp...
+ERROR tests/unit/post_install/test_log_vc_info.py::test_main_git - subprocess...
+= 9 failed, 2375 passed, 6 skipped, 1 xfailed, 21 warnings, 6 errors in 26.97s =
+[1mcylc/flow/xtrigger_mgr.py[m[36m:[m734[36m:[m80[36m:[m [1m[31mE501[m line too long (80 > 79 characters)
+[?2004hroot@d50f037cce9d:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> p = Path('cylc/flow/xtrigger_mgr.py')
+[?2004l[?2004h> s = p.read_text().replace('''            if (
+[?2004l[?2004h>                 self.proc_pool.put_command(ctx, callback=self.callback) is False
+[?2004l[?2004h>                 and sig in self.active
+[?2004l[?2004h>             ):''', '''            accepted = self.proc_pool.put_command(ctx, callback=self.callback)
+[?2004l[?2004h>             if accepted is False and sig in self.active:''')
+[?2004l[?2004h> p.write_text(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@d50f037cce9d:/app# grep -A20 '^_.*test__run_command_exit_rsync_fails\|^_.*test_get_metrics_no_hosts_error\|^_.*test_install_workflow__next' /tmp/xtrigger-all-tests.log | head -65; grep -n 'FileNotFoundError\|ModuleNotFoundError\|ImportError' /tmp/xtrigger-all-tests.log | head -12; grep -n 'WorkflowConfig(' tests/unit/test_config.py | head
+[?2004l_____________ test_install_workflow__next_to_flow_file[None-None] ______________
+[gw0] linux -- Python 3.12.14 /usr/local/bin/python3.12
+
+flow_file = None, expected_exc = None
+tmp_run_dir = <function _tmp_run_dir.<locals>.__tmp_run_dir at 0x7c297c7d7ce0>
+tmp_src_dir = <function _tmp_src_dir.<locals>.__tmp_src_dir at 0x7c297c7d7d80>
+prevent_symlinking = None
+
+    @pytest.mark.parametrize(
+        'flow_file, expected_exc',
+        [
+            (WorkflowFiles.FLOW_FILE, WorkflowFilesError),
+            (WorkflowFiles.SUITE_RC, WorkflowFilesError),
+            (None, None)
+        ]
+    )
+    def test_install_workflow__next_to_flow_file(
+        flow_file: Optional[str],
+        expected_exc: Optional[Type[Exception]],
+        tmp_run_dir: Callable,
+        tmp_src_dir: Callable,
+--
+______________________ test__run_command_exit_rsync_fails ______________________
+[gw0] linux -- Python 3.12.14 /usr/local/bin/python3.12
+
+mock_ctx = <function mock_ctx.<locals>.inner_ at 0x7c297c874220>
+
+    def test__run_command_exit_rsync_fails(mock_ctx):
+        """It updates the list of badhosts"""
+        badhosts = {'foo', 'bar'}
+        ctx = mock_ctx(cmd=['rsync'], ret_code=42, cmd_key='file-install')
+>       SubProcPool._run_command_exit(
+            ctx=ctx,
+            bad_hosts=badhosts,
+            callback=print,
+            callback_args=[
+                {
+                    'name': 'Magrathea',
+                    'ssh command': 'ssh',
+                    'rsync command': 'rsync command',
+                },
+                'Welcome to Magrathea',
+            ],
+--
+_______________________ test_get_metrics_no_hosts_error ________________________
+[gw0] linux -- Python 3.12.14 /usr/local/bin/python3.12
+
+command = ['ssh', '-oBatchMode=yes', '-oConnectTimeout=10', 'not-a-host', 'env', 'CYLC_VERSION=8.7.0', ...]
+stdin = 19, stdin_str = 'null', capture_process = True, capture_status = True
+manage = False, text = True
+
+    async def run_cmd(
+        command,
+        stdin=None,
+        stdin_str=None,
+        capture_process=False,
+        capture_status=False,
+        manage=False,
+        text=True,
+    ):
+        """Run a given cylc command on another host.
+    
+        Arguments:
+            command (list):
+                command inclusive of all opts and args required to run via ssh.
+46:ImportError while importing test module '/app/tests/unit/main_loop/test_log_db.py'.
+56:E   ModuleNotFoundError: No module named 'sqlparse'
+792:E                   FileNotFoundError: [Errno 2] No such file or directory: 'rsync'
+794:/usr/local/lib/python3.12/subprocess.py:1955: FileNotFoundError
+1016:E                   FileNotFoundError: [Errno 2] No such file or directory: 'rsync'
+1018:/usr/local/lib/python3.12/subprocess.py:1955: FileNotFoundError
+1223:E                   FileNotFoundError: [Errno 2] No such file or directory: 'rsync'
+1225:/usr/local/lib/python3.12/subprocess.py:1955: FileNotFoundError
+1438:E                   FileNotFoundError: [Errno 2] No such file or directory: 'rsync'
+1440:/usr/local/lib/python3.12/subprocess.py:1955: FileNotFoundError
+1651:E                   FileNotFoundError: [Errno 2] No such file or directory: 'ssh'
+1653:/usr/local/lib/python3.12/subprocess.py:1955: FileNotFoundError
+106:        workflow_config = WorkflowConfig(
+137:            WorkflowConfig(
+170:            WorkflowConfig(workflow="capybara_workflow", fpath=flow_file,
+201:            WorkflowConfig(
+255:    config = WorkflowConfig(
+829:    cfg = WorkflowConfig(id_, flow_file, options=RunOptions(**opts))
+1045:        WorkflowConfig(
+1083:        WorkflowConfig(workflow=reg, fpath=flow_file, options=Values())
+1086:            WorkflowConfig(workflow=reg, fpath=flow_file, options=Values())
+1103:    config = WorkflowConfig(
+[?2004hroot@d50f037cce9d:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> from tempfile import TemporaryDirectory
+[?2004l[?2004h> from cylc.flow.config import WorkflowConfig
+[?2004l[?2004h> from cylc.flow.scripts.validate import ValidateOptions
+[?2004l[?2004h> from cylc.flow.exceptions import WorkflowConfigError
+[?2004l[?2004h> with TemporaryDirectory() as tmp:
+[?2004l[?2004h>     f = Path(tmp) / 'flow.cylc'
+[?2004l[?2004h>     text = '''[scheduling]
+[?2004l[?2004h>     cycling mode = integer
+[?2004l[?2004h>     initial cycle point = 1
+[?2004l[?2004h>     xtrigger error limit = 3
+[?2004l[?2004h>     xtrigger error delays = PT1M, 2*PT5M
+[?2004l[?2004h>     [[graph]]
+[?2004l[?2004h>         P1 = foo
+[?2004l[?2004h> '''
+[?2004l[?2004h>     f.write_text(text)
+[?2004l[?2004h>     c = WorkflowConfig('example', str(f), ValidateOptions())
+[?2004l[?2004h>     assert c.xtrigger_collator.error_policy.limit == 3
+[?2004l[?2004h>     assert c.xtrigger_collator.error_policy.delays == (60., 300., 300.)
+[?2004l[?2004h>     f.write_text(text.replace('limit = 3', 'limit = 0'))
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         WorkflowConfig('example', str(f), ValidateOptions())
+[?2004l[?2004h>     except WorkflowConfigError:
+[?2004l[?2004h>         pass
+[?2004l[?2004h>     else:
+[?2004l[?2004h>         raise AssertionError('Invalid limit accepted')
+[?2004l[?2004h> print('Configuration policy smoke tests passed')
+[?2004l[?2004h> PY
+[?2004lTraceback (most recent call last):
+  File "<stdin>", line 17, in <module>
+  File "/app/cylc/flow/config.py", line 593, in __init__
+    self._check_implicit_tasks()
+  File "/app/cylc/flow/config.py", line 959, in _check_implicit_tasks
+    raise WorkflowConfigError(msg)
+cylc.flow.exceptions.WorkflowConfigError: implicit tasks detected (no entry under [runtime]):
+    * foo
+To allow implicit tasks, use 'flow.cylc[scheduler]allow implicit tasks'
+[?2004hroot@d50f037cce9d:/app# flake8 cylc/flow/xtrigger_book.py cylc/flow/xtrigger_mgr.py cylc/flow/subprocpool.py cylc/flow/config.py cylc/flow/cfgspec/workflow.py cylc/flow/rundb.py cylc/flow/workflow_db_mgr.py cylc/flow/scheduler.py; git diff --check
+[?2004l[?2004hroot@d50f037cce9d:/app# pytest -q tests/unit/test_xtrigger_mgr.py tests/unit/test_rundb.py tests/unit/test_workflow_db_mgr.py tests/unit/test_config.py tests/unit/test_scheduler.py > /tmp/xtrigger-final-tests.log 2>&1
+[?2004l[?2004hroot@d50f037cce9d:/app# python - <<'PY'
+[?2004l[?2004h> from pathlib import Path
+[?2004l[?2004h> from tempfile import TemporaryDirectory
+[?2004l[?2004h> from cylc.flow.config import WorkflowConfig
+[?2004l[?2004h> from cylc.flow.scripts.validate import ValidateOptions
+[?2004l[?2004h> from cylc.flow.exceptions import WorkflowConfigError
+[?2004l[?2004h> with TemporaryDirectory() as tmp:
+[?2004l[?2004h>     f = Path(tmp) / 'flow.cylc'
+[?2004l[?2004h>     text = '''[scheduling]
+[?2004l[?2004h>     cycling mode = integer
+[?2004l[?2004h>     initial cycle point = 1
+[?2004l[?2004h>     xtrigger error limit = 3
+[?2004l[?2004h>     xtrigger error delays = PT1M, 2*PT5M
+[?2004l[?2004h>     [[graph]]
+[?2004l[?2004h>         P1 = foo
+[?2004l[?2004h> [runtime]
+[?2004l[?2004h>     [[foo]]
+[?2004l[?2004h> '''
+[?2004l[?2004h>     f.write_text(text)
+[?2004l[?2004h>     c = WorkflowConfig('example', str(f), ValidateOptions())
+[?2004l[?2004h>     assert c.xtrigger_collator.error_policy.limit == 3
+[?2004l[?2004h>     assert c.xtrigger_collator.error_policy.delays == (60., 300., 300.)
+[?2004l[?2004h>     f.write_text(text.replace('limit = 3', 'limit = 0'))
+[?2004l[?2004h>     try:
+[?2004l[?2004h>         WorkflowConfig('example', str(f), ValidateOptions())
+[?2004l[?2004h>     except WorkflowConfigError as exc:
+[?2004l[?2004h>         assert 'xtrigger error limit' in str(exc)
+[?2004l[?2004h>     else:
+[?2004l[?2004h>         raise AssertionError('Invalid limit accepted')
+[?2004l[?2004h> print('Configuration policy smoke tests passed')
+[?2004l[?2004h> PY
+[?2004lConfiguration policy smoke tests passed
+[?2004hroot@d50f037cce9d:/app# tail -5 /tmp/xtrigger-final-tests.log; git status --short
+[?2004l..........................x............................................. [ 32%]
+........................................................................ [ 65%]
+........................................................................ [ 98%]
+....                                                                     [100%]
+======================== 219 passed, 1 xfailed in 5.43s ========================
+ [31mM[m cylc/flow/cfgspec/workflow.py
+ [31mM[m cylc/flow/config.py
+ [31mM[m cylc/flow/rundb.py
+ [31mM[m cylc/flow/scheduler.py
+ [31mM[m cylc/flow/subprocpool.py
+ [31mM[m cylc/flow/workflow_db_mgr.py
+ [31mM[m cylc/flow/xtrigger_mgr.py
+[31m??[m cylc/flow/xtrigger_book.py
+[?2004hroot@d50f037cce9d:/app# 

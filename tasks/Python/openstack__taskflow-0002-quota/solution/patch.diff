@@ -1,0 +1,1042 @@
+diff --git a/releasenotes/notes/retry-quota-3c6f0a9e2b7d4185.yaml b/releasenotes/notes/retry-quota-3c6f0a9e2b7d4185.yaml
+new file mode 100644
+index 0000000..eb9cffd
+--- /dev/null
++++ b/releasenotes/notes/retry-quota-3c6f0a9e2b7d4185.yaml
+@@ -0,0 +1,11 @@
++---
++features:
++  - |
++    A new ``retry_quota`` engine option accepts a
++    ``taskflow.types.quota.RetryQuota``. Its pools group retry controllers by
++    name and bound their retries across flows and engines: an allowance of
++    retries per streak (made whole again when the flow succeeds), a growing
++    delay between retries, and a cost-weighted capacity per window of time.
++    A quota can be written down and picked up again after a restart, and a
++    controller the quota refuses fails with the new
++    ``taskflow.exceptions.RetryQuotaExhausted``.
+diff --git a/taskflow/engines/action_engine/actions/retry.py b/taskflow/engines/action_engine/actions/retry.py
+index 5b6eb4b..c793d65 100644
+--- a/taskflow/engines/action_engine/actions/retry.py
++++ b/taskflow/engines/action_engine/actions/retry.py
+@@ -12,18 +12,50 @@
+ #    License for the specific language governing permissions and limitations
+ #    under the License.
+ 
++import time
++
++import futurist
++
+ from taskflow.engines.action_engine.actions import base
++from taskflow.engines.action_engine import executor as ex
++from taskflow import exceptions as exc
+ from taskflow import retry as retry_atom
+ from taskflow import states
+ from taskflow.types import failure
++from taskflow.types import quota as qu
+ 
+ 
+ class RetryAction(base.Action):
+     """An action that handles executing, state changes, ... of retry atoms."""
+ 
+-    def __init__(self, storage, notifier, retry_executor):
++    def __init__(self, storage, notifier, retry_executor, quota=None):
+         super().__init__(storage, notifier)
+         self._retry_executor = retry_executor
++        self._quota = quota
++
++    def _governed(self, retry):
++        return self._quota is not None and self._quota.governs(retry.name)
++
++    def _admit(self, retry):
++        """Asks the quota whether this execution of the retry may go ahead.
++
++        Returns ``None`` when it may, or the reason it was refused.
++        """
++        flow = self._storage.flow_uuid
++        view = self._quota.view(flow, retry.name)
++        if view is None or view.stage in (
++            qu.QuotaStage.CLEARED,
++            qu.QuotaStage.RUNNING,
++        ):
++            return None
++        if view.stage is qu.QuotaStage.EXHAUSTED:
++            return 'exhausted'
++        delay = view.eligible_at - time.time()
++        if delay > 0:
++            time.sleep(delay)
++        if self._quota.start(flow, retry.name, time.time()):
++            return None
++        return 'no_capacity'
+ 
+     def _get_retry_args(self, retry, revert=False, addons=None):
+         if revert:
+@@ -73,6 +105,18 @@ class RetryAction(base.Action):
+ 
+     def schedule_execution(self, retry):
+         self.change_state(retry, states.RUNNING)
++        if self._governed(retry):
++            reason = self._admit(retry)
++            if reason is not None:
++                refusal = exc.RetryQuotaExhausted(
++                    retry.name, self._storage.flow_uuid, reason
++                )
++                fut = futurist.Future()
++                fut.set_result(
++                    (ex.EXECUTED, failure.Failure.from_exception(refusal))
++                )
++                fut.atom = retry
++                return fut
+         return self._retry_executor.execute_retry(
+             retry, self._get_retry_args(retry)
+         )
+@@ -101,4 +145,20 @@ class RetryAction(base.Action):
+     def on_failure(self, retry, atom, last_failure):
+         self._storage.save_retry_failure(retry.name, atom.name, last_failure)
+         arguments = self._get_retry_args(retry)
+-        return retry.on_failure(**arguments)
++        decision = retry.on_failure(**arguments)
++        if not self._governed(retry):
++            return decision
++        flow = self._storage.flow_uuid
++        view = self._quota.view(flow, retry.name)
++        if decision != retry_atom.RETRY:
++            if view is not None and view.stage is qu.QuotaStage.RUNNING:
++                self._quota.release(flow, retry.name, time.time())
++            return decision
++        if view is not None and view.stage is qu.QuotaStage.WAITING:
++            # This attempt's failure was already recorded.
++            return decision
++        if view is None or view.stage is not qu.QuotaStage.EXHAUSTED:
++            view = self._quota.fail(flow, retry.name, time.time())
++        if view.is_closed:
++            return retry_atom.REVERT
++        return decision
+diff --git a/taskflow/engines/action_engine/engine.py b/taskflow/engines/action_engine/engine.py
+index a2e35f1..3d0b8c0 100644
+--- a/taskflow/engines/action_engine/engine.py
++++ b/taskflow/engines/action_engine/engine.py
+@@ -16,6 +16,7 @@ import collections
+ import contextlib
+ import itertools
+ import threading
++import time
+ 
+ from automaton import runners
+ from concurrent import futures
+@@ -36,6 +37,7 @@ from taskflow import logging
+ from taskflow import states
+ from taskflow import storage
+ from taskflow.types import failure
++from taskflow.types import quota as qu
+ from taskflow.utils import misc
+ 
+ LOG = logging.getLogger(__name__)
+@@ -131,6 +133,14 @@ class ActionEngine(base.Engine):
+     |                      | instead of reverting  |      |            |
+     |                      | and/or retrying.      |      |            |
+     +----------------------+-----------------------+------+------------+
++    | ``retry_quota``      | A retry quota whose   | obj  | ``None``   |
++    |                      | pools govern the      |      |            |
++    |                      | retry controllers of  |      |            |
++    |                      | the flow, by name     |      |            |
++    |                      | (see the              |      |            |
++    |                      | ``taskflow.types.     |      |            |
++    |                      | quota`` module).      |      |            |
++    +----------------------+-----------------------+------+------------+
+     | ``inject_transient`` | When true, values     | bool | ``True``   |
+     |                      | that are local to     |      |            |
+     |                      | each atoms scope      |      |            |
+@@ -195,6 +205,14 @@ class ActionEngine(base.Engine):
+         self._gather_statistics = strutils.bool_from_string(
+             self._options.get('gather_statistics', True)
+         )
++        self._retry_quota = self._options.get('retry_quota')
++        if self._retry_quota is not None and not isinstance(
++            self._retry_quota, qu.RetryQuota
++        ):
++            raise TypeError(
++                "The retry_quota option must be a RetryQuota, not %r"
++                % (type(self._retry_quota).__name__,)
++            )
+         self._statistics = {}
+ 
+     @_pre_check(
+@@ -213,6 +231,32 @@ class ActionEngine(base.Engine):
+     def statistics(self):
+         return self._statistics
+ 
++    @property
++    def retry_quota(self):
++        """The retry quota given in the engine options (or ``None``)."""
++        return self._retry_quota
++
++    def _settle_retry_quota(self):
++        # A run that ends with the flow in SUCCESS closes the streak of every
++        # governed retry controller of the flow; any other ending hands back
++        # the retries that were left running.
++        quota = self._retry_quota
++        if quota is None or self._runtime is None:
++            return
++        flow = self.storage.flow_uuid
++        succeeded = self.storage.get_flow_state() == states.SUCCESS
++        now = time.time()
++        for retry in self._runtime.iterate_retries():
++            if not quota.governs(retry.name):
++                continue
++            view = quota.view(flow, retry.name)
++            if view is None or view.is_closed:
++                continue
++            if succeeded:
++                quota.clear(flow, retry.name, now)
++            elif view.stage is qu.QuotaStage.RUNNING:
++                quota.release(flow, retry.name, now)
++
+     @property
+     def compilation(self):
+         """The compilation result.
+@@ -365,6 +409,7 @@ class ActionEngine(base.Engine):
+                             )
+                             failure.Failure.reraise_if_any(er_failures)
+             finally:
++                self._settle_retry_quota()
+                 if w is not None:
+                     w.stop()
+                     self._statistics['active_for'] = w.elapsed()
+diff --git a/taskflow/engines/action_engine/runtime.py b/taskflow/engines/action_engine/runtime.py
+index 8b72f8d..c1c8e43 100644
+--- a/taskflow/engines/action_engine/runtime.py
++++ b/taskflow/engines/action_engine/runtime.py
+@@ -202,7 +202,10 @@ class Runtime:
+     @misc.cachedproperty
+     def retry_action(self):
+         return ra.RetryAction(
+-            self._storage, self._atom_notifier, self._retry_executor
++            self._storage,
++            self._atom_notifier,
++            self._retry_executor,
++            quota=self._options.get('retry_quota'),
+         )
+ 
+     @misc.cachedproperty
+diff --git a/taskflow/exceptions.py b/taskflow/exceptions.py
+index ba9f7ed..058bb10 100644
+--- a/taskflow/exceptions.py
++++ b/taskflow/exceptions.py
+@@ -167,6 +167,34 @@ class InvalidState(ExecutionFailure):
+     """Raised when a invalid state transition is attempted while executing."""
+ 
+ 
++class RetryQuotaExhausted(ExecutionFailure):
++    """Raised when a retry quota does not let a retry controller run.
++
++    :param retry: the name of the retry controller that was refused.
++    :param flow: the flow (the uuid of its flow detail) the controller
++                 belongs to.
++    :param reason: why the quota refused it, ``'exhausted'`` or
++                   ``'no_capacity'``.
++    """
++
++    #: Exception message template used when creating an actual message.
++    MESSAGE_TPL = (
++        "Retry '%(retry)s' of flow '%(flow)s' was refused by its retry"
++        " quota (%(reason)s)"
++    )
++
++    def __init__(self, retry, flow, reason, cause=None):
++        message = self.MESSAGE_TPL % {
++            'retry': retry,
++            'flow': flow,
++            'reason': reason,
++        }
++        super().__init__(message, cause=cause)
++        self.retry = retry
++        self.flow = flow
++        self.reason = reason
++
++
+ # Other errors that do not fit the above categories (at the current time).
+ 
+ 
+diff --git a/taskflow/types/quota.py b/taskflow/types/quota.py
+new file mode 100644
+index 0000000..a366382
+--- /dev/null
++++ b/taskflow/types/quota.py
+@@ -0,0 +1,776 @@
++#    Licensed under the Apache License, Version 2.0 (the "License"); you may
++#    not use this file except in compliance with the License. You may obtain
++#    a copy of the License at
++#
++#         http://www.apache.org/licenses/LICENSE-2.0
++#
++#    Unless required by applicable law or agreed to in writing, software
++#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++#    License for the specific language governing permissions and limitations
++#    under the License.
++
++"""Retry quotas: a retry allowance shared by retry controllers and engines.
++
++A retry controller (:py:class:`~taskflow.retry.Retry`) decides, inside one
++flow, whether a failure of its subflow is worth retrying. A
++:py:class:`.RetryQuota` decides how many retries a controller may use in a
++row before it is exhausted, how long it waits between them, and how much
++retry capacity a group of controllers may use in a window of time, across
++flows, engines and restarts of the process.
++
++The quota does not consult the system time: every operation that depends on
++time takes the current instant as an argument. The action engine passes
++``time.time()``.
++"""
++
++import collections.abc
++import enum
++import hashlib
++import json
++import math
++import threading
++
++from taskflow import exceptions as exc
++
++__all__ = (
++    'QuotaPool',
++    'QuotaStage',
++    'QuotaView',
++    'RetryQuota',
++)
++
++_HEADER = b'taskflow.retry-quota.v1'
++_TALLY_KEYS = ('started', 'failed', 'cleared', 'released', 'exhausted')
++_REPORT_KEYS = ('waiting', 'running', 'cleared', 'exhausted')
++
++
++@enum.unique
++class QuotaStage(str, enum.Enum):
++    """The stage of a retry controller's entry in a retry quota."""
++
++    WAITING = 'waiting'
++    """A streak is open and its next retry has not started."""
++
++    RUNNING = 'running'
++    """A streak is open and one of its retries is running."""
++
++    CLEARED = 'cleared'
++    """The last streak ended because the flow succeeded."""
++
++    EXHAUSTED = 'exhausted'
++    """The quota stopped retrying the controller."""
++
++
++_OPEN = frozenset([QuotaStage.WAITING, QuotaStage.RUNNING])
++
++
++def _is_int(value):
++    return isinstance(value, int) and not isinstance(value, bool)
++
++
++def _is_number(value):
++    return isinstance(value, (int, float)) and not isinstance(value, bool)
++
++
++class QuotaPool:
++    """A group of retry controllers sharing an allowance and a capacity.
++
++    Every retry a controller of the pool starts costs that controller's
++    cost in capacity units, and the pool may hand out ``capacity`` units in
++    each window of ``window`` seconds.
++    """
++
++    __slots__ = (
++        '_name',
++        '_retries',
++        '_max_retries',
++        '_capacity',
++        '_window',
++        '_delay',
++        '_max_delay',
++        '_costs',
++        '_frozen',
++    )
++
++    def __init__(
++        self,
++        name,
++        retries,
++        max_retries=3,
++        capacity=10,
++        window=60,
++        delay=1,
++        max_delay=60,
++        costs=None,
++    ):
++        if not isinstance(name, str) or not name:
++            raise ValueError("A quota pool needs a non-empty name")
++        if isinstance(retries, str):
++            raise ValueError(
++                "Pool %r: retries must be a collection of retry"
++                " names, not a string" % name
++            )
++        try:
++            retries = tuple(retries)
++        except TypeError:
++            raise ValueError("Pool %r: retries must be iterable" % name)
++        if not retries:
++            raise ValueError("Pool %r governs no retry" % name)
++        for retry in retries:
++            if not isinstance(retry, str) or not retry:
++                raise ValueError("Pool %r has an invalid retry name" % name)
++        if len(set(retries)) != len(retries):
++            raise ValueError("Pool %r names a retry twice" % name)
++        if not _is_int(max_retries) or max_retries < 0:
++            raise ValueError("max_retries must be an integer of at least 0")
++        if not _is_int(capacity) or capacity < 1:
++            raise ValueError("capacity must be an integer of at least 1")
++        if not _is_number(window) or window <= 0:
++            raise ValueError("window must be a number above 0")
++        if not _is_number(delay) or delay < 0:
++            raise ValueError("delay must be a number of at least 0")
++        if not _is_number(max_delay) or max_delay < delay:
++            raise ValueError("max_delay must be a number not below delay")
++        if costs is None:
++            costs = {}
++        if not isinstance(costs, collections.abc.Mapping):
++            raise ValueError("costs must be a mapping or None")
++        resolved = dict.fromkeys(retries, 1)
++        for retry, cost in costs.items():
++            if retry not in resolved:
++                raise ValueError(
++                    "Pool %r gives a cost to %r, which it does not"
++                    " govern" % (name, retry)
++                )
++            if not _is_int(cost) or cost < 1 or cost > capacity:
++                raise ValueError(
++                    "The cost of %r must be an integer from 1 to the"
++                    " pool capacity" % (retry,)
++                )
++            resolved[retry] = cost
++        self._name = name
++        self._retries = retries
++        self._max_retries = max_retries
++        self._capacity = capacity
++        self._window = window
++        self._delay = delay
++        self._max_delay = max_delay
++        self._costs = resolved
++        self._frozen = True
++
++    def __setattr__(self, key, value):
++        if getattr(self, '_frozen', False):
++            raise AttributeError("A quota pool can not be changed")
++        object.__setattr__(self, key, value)
++
++    def __delattr__(self, key):
++        raise AttributeError("A quota pool can not be changed")
++
++    @property
++    def name(self):
++        return self._name
++
++    @property
++    def retries(self):
++        return self._retries
++
++    @property
++    def max_retries(self):
++        return self._max_retries
++
++    @property
++    def capacity(self):
++        return self._capacity
++
++    @property
++    def window(self):
++        return self._window
++
++    @property
++    def delay(self):
++        return self._delay
++
++    @property
++    def max_delay(self):
++        return self._max_delay
++
++    @property
++    def costs(self):
++        return dict(self._costs)
++
++    def cost_of(self, retry):
++        """The capacity units one retry of the given controller costs."""
++        try:
++            return self._costs[retry]
++        except KeyError:
++            raise KeyError(retry)
++
++    def delay_before(self, retry):
++        """The wait before the given retry of a streak (1 for the first)."""
++        if not _is_int(retry) or retry < 1:
++            raise ValueError("retry must be an integer of at least 1")
++        return min(self._max_delay, self._delay * retry)
++
++    def window_of(self, now):
++        """The index of the capacity window that contains the instant."""
++        return math.floor(now / self._window)
++
++    def _key(self):
++        return (
++            self._name,
++            self._retries,
++            self._max_retries,
++            self._capacity,
++            self._window,
++            self._delay,
++            self._max_delay,
++            tuple(sorted(self._costs.items())),
++        )
++
++    def __eq__(self, other):
++        if not isinstance(other, QuotaPool):
++            return NotImplemented
++        return self._key() == other._key()
++
++    def __ne__(self, other):
++        result = self.__eq__(other)
++        if result is NotImplemented:
++            return result
++        return not result
++
++    def __hash__(self):
++        return hash(self._key())
++
++    def __repr__(self):
++        return (
++            "QuotaPool(name=%r, retries=%r, max_retries=%r, capacity=%r,"
++            " window=%r, delay=%r, max_delay=%r, costs=%r)"
++            % (
++                self._name,
++                self._retries,
++                self._max_retries,
++                self._capacity,
++                self._window,
++                self._delay,
++                self._max_delay,
++                self._costs,
++            )
++        )
++
++
++class QuotaView:
++    """A snapshot of one entry of a retry quota."""
++
++    __slots__ = (
++        'flow',
++        'retry',
++        'pool',
++        'stage',
++        'used',
++        'eligible_at',
++        'started_at',
++    )
++
++    def __init__(
++        self, flow, retry, pool, stage, used, eligible_at, started_at
++    ):
++        object.__setattr__(self, 'flow', flow)
++        object.__setattr__(self, 'retry', retry)
++        object.__setattr__(self, 'pool', pool)
++        object.__setattr__(self, 'stage', stage)
++        object.__setattr__(self, 'used', used)
++        object.__setattr__(self, 'eligible_at', eligible_at)
++        object.__setattr__(self, 'started_at', started_at)
++
++    def __setattr__(self, key, value):
++        raise AttributeError("A quota view can not be changed")
++
++    @property
++    def is_open(self):
++        return self.stage in _OPEN
++
++    @property
++    def is_closed(self):
++        return self.stage not in _OPEN
++
++    def __eq__(self, other):
++        if not isinstance(other, QuotaView):
++            return NotImplemented
++        return all(getattr(self, k) == getattr(other, k) for k in self.__slots__)
++
++    def __hash__(self):
++        return hash(tuple(getattr(self, k) for k in self.__slots__))
++
++    def __repr__(self):
++        return (
++            "QuotaView(flow=%r, retry=%r, pool=%r, stage=%r, used=%r,"
++            " eligible_at=%r, started_at=%r)"
++            % (
++                self.flow,
++                self.retry,
++                self.pool,
++                self.stage.value,
++                self.used,
++                self.eligible_at,
++                self.started_at,
++            )
++        )
++
++
++class _Entry:
++    __slots__ = (
++        'flow',
++        'retry',
++        'pool',
++        'stage',
++        'used',
++        'eligible_at',
++        'started_at',
++    )
++
++    def __init__(self, flow, retry, pool, stage, used, eligible_at, started_at):
++        self.flow = flow
++        self.retry = retry
++        self.pool = pool
++        self.stage = stage
++        self.used = used
++        self.eligible_at = eligible_at
++        self.started_at = started_at
++
++    def view(self):
++        return QuotaView(
++            self.flow,
++            self.retry,
++            self.pool,
++            self.stage,
++            self.used,
++            self.eligible_at,
++            self.started_at,
++        )
++
++    def dump(self):
++        return [
++            self.flow,
++            self.retry,
++            self.pool,
++            self.stage.value,
++            self.used,
++            self.eligible_at,
++            self.started_at,
++        ]
++
++    @classmethod
++    def load(cls, raw):
++        if not isinstance(raw, list) or len(raw) != 7:
++            raise ValueError("bad entry")
++        flow, retry, pool, stage, used, eligible_at, started_at = raw
++        if not isinstance(flow, str) or not isinstance(retry, str):
++            raise ValueError("bad entry")
++        if not retry:
++            raise ValueError("bad entry")
++        if pool is not None and not isinstance(pool, str):
++            raise ValueError("bad entry")
++        stage = QuotaStage(stage)
++        if not _is_int(used) or used < 0 or not _is_number(eligible_at):
++            raise ValueError("bad entry")
++        if started_at is not None and not _is_number(started_at):
++            raise ValueError("bad entry")
++        if (started_at is None) == (stage is QuotaStage.RUNNING):
++            raise ValueError("bad entry")
++        return cls(flow, retry, pool, stage, used, eligible_at, started_at)
++
++
++class RetryQuota:
++    """A retry allowance for retry controllers, shared by every flow.
++
++    Each ``(flow, retry)`` pair has at most one entry. An entry opens a
++    streak at the first failure its controller decides to retry, and the
++    streak closes when the flow succeeds or when the quota exhausts the
++    controller.
++    """
++
++    def __init__(self, pools=()):
++        self._pools = {}
++        self._owner = {}
++        for pool in pools:
++            if not isinstance(pool, QuotaPool):
++                raise ValueError("pools must be QuotaPool instances")
++            if pool.name in self._pools:
++                raise ValueError("Two quota pools are named %r" % pool.name)
++            for retry in pool.retries:
++                if retry in self._owner:
++                    raise ValueError(
++                        "Retry %r belongs to more than one pool" % retry
++                    )
++                self._owner[retry] = pool.name
++            self._pools[pool.name] = pool
++        self._entries = {}
++        # pool name -> [window index, capacity units used in that window]
++        self._usage = {}
++        self._tallies = dict.fromkeys(_TALLY_KEYS, 0)
++        self._lock = threading.RLock()
++
++    # -- configuration -------------------------------------------------
++
++    @property
++    def pools(self):
++        return tuple(self._pools.values())
++
++    def pool(self, name):
++        return self._pools.get(name)
++
++    def pool_for(self, retry):
++        name = self._owner.get(retry)
++        if name is None:
++            return None
++        return self._pools[name]
++
++    def governs(self, retry):
++        return retry in self._owner
++
++    # -- lifecycle -----------------------------------------------------
++
++    def fail(self, flow, retry, now):
++        """Record a failure the controller decided to retry."""
++        with self._lock:
++            pool = self.pool_for(retry)
++            if pool is None:
++                raise KeyError(retry)
++            key = (flow, retry)
++            entry = self._entries.get(key)
++            if entry is None:
++                entry = _Entry(
++                    flow, retry, pool.name, QuotaStage.WAITING, 0, now, None
++                )
++                self._entries[key] = entry
++            elif entry.stage is QuotaStage.CLEARED:
++                entry.used = 0
++            elif entry.stage is not QuotaStage.RUNNING:
++                raise ValueError(
++                    "Retry %r of flow %r has no retry running (it is %s)"
++                    % (retry, flow, entry.stage.value)
++                )
++            self._tallies['failed'] += 1
++            entry.pool = pool.name
++            entry.started_at = None
++            if entry.used >= pool.max_retries:
++                self._exhaust(entry)
++            else:
++                entry.stage = QuotaStage.WAITING
++                entry.eligible_at = now + pool.delay_before(entry.used + 1)
++            return entry.view()
++
++    def start(self, flow, retry, now):
++        """Start the entry's next retry when it may start at ``now``."""
++        with self._lock:
++            entry = self._get(flow, retry)
++            if entry.stage is not QuotaStage.WAITING:
++                return False
++            if entry.eligible_at > now:
++                return False
++            pool = self._pools.get(entry.pool)
++            if pool is None:
++                return False
++            cost = pool.cost_of(retry)
++            if self._capacity_left(pool, now) < cost:
++                return False
++            index = pool.window_of(now)
++            usage = self._usage.get(pool.name)
++            if usage is None or usage[0] != index:
++                usage = [index, 0]
++                self._usage[pool.name] = usage
++            usage[1] += cost
++            entry.used += 1
++            entry.stage = QuotaStage.RUNNING
++            entry.started_at = now
++            self._tallies['started'] += 1
++            return True
++
++    def clear(self, flow, retry, now):
++        """Record that the flow of the entry succeeded."""
++        with self._lock:
++            entry = self._entries.get((flow, retry))
++            if entry is None:
++                return None
++            if entry.stage is QuotaStage.EXHAUSTED:
++                raise ValueError(
++                    "Retry %r of flow %r is exhausted" % (retry, flow)
++                )
++            if entry.stage in _OPEN:
++                self._tallies['cleared'] += 1
++            entry.stage = QuotaStage.CLEARED
++            entry.used = 0
++            entry.eligible_at = now
++            entry.started_at = None
++            return entry.view()
++
++    def release(self, flow, retry, now):
++        """Hand back a running retry that ended without an outcome."""
++        with self._lock:
++            entry = self._get(flow, retry)
++            if entry.stage is not QuotaStage.RUNNING:
++                raise ValueError(
++                    "Retry %r of flow %r has no retry running (it is %s)"
++                    % (retry, flow, entry.stage.value)
++                )
++            entry.used -= 1
++            entry.stage = QuotaStage.WAITING
++            entry.eligible_at = now
++            entry.started_at = None
++            self._tallies['released'] += 1
++            return entry.view()
++
++    def forget(self, flow, retry):
++        """Remove the entry of the pair, whatever its stage."""
++        with self._lock:
++            self._get(flow, retry)
++            del self._entries[(flow, retry)]
++
++    def forget_flow(self, flow):
++        """Remove every entry of the flow; return how many were removed."""
++        with self._lock:
++            keys = [key for key in self._entries if key[0] == flow]
++            for key in keys:
++                del self._entries[key]
++            return len(keys)
++
++    def prune(self):
++        """Remove every cleared entry; return how many were removed."""
++        with self._lock:
++            keys = [
++                key
++                for key, entry in self._entries.items()
++                if entry.stage is QuotaStage.CLEARED
++            ]
++            for key in keys:
++                del self._entries[key]
++            return len(keys)
++
++    # -- inspection ----------------------------------------------------
++
++    def view(self, flow, retry):
++        with self._lock:
++            entry = self._entries.get((flow, retry))
++            if entry is None:
++                return None
++            return entry.view()
++
++    def views(self, flow):
++        with self._lock:
++            return [
++                entry.view()
++                for entry in self._entries.values()
++                if entry.flow == flow
++            ]
++
++    def retries_left(self, flow, retry):
++        with self._lock:
++            entry = self._get(flow, retry)
++            pool = self._pools.get(entry.pool)
++            if entry.stage is QuotaStage.EXHAUSTED or pool is None:
++                return 0
++            return pool.max_retries - entry.used
++
++    def capacity_left(self, pool, now):
++        with self._lock:
++            if pool not in self._pools:
++                raise KeyError(pool)
++            return self._capacity_left(self._pools[pool], now)
++
++    def entries(self):
++        with self._lock:
++            return list(self._entries)
++
++    def next_eligible(self):
++        with self._lock:
++            waiting = [
++                entry.eligible_at
++                for entry in self._entries.values()
++                if entry.stage is QuotaStage.WAITING
++            ]
++            if not waiting:
++                return None
++            return min(waiting)
++
++    def due(self, now):
++        """The pairs whose next retry could start at ``now``, in order.
++
++        Each pair listed is counted as started before the next one is
++        considered, so the list never holds more than the pools could
++        start together. Nothing is started.
++        """
++        with self._lock:
++            left = dict(
++                (name, self._capacity_left(pool, now))
++                for name, pool in self._pools.items()
++            )
++            pairs = []
++            for key, entry in self._entries.items():
++                if entry.stage is not QuotaStage.WAITING:
++                    continue
++                if entry.eligible_at > now or entry.pool not in left:
++                    continue
++                cost = self._pools[entry.pool].cost_of(entry.retry)
++                if left[entry.pool] < cost:
++                    continue
++                left[entry.pool] -= cost
++                pairs.append(key)
++            return pairs
++
++    def summary(self):
++        with self._lock:
++            counts = dict((stage.value, 0) for stage in QuotaStage)
++            for entry in self._entries.values():
++                counts[entry.stage.value] += 1
++            return counts
++
++    def tallies(self):
++        with self._lock:
++            return dict(self._tallies)
++
++    def report(self, now):
++        """Figures for each pool, in pool order, as they stand at ``now``."""
++        with self._lock:
++            rows = {}
++            for name, pool in self._pools.items():
++                row = dict.fromkeys(_REPORT_KEYS, 0)
++                row['used'] = 0
++                row['capacity_left'] = self._capacity_left(pool, now)
++                rows[name] = row
++            for entry in self._entries.values():
++                row = rows.get(entry.pool)
++                if row is None:
++                    continue
++                row[entry.stage.value] += 1
++                if entry.stage in _OPEN:
++                    row['used'] += entry.used
++            return rows
++
++    def __len__(self):
++        return len(self._entries)
++
++    def __contains__(self, key):
++        return key in self._entries
++
++    def __repr__(self):
++        with self._lock:
++            return "RetryQuota(pools=%r, entries=%d)" % (
++                list(self._pools),
++                len(self._entries),
++            )
++
++    # -- persistence ---------------------------------------------------
++
++    def write(self):
++        """Write the quota down as bytes :py:meth:`.read` accepts."""
++        with self._lock:
++            usage = []
++            for name, (index, used) in self._usage.items():
++                pool = self._pools.get(name)
++                if pool is None:
++                    continue
++                usage.append([name, pool.window, index, used])
++            document = {
++                'entries': [e.dump() for e in self._entries.values()],
++                'usage': usage,
++            }
++        body = json.dumps(document, sort_keys=True, separators=(',', ':'))
++        body = body.encode('utf-8')
++        seal = hashlib.sha256(_HEADER + b'\x00' + body).hexdigest()
++        return b''.join(
++            [_HEADER, b'\x00', seal.encode('ascii'), b'\x00', body]
++        )
++
++    @classmethod
++    def read(cls, data, pools, now):
++        """Pick up a quota written by :py:meth:`.write` under new pools."""
++        document = _unseal(data)
++        quota = cls(pools)
++        try:
++            for raw in document['entries']:
++                entry = _Entry.load(raw)
++                key = (entry.flow, entry.retry)
++                if key in quota._entries:
++                    raise ValueError("duplicate entry")
++                quota._pick_up(entry, now)
++                quota._entries[key] = entry
++            seen = set()
++            for raw in document['usage']:
++                if not isinstance(raw, list) or len(raw) != 4:
++                    raise ValueError("bad usage")
++                name, window, index, used = raw
++                if not isinstance(name, str) or name in seen:
++                    raise ValueError("bad usage")
++                seen.add(name)
++                if not _is_number(window) or not _is_int(index):
++                    raise ValueError("bad usage")
++                if not _is_int(used) or used < 0:
++                    raise ValueError("bad usage")
++                pool = quota._pools.get(name)
++                if pool is None or pool.window != window:
++                    continue
++                if pool.window_of(now) != index:
++                    continue
++                quota._usage[name] = [index, used]
++        except (KeyError, TypeError, ValueError) as e:
++            raise exc.InvalidFormat("Not a written retry quota", e)
++        return quota
++
++    # -- internals -----------------------------------------------------
++
++    def _pick_up(self, entry, now):
++        if entry.stage is QuotaStage.RUNNING:
++            # Nothing runs in a quota that was just picked up.
++            entry.stage = QuotaStage.WAITING
++            entry.eligible_at = now
++            entry.started_at = None
++        name = self._owner.get(entry.retry)
++        entry.pool = name
++        if name is None:
++            if entry.stage in _OPEN:
++                entry.stage = QuotaStage.EXHAUSTED
++            return
++        pool = self._pools[name]
++        if entry.stage in _OPEN and entry.used >= pool.max_retries:
++            entry.stage = QuotaStage.EXHAUSTED
++
++    def _get(self, flow, retry):
++        entry = self._entries.get((flow, retry))
++        if entry is None:
++            raise KeyError((flow, retry))
++        return entry
++
++    def _capacity_left(self, pool, now):
++        usage = self._usage.get(pool.name)
++        if usage is None or usage[0] != pool.window_of(now):
++            return pool.capacity
++        return pool.capacity - usage[1]
++
++    def _exhaust(self, entry):
++        entry.stage = QuotaStage.EXHAUSTED
++        entry.started_at = None
++        self._tallies['exhausted'] += 1
++
++
++def _unseal(data):
++    if not isinstance(data, (bytes, bytearray)):
++        raise exc.InvalidFormat("A retry quota is read from bytes")
++    parts = bytes(data).split(b'\x00', 2)
++    if len(parts) != 3 or parts[0] != _HEADER:
++        raise exc.InvalidFormat("Not a written retry quota")
++    seal, body = parts[1], parts[2]
++    expected = hashlib.sha256(_HEADER + b'\x00' + body).hexdigest()
++    if seal != expected.encode('ascii'):
++        raise exc.InvalidFormat("The written retry quota is damaged")
++    try:
++        document = json.loads(body.decode('utf-8'))
++    except (UnicodeDecodeError, ValueError) as e:
++        raise exc.InvalidFormat("The written retry quota is damaged", e)
++    if (
++        not isinstance(document, dict)
++        or not isinstance(document.get('entries'), list)
++        or not isinstance(document.get('usage'), list)
++    ):
++        raise exc.InvalidFormat("Not a written retry quota")
++    return document

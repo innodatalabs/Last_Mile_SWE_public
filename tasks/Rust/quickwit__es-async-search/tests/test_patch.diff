@@ -1,0 +1,579 @@
+diff --git a/quickwit/quickwit-integration-tests/src/tests/async_search_tests.rs b/quickwit/quickwit-integration-tests/src/tests/async_search_tests.rs
+new file mode 100644
+index 00000000..449a65f0
+--- /dev/null
++++ b/quickwit/quickwit-integration-tests/src/tests/async_search_tests.rs
+@@ -0,0 +1,561 @@
++// Copyright 2021-Present Datadog, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++//! Async search, driven over HTTP exactly as a client drives it.
++//!
++//! Everything here asserts on the wire: status codes and JSON fields named in the public
++//! specification. Nothing imports a symbol the feature introduces, so a solution is free to
++//! shape its internals however it likes.
++
++use quickwit_config::ConfigFormat;
++use quickwit_config::service::QuickwitService;
++use quickwit_rest_client::rest_client::CommitType;
++use reqwest::StatusCode;
++use serde_json::{Value, json};
++
++use crate::test_utils::{ClusterSandbox, ClusterSandboxBuilder, ingest};
++
++const INDEX_ID: &str = "async-search-index";
++
++/// How many documents the index holds. See `Harness::start` for why it is not one.
++const SEEDED_DOCUMENTS: usize = 5000;
++
++/// A search budget short enough that the search cannot beat it, so the running case is reached
++/// every run rather than when the machine happens to be loaded.
++const NO_BUDGET: &str = "1ms";
++
++/// A budget long enough that a search over a handful of documents always wins.
++const AMPLE_BUDGET: &str = "30s";
++
++struct Harness {
++    sandbox: ClusterSandbox,
++    base_url: String,
++    client: reqwest::Client,
++}
++
++impl Harness {
++    async fn start() -> Self {
++        quickwit_common::setup_logging_for_tests();
++        let sandbox = ClusterSandboxBuilder::build_and_start_standalone().await;
++        sandbox
++            .rest_client(QuickwitService::Indexer)
++            .indexes()
++            .create(
++                r#"
++                version: 0.8
++                index_id: async-search-index
++                doc_mapping:
++                  field_mappings:
++                  - name: body
++                    type: text
++                "#,
++                ConfigFormat::Yaml,
++                false,
++            )
++            .await
++            .expect("create the test index");
++        sandbox
++            .wait_for_indexing_pipelines(1)
++            .await
++            .expect("indexing pipeline comes up");
++        // Enough documents that a search takes materially longer than the budget the tests that
++        // need the running case hand it. With a single document the search can finish inside a
++        // millisecond, and whether it does decides the outcome - a race, not a test.
++        let mut bulk = String::new();
++        for doc in 0..SEEDED_DOCUMENTS {
++            bulk.push_str(&format!(
++                "{{\"body\": \"the quick brown fox number {doc}\"}}\n"
++            ));
++        }
++        ingest(
++            &sandbox.rest_client(QuickwitService::Indexer),
++            INDEX_ID,
++            quickwit_rest_client::models::IngestSource::Str(bulk),
++            CommitType::Force,
++        )
++        .await
++        .expect("seed the documents");
++        let base_url = format!(
++            "http://{}",
++            sandbox
++                .node_configs
++                .first()
++                .expect("the sandbox has a node")
++                .0
++                .rest_config
++                .listen_addr
++        );
++        Self {
++            sandbox,
++            base_url,
++            client: reqwest::Client::new(),
++        }
++    }
++
++    /// Submits a search. `query` is appended to the query string verbatim.
++    async fn submit(&self, query: &str) -> (StatusCode, Value) {
++        let url = format!(
++            "{}/api/v1/_elastic/{INDEX_ID}/_async_search?{query}",
++            self.base_url
++        );
++        let response = self
++            .client
++            .post(url)
++            .json(&json!({"query": {"match_all": {}}}))
++            .send()
++            .await
++            .expect("submit reaches the gateway");
++        decode(response).await
++    }
++
++    async fn fetch(&self, search_id: &str, query: &str) -> (StatusCode, Value) {
++        let url = format!(
++            "{}/api/v1/_elastic/_async_search/{search_id}?{query}",
++            self.base_url
++        );
++        let response = self
++            .client
++            .get(url)
++            .send()
++            .await
++            .expect("fetch reaches the gateway");
++        decode(response).await
++    }
++
++    async fn status(&self, search_id: &str) -> (StatusCode, Value) {
++        let url = format!(
++            "{}/api/v1/_elastic/_async_search/status/{search_id}",
++            self.base_url
++        );
++        let response = self
++            .client
++            .get(url)
++            .send()
++            .await
++            .expect("status reaches the gateway");
++        decode(response).await
++    }
++
++    async fn delete(&self, search_id: &str) -> (StatusCode, Value) {
++        let url = format!(
++            "{}/api/v1/_elastic/_async_search/{search_id}",
++            self.base_url
++        );
++        let response = self
++            .client
++            .delete(url)
++            .send()
++            .await
++            .expect("delete reaches the gateway");
++        decode(response).await
++    }
++
++    async fn shutdown(self) {
++        self.sandbox.shutdown().await.expect("sandbox shuts down");
++    }
++}
++
++async fn decode(response: reqwest::Response) -> (StatusCode, Value) {
++    let status = response.status();
++    let body = response.text().await.expect("a body comes back");
++    let json = serde_json::from_str(&body).unwrap_or_else(|_| json!({"raw": body}));
++    (status, json)
++}
++
++fn id_of(body: &Value) -> String {
++    body["id"]
++        .as_str()
++        .unwrap_or_else(|| panic!("the answer carries an id: {body}"))
++        .to_string()
++}
++
++// ------------------------------------------------------------------ submitting
++
++#[tokio::test]
++async fn a1_given_a_search_that_outruns_its_budget_should_answer_at_the_deadline_with_an_id() {
++    let harness = Harness::start().await;
++    let (status, body) = harness
++        .submit(&format!("wait_for_completion_timeout={NO_BUDGET}"))
++        .await;
++    assert_eq!(status, StatusCode::OK, "{body}");
++    assert_eq!(
++        body["is_running"], true,
++        "the budget was a millisecond, so the search cannot have finished inside it - waiting for \
++         it anyway is the whole thing this endpoint exists to avoid: {body}"
++    );
++    assert!(
++        body["id"].is_string(),
++        "a search the client must come back for needs an id to come back with: {body}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a2_given_a_running_search_should_carry_empty_results_rather_than_none() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!("wait_for_completion_timeout={NO_BUDGET}"))
++        .await;
++    assert_eq!(body["is_partial"], true, "{body}");
++    assert!(
++        body["response"].is_object(),
++        "a client decoding the envelope should not have to special-case a missing `response` to \
++         learn there are no hits yet: {body}"
++    );
++    assert!(
++        body["completion_time_in_millis"].is_null(),
++        "nothing has completed: {body}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a3_given_a_search_that_finishes_in_time_and_is_not_kept_should_answer_without_an_id() {
++    let harness = Harness::start().await;
++    let (status, body) = harness
++        .submit(&format!("wait_for_completion_timeout={AMPLE_BUDGET}"))
++        .await;
++    assert_eq!(status, StatusCode::OK, "{body}");
++    assert_eq!(body["is_running"], false, "{body}");
++    assert_eq!(body["is_partial"], false, "{body}");
++    assert!(
++        body["id"].is_null(),
++        "the client is holding the whole answer and did not ask for it to be kept, so there is \
++         nothing to poll and no id to poll it with: {body}"
++    );
++    assert_eq!(
++        body["response"]["hits"]["total"]["value"], SEEDED_DOCUMENTS,
++        "the finished answer carries the search: {body}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a4_given_a_finished_search_the_client_asked_to_keep_should_answer_with_an_id() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!(
++            "wait_for_completion_timeout={AMPLE_BUDGET}&keep_on_completion=true"
++        ))
++        .await;
++    assert_eq!(body["is_running"], false, "{body}");
++    let search_id = id_of(&body);
++    let (status, fetched) = harness.fetch(&search_id, "").await;
++    assert_eq!(
++        status,
++        StatusCode::OK,
++        "a search the client asked to keep is still there afterwards: {fetched}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a5_given_a_search_that_outran_its_budget_should_be_kept_even_unasked() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!(
++            "wait_for_completion_timeout={NO_BUDGET}&keep_on_completion=false"
++        ))
++        .await;
++    let search_id = id_of(&body);
++    let (status, fetched) = harness.fetch(&search_id, "").await;
++    assert_eq!(
++        status,
++        StatusCode::OK,
++        "the client cannot get this answer any other way, so keep_on_completion=false cannot mean \
++         it is thrown away: {fetched}"
++    );
++    harness.shutdown().await;
++}
++
++// ------------------------------------------------------------------ polling
++
++#[tokio::test]
++async fn a6_given_a_kept_search_should_eventually_report_its_results() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!("wait_for_completion_timeout={NO_BUDGET}"))
++        .await;
++    let search_id = id_of(&body);
++    let mut last = Value::Null;
++    for _ in 0..100 {
++        let (status, fetched) = harness.fetch(&search_id, "").await;
++        assert_eq!(status, StatusCode::OK, "{fetched}");
++        if fetched["is_running"] == false {
++            assert_eq!(
++                fetched["response"]["hits"]["total"]["value"], SEEDED_DOCUMENTS,
++                "a finished search reports what it found: {fetched}"
++            );
++            assert!(
++                fetched["completion_time_in_millis"].is_number(),
++                "a finished search reports when it finished: {fetched}"
++            );
++            harness.shutdown().await;
++            return;
++        }
++        last = fetched;
++        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++    }
++    panic!("the search never finished: {last}");
++}
++
++#[tokio::test]
++async fn a7_given_a_status_request_should_answer_without_the_results() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!(
++            "wait_for_completion_timeout={AMPLE_BUDGET}&keep_on_completion=true"
++        ))
++        .await;
++    let search_id = id_of(&body);
++    let (status, reported) = harness.status(&search_id).await;
++    assert_eq!(status, StatusCode::OK, "{reported}");
++    assert!(
++        reported["response"].is_null(),
++        "a client polling to find out whether to fetch should not be sent the hits on every poll: \
++         {reported}"
++    );
++    assert_eq!(
++        reported["completion_status"], 200,
++        "once it has finished, the status carries the code the search itself answered with: \
++         {reported}"
++    );
++    harness.shutdown().await;
++}
++
++// ------------------------------------------------------------------ keeping and discarding
++
++#[tokio::test]
++async fn a8_given_a_submit_should_report_when_the_search_expires() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!(
++            "wait_for_completion_timeout={NO_BUDGET}&keep_alive=60s"
++        ))
++        .await;
++    let start = body["start_time_in_millis"]
++        .as_u64()
++        .unwrap_or_else(|| panic!("a start time: {body}"));
++    let expires = body["expiration_time_in_millis"]
++        .as_u64()
++        .unwrap_or_else(|| panic!("an expiry: {body}"));
++    assert!(
++        expires > start,
++        "a search expires after it started, not before: start={start} expires={expires}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a9_given_a_fetch_carrying_keep_alive_should_push_the_expiry_out() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!(
++            "wait_for_completion_timeout={NO_BUDGET}&keep_alive=60s"
++        ))
++        .await;
++    let search_id = id_of(&body);
++    let before = body["expiration_time_in_millis"]
++        .as_u64()
++        .expect("an expiry");
++    let (_, extended) = harness.fetch(&search_id, "keep_alive=3600s").await;
++    let after = extended["expiration_time_in_millis"]
++        .as_u64()
++        .expect("an expiry");
++    assert!(
++        after > before,
++        "a client still polling is still interested, so its fetch extends the search's life: \
++         before={before} after={after}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a10_given_a_search_that_expired_should_be_gone_rather_than_re_run() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!(
++            "wait_for_completion_timeout={NO_BUDGET}&keep_alive=1s"
++        ))
++        .await;
++    let search_id = id_of(&body);
++    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
++    let (status, fetched) = harness.fetch(&search_id, "").await;
++    assert_eq!(
++        status,
++        StatusCode::NOT_FOUND,
++        "re-running the query for an expired id looks helpful and silently answers from a \
++         different instant than the one the client was paging: {fetched}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a11_given_a_deleted_search_should_no_longer_be_fetchable() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!("wait_for_completion_timeout={NO_BUDGET}"))
++        .await;
++    let search_id = id_of(&body);
++    let (status, acked) = harness.delete(&search_id).await;
++    assert_eq!(status, StatusCode::OK, "{acked}");
++    assert_eq!(acked["acknowledged"], true, "{acked}");
++    let (status, fetched) = harness.fetch(&search_id, "").await;
++    assert_eq!(status, StatusCode::NOT_FOUND, "{fetched}");
++    let (status, acked_again) = harness.delete(&search_id).await;
++    assert_eq!(
++        status,
++        StatusCode::NOT_FOUND,
++        "there was nothing left to delete the second time: {acked_again}"
++    );
++    harness.shutdown().await;
++}
++
++// ------------------------------------------------------------------ surface
++
++#[tokio::test]
++async fn a12_given_an_id_this_cluster_never_issued_should_be_refused_not_looked_up() {
++    let harness = Harness::start().await;
++    let (status, body) = harness.fetch("not-an-async-search-id", "").await;
++    assert_eq!(
++        status,
++        StatusCode::BAD_REQUEST,
++        "an identifier this gateway could not have issued is refused on sight: {body}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a13_given_an_invalid_keep_alive_should_be_refused() {
++    let harness = Harness::start().await;
++    let (status, body) = harness
++        .submit(&format!(
++            "wait_for_completion_timeout={NO_BUDGET}&keep_alive=not-a-duration"
++        ))
++        .await;
++    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a14_given_the_synchronous_search_endpoint_should_be_unchanged() {
++    let harness = Harness::start().await;
++    let url = format!("{}/api/v1/_elastic/{INDEX_ID}/_search", harness.base_url);
++    let response = harness
++        .client
++        .post(url)
++        .json(&json!({"query": {"match_all": {}}}))
++        .send()
++        .await
++        .expect("the synchronous endpoint still answers");
++    let (status, body) = decode(response).await;
++    assert_eq!(status, StatusCode::OK, "{body}");
++    assert!(
++        body["id"].is_null() && body["is_running"].is_null(),
++        "the synchronous endpoint answers a search, not an async search envelope: {body}"
++    );
++    assert_eq!(body["hits"]["total"]["value"], SEEDED_DOCUMENTS, "{body}");
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a15_given_a_fetch_that_may_wait_should_return_the_finished_search_in_one_call() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!("wait_for_completion_timeout={NO_BUDGET}"))
++        .await;
++    let search_id = id_of(&body);
++    assert_eq!(body["is_running"], true, "{body}");
++
++    // One call, not a poll loop: the fetch is allowed to wait for the search it was given.
++    let (status, fetched) = harness
++        .fetch(
++            &search_id,
++            &format!("wait_for_completion_timeout={AMPLE_BUDGET}"),
++        )
++        .await;
++    assert_eq!(status, StatusCode::OK, "{fetched}");
++    assert_eq!(
++        fetched["is_running"], false,
++        "the fetch was allowed thirty seconds and the search takes milliseconds, so returning \
++         while it is still running means the wait was not honoured: {fetched}"
++    );
++    assert_eq!(
++        fetched["response"]["hits"]["total"]["value"], SEEDED_DOCUMENTS,
++        "{fetched}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a16_given_a_wait_on_an_unknown_id_should_answer_at_once_rather_than_hold_the_connection() {
++    let harness = Harness::start().await;
++    let (_, body) = harness
++        .submit(&format!("wait_for_completion_timeout={NO_BUDGET}"))
++        .await;
++    let search_id = id_of(&body);
++    harness.delete(&search_id).await;
++
++    let started = std::time::Instant::now();
++    let (status, fetched) = harness
++        .fetch(&search_id, "wait_for_completion_timeout=20s")
++        .await;
++    let elapsed = started.elapsed();
++    assert_eq!(status, StatusCode::NOT_FOUND, "{fetched}");
++    assert!(
++        elapsed < std::time::Duration::from_secs(10),
++        "there is nothing to wait for, so holding the connection for the client's whole budget to \
++         say so turns every stale id into an occupied connection; waited {elapsed:?}"
++    );
++    harness.shutdown().await;
++}
++
++#[tokio::test]
++async fn a21_given_a_search_that_failed_should_report_the_failure_when_fetched() {
++    let harness = Harness::start().await;
++    // An index that is not there: the search fails, and it fails after the submit has already
++    // answered, so the only way the client can learn about it is by fetching.
++    let url = format!(
++        "{}/api/v1/_elastic/no-such-index/_async_search?wait_for_completion_timeout={NO_BUDGET}&\
++         keep_on_completion=true",
++        harness.base_url
++    );
++    let response = harness
++        .client
++        .post(url)
++        .json(&json!({"query": {"match_all": {}}}))
++        .send()
++        .await
++        .expect("submit reaches the gateway");
++    let (status, body) = decode(response).await;
++    assert_eq!(
++        status,
++        StatusCode::OK,
++        "the submit itself succeeded - it started a search: {body}"
++    );
++    let search_id = id_of(&body);
++
++    let (status, fetched) = harness
++        .fetch(
++            &search_id,
++            &format!("wait_for_completion_timeout={AMPLE_BUDGET}"),
++        )
++        .await;
++    assert!(
++        status.is_client_error() || status.is_server_error(),
++        "the search failed, and a fetch is where the client finds that out. Dropping the search \
++         instead leaves it looking like an id that never existed: {status} {fetched}"
++    );
++    harness.shutdown().await;
++}
+diff --git a/quickwit/quickwit-integration-tests/src/tests/mod.rs b/quickwit/quickwit-integration-tests/src/tests/mod.rs
+index 4f9d9eeb..e2f95a74 100644
+--- a/quickwit/quickwit-integration-tests/src/tests/mod.rs
++++ b/quickwit/quickwit-integration-tests/src/tests/mod.rs
+@@ -12,6 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++mod async_search_tests;
+ mod basic_tests;
+ mod compactor_tests;
+ mod ingest_v1_tests;

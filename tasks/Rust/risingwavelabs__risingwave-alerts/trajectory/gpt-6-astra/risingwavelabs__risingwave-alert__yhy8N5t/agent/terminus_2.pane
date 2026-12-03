@@ -1,0 +1,1352 @@
+[?2004hroot@c16ada575df2:/app# cat src/common/metrics/Cargo.toml; cat src/common/metrics/src/lib.rs
+[?2004l[package]
+name = "risingwave_common_metrics"
+version = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+auto_impl = "1"
+bytes = "1"
+cfg-or-panic = "0.2"
+clap = { workspace = true }
+easy-ext = "1"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
+http = "1"
+hyper = { version = "1" }
+hyper-util = { version = "0.1", features = ["client-legacy"] }
+hytra = { workspace = true }
+itertools = { workspace = true }
+parking_lot = { workspace = true }
+pin-project-lite = { workspace = true }
+prometheus = { version = "0.14" }
+rw_resource_util = { workspace = true }
+serde = { workspace = true }
+thiserror-ext = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
+tracing = "0.1"
+tracing-subscriber = "0.3.20"
+
+[target.'cfg(not(madsim))'.dependencies]
+http-body = "1"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+procfs = { version = "0.18", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+darwin-libproc = { git = "https://github.com/risingwavelabs/darwin-libproc.git", rev = "a502be24bd0971463f5bcbfe035a248d8ba503b7" }
+libc = "0.2"
+mach2 = "0.7"
+
+[lints]
+workspace = true
+// Copyright 2024 RisingWave Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![feature(type_alias_impl_trait)]
+#![feature(impl_trait_in_assoc_type)]
+#![feature(register_tool)]
+#![feature(trait_alias)]
+#![register_tool(rw)]
+
+use std::ops::Deref;
+use std::sync::LazyLock;
+
+use hytra::TrAdder;
+use prometheus::core::{Atomic, AtomicU64, GenericCounter, GenericGauge};
+use prometheus::proto::Metric;
+use prometheus::register_int_counter_with_registry;
+use tracing::Subscriber;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::LookupSpan;
+
+mod error_metrics;
+mod gauge_ext;
+mod guarded_metrics;
+mod metrics;
+pub mod monitor;
+mod relabeled_metric;
+
+pub use error_metrics::*;
+pub use gauge_ext::*;
+pub use guarded_metrics::*;
+pub use metrics::*;
+pub use relabeled_metric::*;
+
+#[derive(Debug)]
+pub struct TrAdderAtomic(TrAdder<i64>);
+
+impl Atomic for TrAdderAtomic {
+    type T = i64;
+
+    fn new(val: i64) -> Self {
+        let v = TrAdderAtomic(TrAdder::new());
+        v.0.inc(val);
+        v
+    }
+
+    fn set(&self, _val: i64) {
+        panic!("TrAdderAtomic doesn't support set operation.")
+    }
+
+    fn get(&self) -> i64 {
+        self.0.get()
+    }
+
+    fn inc_by(&self, delta: i64) {
+        self.0.inc(delta)
+    }
+
+    fn dec_by(&self, delta: i64) {
+        self.0.inc(-delta)
+    }
+}
+
+pub type TrAdderGauge = GenericGauge<TrAdderAtomic>;
+
+/// [`MetricsLayer`] is a struct used for monitoring the frequency of certain specific logs and
+/// counting them using Prometheus metrics. Currently, it is used to monitor the frequency of retry
+/// occurrences of aws sdk.
+pub struct MetricsLayer {
+    pub aws_sdk_retry_counts: GenericCounter<AtomicU64>,
+}
+
+impl<S> Layer<S> for MetricsLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_event(&self, _event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        // Currently one retry will only generate one debug log,
+        // so we can monitor the number of retry only through the metadata target.
+        // Refer to <https://docs.rs/aws-smithy-client/0.55.3/src/aws_smithy_client/retry.rs.html>
+        self.aws_sdk_retry_counts.inc();
+    }
+}
+
+impl MetricsLayer {
+    #[expect(clippy::new_without_default)]
+    pub fn new() -> Self {
+        static AWS_SDK_RETRY_COUNTS: LazyLock<GenericCounter<AtomicU64>> = LazyLock::new(|| {
+            let registry = crate::monitor::GLOBAL_METRICS_REGISTRY.deref();
+            register_int_counter_with_registry!(
+                "aws_sdk_retry_counts",
+                "Total number of aws sdk retry happens",
+                registry
+            )
+            .unwrap()
+        });
+
+        Self {
+            aws_sdk_retry_counts: AWS_SDK_RETRY_COUNTS.deref().clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum MetricLevel {
+    #[default]
+    Disabled = 0,
+    Critical = 1,
+    Info = 2,
+    Debug = 3,
+}
+
+impl clap::ValueEnum for MetricLevel {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Disabled, Self::Critical, Self::Info, Self::Debug]
+    }
+
+    fn to_possible_value<'a>(&self) -> ::std::option::Option<clap::builder::PossibleValue> {
+        match self {
+            Self::Disabled => Some(clap::builder::PossibleValue::new("disabled").alias("0")),
+            Self::Critical => Some(clap::builder::PossibleValue::new("critical")),
+            Self::Info => Some(clap::builder::PossibleValue::new("info").alias("1")),
+            Self::Debug => Some(clap::builder::PossibleValue::new("debug")),
+        }
+    }
+}
+
+impl PartialEq<Self> for MetricLevel {
+    fn eq(&self, other: &Self) -> bool {
+        (*self as u8).eq(&(*other as u8))
+    }
+}
+
+impl PartialOrd for MetricLevel {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (*self as u8).partial_cmp(&(*other as u8))
+    }
+}
+
+pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {
+    metric
+        .get_label()
+        .iter()
+        .find(|lp| lp.name() == label)
+        .and_then(|lp| lp.value().parse::<T>().ok())
+}
+
+// Must ensure the label exists and can be parsed into `T`
+pub fn get_label_infallible<T: std::str::FromStr>(metric: &Metric, label: &str) -> T {
+    get_label(metric, label).expect("label not found or can't be parsed")
+}
+[?2004hroot@c16ada575df2:/app# cat rust-toolchain*; rg 'sha2|crc32|blake3' Cargo.toml; ls src/common/metrics/src
+[?2004l# To update toolchain, do the following:
+# 1. update this file
+# 2. update `ci/.env` to build a new CI image
+# 3. (optional) **follow the instructions in `lints/README.md`** to update the toolchain and dependencies for lints
+
+[toolchain]
+channel = "nightly-2026-06-21"
+bash: rg: command not found
+error_metrics.rs  gauge_ext.rs	guarded_metrics.rs  lib.rs  metrics.rs	monitor  relabeled_metric.rs
+[?2004hroot@c16ada575df2:/app# grep -nE 'serde_json|sha2|\[workspace.lints' Cargo.toml; ls ~/.rustup/toolchains; ls ~/.cargo/registry/src/*/ | grep -E '^(sha2|serde_jsoon)-'; cat .cargo/config.toml | head -100; git status --short
+[?2004l96:    "serde_json",
+197:# that require serde_json >= 1.0.149, while RisingWave pins serde_json below
+341:[workspace.lints.rust]
+355:[workspace.lints.clippy]
+394:[workspace.lints.rustdoc]
+483:# patch to remove preserve_order from serde_json
+ls: cannot access '/root/.rustup/toolchains': No such file or directory
+ls: cannot access '/root/.cargo/registry/src/*/': No such file or directory
+# RisingWave cannot compile without SIMD. #7259
+#
+# For some targets, there's an SIMD feature enabled by default.
+# For other targets, we need to enable the feature manually.
+# See `rustc --print=cfg --target=<triple>` for details.
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Ctarget-feature=+avx2"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-Ctarget-feature=+neon"]
+
+# Extra flags for Linux targets.
+[target.'cfg(target_os = "linux")']
+rustflags = [
+    "-Clink-arg=-fuse-ld=lld",       #2781
+    "-Clink-arg=-Wl,--no-rosegment", #4574
+]
+
+[target.x86_64-apple-darwin]
+rustflags = [
+    "-Ctarget-feature=+sse4.2",                             # use a generally available feature, since it's not for production
+    "-Clink-arg=-fuse-ld=lld",
+]
+
+[target.aarch64-apple-darwin]
+rustflags = [
+    # neon is enabled by default
+    # Note: no `-fuse-ld=lld` here. On Apple Silicon the default system linker
+    # (ld-prime, ld64 >= 1000) links the `risingwave` binary ~40% faster than lld.
+]
+
+# Flags for all targets.
+[target.'cfg(all())']
+rustflags = ["--cfg", "tokio_unstable", "-Zhigher-ranked-assumptions"]
+
+[build]
+rustdocflags = ["-Zhigher-ranked-assumptions"]
+
+[unstable]
+min-publish-age = true
+
+[registry]
+global-min-publish-age = "14 days"
+
+# We have large git dependencies. This can make cloning faster.
+# https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#git
+# Actually we also want to prevent submodule cloning completely
+# https://github.com/rust-lang/cargo/issues/4247
+[unstable.git]
+shallow_index = true
+shallow_deps = true
+Refresh index:  32% (2178/6721)Refresh index:  33% (2218/6721)Refresh index:  34% (2286/6721)Refresh index:  35% (2353/6721)Refresh index:  36% (2420/6721)Refresh index:  37% (2487/6721)Refresh index:  38% (2554/6721)Refresh index:  39% (2622/6721)Refresh index:  40% (2689/6721)Refresh index:  41% (2756/6721)Refresh index:  42% (2823/6721)Refresh index:  43% (2891/6721)Refresh index:  44% (2958/6721)Refresh index:  45% (3025/6721)Refresh index:  46% (3092/6721)Refresh index:  47% (3159/6721)Refresh index:  48% (3227/6721)Refresh index:  49% (3294/6721)Refresh index:  50% (3361/6721)Refresh index:  51% (3428/6721)Refresh index:  52% (3495/6721)Refresh index:  53% (3563/6721)Refresh index:  54% (3630/6721)Refresh index:  55% (3697/6721)Refresh index:  56% (3764/6721)Refresh index:  57% (3831/6721)Refresh index:  58% (3899/6721)Refresh index:  59% (3966/6721)Refresh index:  60% (4033/6721)Refresh index:  61% (4100/6721)Refresh index:  62% (4168/6721)Refresh index:  62% (4199/6721)Refresh index:  63% (4235/6721)Refresh index:  64% (4302/6721)Refresh index:  65% (4369/6721)Refresh index:  66% (4436/6721)Refresh index:  67% (4504/6721)Refresh index:  68% (4571/6721)Refresh index:  69% (4638/6721)Refresh index:  70% (4705/6721)Refresh index:  71% (4772/6721)Refresh index:  72% (4840/6721)Refresh index:  73% (4907/6721)Refresh index:  74% (4974/6721)Refresh index:  75% (5041/6721)Refresh index:  76% (5108/6721)Refresh index:  77% (5176/6721)Refresh index:  78% (5243/6721)Refresh index:  79% (5310/6721)Refresh index:  80% (5377/6721)Refresh index:  81% (5445/6721)Refresh index:  82% (5512/6721)Refresh index:  83% (5579/6721)Refresh index:  84% (5646/6721)Refresh index:  85% (5713/6721)Refresh index:  86% (5781/6721)Refresh index:  87% (5848/6721)Refresh index:  88% (5915/6721)Refresh index:  89% (5982/6721)Refresh index:  90% (6049/6721)Refresh index:  90% (6112/6721)Refresh index:  91% (6117/6721)Refresh index:  92% (6184/6721)Refresh index:  93% (6251/6721)Refresh index:  94% (6318/6721)Refresh index:  95% (6385/6721)Refresh index:  96% (6453/6721)Refresh index:  97% (6520/6721)Refresh index:  98% (6587/6721)Refresh index:  99% (6654/6721)Refresh index: 100% (6721/6721)Refresh index: 100% (6721/6721), done.
+[?2004hroot@c16ada575df2:/app# which cargo rustc rustfmt; printenv | grep -E 'CARGO|RUST'; sed -n '341,395p' Cargo.toml
+[?2004l/usr/local/cargo/bin/cargo
+/usr/local/cargo/bin/rustc
+/usr/local/cargo/bin/rustfmt
+CARGO_NET_GIT_FETCH_WITH_CLI=true
+CARGO_PROFILE_DEV_DEBUG=0
+CARGO_HOME=/usr/local/cargo
+CARGO_PROFILE_TEST_DEBUG=0
+CARGO_BUILD_JOBS=2
+CARGO_NET_RETRY=10
+RUSTUP_HOME=/usr/local/rustup
+CARGO_TERM_COLOR=never
+RUST_VERSION=1.100.0
+[workspace.lints.rust]
+# `forbid` will also prevent the misuse of `#[allow(unused)]`
+unused_must_use = "forbid"
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+# Backward compatibility is not important for an application.
+async_fn_in_trait = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(madsim)',
+    'cfg(coverage)',
+    'cfg(dashboard_built)',
+] }
+
+[workspace.lints.clippy]
+uninlined_format_args = "allow"
+dbg_macro = "warn"
+disallowed_methods = "warn"
+disallowed_types = "warn"
+doc_markdown = "warn"
+explicit_into_iter_loop = "warn"
+explicit_iter_loop = "warn"
+inconsistent_struct_constructor = "warn"
+unused_async = "warn"
+map_flatten = "warn"
+await_holding_lock = "warn"
+# For private code, this is a little pedantic and not worth fixing.
+# &Vec or &String is acceptable
+ptr_arg = "allow"
+# a little pedantic
+get_first = "allow"
+new_without_default = "allow"
+# TODO: remove later https://github.com/rust-lang/rust-clippy/issues/12537
+# duplicated_attributes = "allow"
+# TODO: remove later https://github.com/rust-lang/rust-clippy/issues/12436
+#mixed_attributes_style = "allow"
+too_long_first_doc_paragraph = "allow"
+# TODO: remove later when EnumAsInner, bitfield and EnumTryAs does not fire this warning
+double_parens = "allow"
+str_to_string = "warn"
+redundant_clone = "warn"
+implicit_clone = "warn"
+
+# TODO: this makes sense, but it's too noisy for now (2025-03-10)
+large_enum_variant = "allow"
+# TODO: this makes sense, but it's too noisy for now (2025-03-10)
+result_large_err = "allow"
+
+large_futures = "warn"
+large_stack_arrays = "warn"
+large_stack_frames = "warn"
+large_types_passed_by_value = "warn"
+
+[workspace.lints.rustdoc]
+private_intra_doc_links = "allow"
+[?2004hroot@c16ada575df2:/app# python3 - <<'PY'
+[?2004l[?2004h> p='src/common/metrics/src/lib.rs'
+[?2004l[?2004h> s=open(p).read().replace('mod error_metrics;', 'pub mod alerts;\n\nmod error_metrics;')
+[?2004l[?2004h> s=s.replace('    metric\n        .get_label()\n        .iter()\n        .find(|lp| lp.name() == label)\n        .and_then(|lp| lp.value().parse::<T>().ok())',  '    alerts::label_value(\n        metric.get_label().iter().map(|lp| (lp.name(), lp.value())),\n        label,\n    )\n    .and_then(|value| value.parse::<T>()).ok())')
+[?2004l[?2004h> open(p,'w').write(s)
+[?2004l[?2004h> PY
+[?2004l[?2004hroot@c16ada575df2:/app# cat > src/common/metrics/src/alerts.rs <<'EOF'
+[?2004l[?2004h> // Copyright 2026 RisingWave Labs
+[?2004l[?2004h> //
+[?2004l[?2004h> // Licensed under the Apache License, Version 2.0 (the "License");
+[?2004l[?2004h> // you may not use this file except in compliance with the License.
+[?2004l[?2004h> // You may obtain a copy of the License at
+[?2004l[?2004h> //
+[?2004l[?2004h> //     http://www.apache.org/licenses/LICENSE-2.0
+[?2004l[?2004h> //
+[?2004l:[?2004h> // Unless required by applicable law or agreed to in writing, software
+[?2004l[?2004h> // distributed under the License is distributed on an "AS IS" BASIS,
+[?2004l[?2004h> // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+[?2004l[?2004h> // See the License for the specific language governing permissions and
+[?2004l[?2004h> // limitations under the License.
+[?2004l[?2004h> 
+[?2004l[?2004h> //! A deterministic alert ledger. Time and receiver policy are supplied by the caller;
+[?2004l[?2004h> //! the book neither reads a clock nor delivers notifications.
+[?2004l[?2004h> 
+[?2004l[?2004h> use std::collections::{BTreeMap, BTreeSet};
+[?2004l[?2004h> use std::fmt;
+[?2004l[?2004h> 
+[?2004l[?2004h> /// Find the first matching label, including when its value is empty.
+[?2004l[?2004h> pub fn label_value<'a>(
+[?2004l[?2004h>     labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+[?2004l[?2004h>     name: &str,
+[?2004l[?2004h> ) -> Option<&'a str> {
+[?2004l[?2004h>     labels.into_iter().find_map(|(key, value)| (key == name).then_some(value))
+[?2004l[?2004h> }
+[?2004lpush(ReceiverTerms { name: name.into(), horizon, notifications, cap });
+      [?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+[?2004l[?2004h> pub enum Severity {
+[?2004lsecs }[?2004h>     Critical,
+[?2004l[?2004h>     Warning,
+[?2004llf)[?2004h>     None,
+[?2004l[?2004h> }
+[?2004lse[?2004h> 
+[?2004l[?2004h> impl Severity {
+[?2004l[?2004h>     pub const fn as_str(&self) -> &'static str {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::Critical => "critical",
+[?2004l[?2004h>             Self::Warning => "warning",
+[?2004l[?2004h>             Self::None => "none",
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+[?2004l[?2004h> pub enum AlertState {
+[?2004l[?2004h>     Raised,
+[?2004l[?2004h>     Rerouting,
+[?2004l[?2004h>     Lapsed,
+[?2004l[?2004h>     Resolved,
+[?2004l[?2004h>     Abandoned,
+[?2004l[?2004h>     Orphaned,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl AlertState {
+[?2004l[?2004h>     pub const fn is_raised(&self) -> bool { matches!(self, Self::Raised) }
+[?2004l[?2004h>     pub const fn is_rerouting(&self) -> bool { matches!(self, Self::Rerouting) }
+[?2004l[?2004h>     pub const fn is_open(&self) -> bool { self.is_raised() || self.is_rerouting() }
+[?2004l[?2004h>     pub const fn is_closed(&self) -> bool { !self.is_open() }
+[?2004l[?2004h>     pub const fn as_str(&self) -> &'static str {
+[?2004l:Z[?2004h>         match self {
+[?2004l[?2004h>             Self::Raised => "raised",
+[?2004l[?2004h>             Self::Rerouting => "rerouting",
+[?2004l[?2004h>             Self::Lapsed => "lapsed",
+[?2004l[?2004h>             Self::Resolved => "resolved",
+[?2004l[?2004h>             Self::Abandoned => "abandoned",
+[?2004l[?2004h>             Self::Orphaned => "orphaned",
+[?2004l.n[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl fmt::Display for Severity {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl fmt::Display for AlertState {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004lurn Err(AlertError::ZeroCap(r.name.clone())); }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alert {
+    fingerprint: String,
+    receiver: String,
+    check: String,
+    severity: Severity[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub enum AlertError {
+[?2004l[?2004h>     ZeroSlot,
+[?2004l[?2004h>     ZeroCapacity,
+[?2004l[?2004h>     ReceiverTwice(String),
+[?2004l[?2004h>     ZeroNotifications(String),
+[?2004l[?2004h>     ZeroCap(String),
+[?2004l[?2004h>     UnknownReceiver(String),
+[?2004l[?2004h>     ReceiverSilenced(String),
+[?2004l[?2004h>     AlreadyRaised(String),
+[?2004l[?2004h>     BeforeMark { slot: u64, mark: u64 },
+[?2004l[?2004h>     NothingToRaise(String),
+[?2004l[?2004h>     Full,
+[?2004l[?2004h>     ReceiverFull(String),
+[?2004l[?2004h>     NoNotifications(String),
+[?2004l[?2004h>     NoSuchAlert(String),
+[?2004l[?2004h>     NotRaised(String),
+[?2004l[?2004h>     NotRerouting(String),
+[?2004l[?2004h>     NotOpen(String),
+[?2004l[?2004h>     Unreadable,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl fmt::Display for AlertError {
+[?2004l[?2004h>     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+[?2004l[?2004h>         match self {
+[?2004l[?2004h>             Self::ZeroSlot => f.write_str("slot length must be positive"),
+[?2004l[?2004h>             Self::ZeroCapacity => f.write_str("book capacity must be positive"),
+[?2004l[?2004h>             Self::ReceiverTwice(r) => write!(f, "receiver listed twice: {r}"),
+[?2004l[?2004h>             Self::ZeroNotifications(r) => write!(f, "receiver has zero notifications: {r}"),
+[?2004l[?2004h>             Self::ZeroCap(r) => write!(f, "receiver has zero cap: {r}"),
+[?2004l[?2004h>             Self::UnknownReceiver(r) => write!(f, "unknown receiver: {r}"),
+[?2004l[?2004h>             Self::ReceiverSilenced(r) => write!(f, "receiver silenced: {r}"),
+[?2004l[?2004h>             Self::AlreadyRaised(p) => write!(f, "alert already open: {p}"),
+[?2004l[?2004h>             Self::BeforeMark { slot, mark } => write!(f, "slot {slot} is before mark {mark}"),
+[?2004l[?2004h>             Self::NothingToRaise(p) => write!(f, "nothing to raise: {p}"),
+[?2004l[?2004h>             Self::Full => f.write_str("alert book is full"),
+[?2004l[?2004h>             Self::ReceiverFull(r) => write!(f, "receiver is full: {r}"),
+[?2004l[?2004h>             Self::NoNotifications(r) => write!(f, "receiver has no notifications left: {r}"),
+[?2004l[?2004h>             Self::NoSuchAlert(p) => write!(f, "no such alert: {p}"),
+[?2004l[?2004h>             Self::NotRaised(p) => write!(f, "alert is not raised: {p}"),
+[?2004l[?2004h>             Self::NotRerouting(p) => write!(f, "alert is not being rerouted: {p}"),
+[?2004l[?2004h>             Self::NotOpen(p) => write!(f, "alert is not open: {p}"),
+[?2004l[?2004h>             Self::Unreadable => f.write_str("unreadable alert book record"),
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> impl std::error::Error for AlertError {}
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> struct ReceiverTerms {
+[?2004l[?2004h>     name: String,
+[?2004l[?2004h>     horizon: u32,
+[?2004l[?2004h>     notifications: u32,
+[?2004l[?2004h>     cap: u32,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct AlertTerms {
+[?2004l[?2004h>     slot_secs: u64,
+[?2004l[?2004h>     capacity: u32,
+[?2004l[?2004h>     receivers: Vec<ReceiverTerms>,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl AlertTerms {
+[?2004l[?2004h>     pub fn new(slot_secs: u64, capacity: u32) -> Self {
+[?2004l[?2004h>         Self { slot_secs, capacity, receivers: Vec::new() }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn receiver(mut self, name: &str, horizon: u32, notifications: u32, cap: u32) -> Self {
+[?2004l[?2004h>         self.receivers.push(ReceiverTerms { name: name.into(), horizon, notifications, cap });
+[?2004l[?2004h>         self
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn slot_secs(&self) -> u64 { self.slot_secs }
+[?2004l[?2004h>     pub fn capacity(&self) -> u32 { self.capacity }
+[?2004l[?2004h>     pub fn receivers(&self) -> Vec<String> {
+[?2004l[?2004h>         self.receivers.iter().map(|r| r.name.clone()).collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn get(&self, receiver: &str) -> Option<&ReceiverTerms> {
+[?2004liver(receiver.into()))
+    }
+    fn checked_slot(&self, at: u64) -> Result<u64, AlertError> {
+        let slot = at / self.terms.slot_secs;
+        if slot < self.mark { Err(AlertError::BeforeMark { slot, mark: self.mark }) } else { Ok(slot) }
+    }
+    fn find(&self, fingerprint: &str) -> Option<&Alert> {
+        self.alerts.iter().find(|a| [?2004h>         self.receivers.iter().find(|r| r.name == receiver)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn horizon_of(&self, receiver: &str) -> Option<u32> { self.get(receiver).map(|r| r.horizon) }
+[?2004l[?2004h>     pub fn notifications_of(&self, receiver: &str) -> Option<u32> { self.get(receiver).map(|r| r.notifications) }
+[?2004l[?2004h>     pub fn cap_of(&self, receiver: &str) -> Option<u32> { self.get(receiver).map(|r| r.cap) }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn validate(&self) -> Result<(), AlertError> {
+[?2004l[?2004h>         if self.slot_secs == 0 { return Err(AlertError::ZeroSlot); }
+[?2004l[?2004h>         if self.capacity == 0 { return Err(AlertError::ZeroCapacity); }
+[?2004l[?2004h>         let mut seen = BTreeSet::new();
+[?2004l[?2004h>         for r in &self.receivers {
+[?2004l[?2004h>             if !seen.insert(&r.name) { return Err(AlertError::ReceiverTwice(r.name.clone())); }
+[?2004l[?2004h>             if r.notifications == 0 { return Err(AlertError::ZeroNotifications(r.name.clone())); }
+[?2004l[?2004h>             if r.cap == 0 { return Err(AlertError::ZeroCap(r.name.clone())); }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct Alert {
+[?2004l[?2004h>     fingerprint: String,
+[?2004l[?2004h>     receiver: String,
+[?2004l[?2004h>     check: String,
+[?2004l[?2004h>     severity: Severity,
+[?2004l[?2004h>     state: AlertState,
+[?2004l[?2004h>     since: u64,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl Alert {
+[?2004l[?2004h>     pub fn fingerprint(&self) -> &str { &self.fingerprint }
+[?2004l[?2004h>     pub fn receiver(&self) -> &str { &self.receiver }
+[?2004l[?2004h>     pub fn check(&self) -> &str { &self.check }
+[?2004l[?2004h>     pub fn severity(&self) -> Severity { self.severity }
+[?2004l[?2004h>     pub fn state(&self) -> AlertState { self.state }
+[?2004l[?2004h>     pub fn since(&self) -> u64 { self.since }
+[?2004l[?2004h>     pub fn is_open(&self) -> bool { self.state.is_open() }
+[?2004l[?2004h>     pub fn is_closed(&self) -> bool { self.state.is_closed() }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+[?2004l[?2004h> pub struct Tally {
+[?2004l[?2004h>     alerts: u32,
+[?2004l[?2004h>     raised: u32,
+[?2004l[?2004h>     rerouting: u32,
+[?2004l[?2004h>     lapsed: u32,
+[?2004l[?2004h>     resolved: u32,
+[?2004l[?2004h>     abandoned: u32,
+[?2004l[?2004h>     orphaned: u32,
+[?2004l[?2004h>     critical: u32,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl Tally {
+[?2004l[?2004h>     pub fn alerts(&self) -> u32 { self.alerts }
+[?2004l[?2004h>     pub fn raised(&self) -> u32 { self.raised }
+[?2004l[?2004h>     pub fn rerouting(&self) -> u32 { self.rerouting }
+[?2004l[?2004h>     pub fn lapsed(&self) -> u32 { self.lapsed }
+[?2004l[?2004h>     pub fn resolved(&self) -> u32 { self.resolved }
+[?2004l[?2004h>     pub fn abandoned(&self) -> u32 { self.abandoned }
+[?2004l[?2004h>     pub fn orphaned(&self) -> u32 { self.orphaned }
+[?2004l[?2004h>     pub fn open(&self) -> u32 { self.raised + self.rerouting }
+[?2004l[?2004h>     pub fn critical(&self) -> u32 { self.critical }
+[?2004l[?2004h>     pub fn is_empty(&self) -> bool { self.alerts == 0 }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct ReceiverTally {
+[?2004l[?2004h>     receiver: String,
+[?2004l[?2004h>     tally: Tally,
+[?2004l[?2004h> }
+[?2004l[?2004h> impl ReceiverTally {
+[?2004l[?2004h>     pub fn receiver(&self) -> &str { &self.receiver }
+[?2004l[?2004h>     pub fn tally(&self) -> Tally { self.tally }
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq, Default)]
+[?2004l[?2004h> struct ReceiverAccount {
+[?2004l[?2004h>     used: u32,
+[?2004l[?2004h>     last_reset: Option<u64>,
+[?2004l[?2004h>     silenced: bool,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> #[derive(Debug, Clone, PartialEq, Eq)]
+[?2004l[?2004h> pub struct AlertBook {
+[?2004l[?2004h>     terms: AlertTerms,
+[?2004l[?2004h>     mark: u64,
+[?2004l[?2004h>     // Replacing a closed fingerprint removes its old entry and appends the new alert.
+[?2004l[?2004h>     alerts: Vec<Alert>,
+[?2004l[?2004h>     // Keep accounts for removed receivers too, so successive restarts do not refund usage.
+[?2004l[?2004h>     accounts: BTreeMap<String, ReceiverAccount>,
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> impl AlertBook {
+[?2004l[?2004h>     pub fn open(terms: AlertTerms) -> Result<Self, AlertError> {
+[?2004l[?2004h>         terms.validate()?;
+[?2004l[?2004h>         let accounts = terms.receivers.iter()
+[?2004l[?2004h>             .map(|r| (r.name.clone(), ReceiverAccount::default())).collect();
+[?2004l[?2004h>         Ok(Self { terms, mark: 0, alerts: Vec::new(), accounts })
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn terms(&self) -> &AlertTerms { &self.terms }
+[?2004l[?2004h>     pub fn mark(&self) -> u64 { self.mark }
+[?2004l[?2004h>     pub fn open_count(&self) -> u32 { self.alerts.iter().filter(|a| a.is_open()).count() as u32 }
+[?2004l[?2004h> 
+[?2004l[?2004h>     fn receiver_terms(&self, receiver: &str) -> Result<&ReceiverTerms, AlertError> {
+[?2004l[?2004h>         self.terms.get(receiver).ok_or_else(|| AlertError::UnknownReceiver(receiver.into()))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn checked_slot(&self, at: u64) -> Result<u64, AlertError> {
+[?2004l[?2004h>         let slot = at / self.terms.slot_secs;
+[?2004l[?2004h>         if slot < self.mark { Err(AlertError::BeforeMark { slot, mark: self.mark }) } else { Ok(slot) }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn find(&self, fingerprint: &str) -> Option<&Alert> {
+[?2004l[?2004h>         self.alerts.iter().find(|a| a.fingerprint == fingerprint)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn index(&self, fingerprint: &str) -> Result<usize, AlertError> {
+[?2004l[?2004h>         self.alerts.iter().position(|a| a.fingerprint == fingerprint)
+[?2004l[?2004h>             .ok_or_else(|| AlertError::NoSuchAlert(fingerprint.into()))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn check_notifications(&self, receiver: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         if self.notifications_left(receiver).unwrap_or(0) == 0 {
+[?2004l[?2004h>             Err(AlertError::NoNotifications(receiver.into()))
+[?2004l[?2004h>         } else { Ok(()) }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn consume(&mut self, receiver: &str) {
+[?2004l[?2004h>         // Called only after checking the receiver's budget.
+[?2004l[?2004h>         self.accounts.get_mut(receiver).unwrap().used += 1;
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn raise(&mut self, fingerprint: &str, receiver: &str, check: &str, severity: Severity, at: u64) -> Result<(), AlertError> {
+[?2004l[?2004h>         let r = self.receiver_terms(receiver)?;
+[?2004l[?2004h>         if self.accounts[receiver].silenced { return Err(AlertError::ReceiverSilenced(receiver.into())); }
+[?2004l[?2004h>         if self.find(fingerprint).is_some_and(Alert::is_open) { return Err(AlertError::AlreadyRaised(fingerprint.into())); }
+[?2004l[?2004h>         let slot = self.checked_slot(at)?;
+[?2004l[?2004h>         if severity == Severity::None { return Err(AlertError::NothingToRaise(fingerprint.into())); }
+[?2004l[?2004h>         if self.open_count() >= self.terms.capacity { return Err(AlertError::Full); }
+[?2004l[?2004h>         if self.open_of(receiver).unwrap() >= r.cap { return Err(AlertError::ReceiverFull(receiver.into())); }
+[?2004l[?2004h>         self.check_notifications(receiver)?;
+[?2004l[?2004h> 
+[?2004l[?2004h>         self.consume(receiver);
+[?2004l[?2004h>         self.alerts.retain(|a| a.fingerprint != fingerprint);
+[?2004l[?2004h>         self.alerts.push(Alert { fingerprint: fingerprint.into(), receiver: receiver.into(), check: check.into(), severity, state: AlertState::Raised, since: sslot });
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn begin_reroute(&mut self, fingerprint: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         let i = self.index(fingerprint)?;
+[?2004l[?2004h>         if !self.alerts[i].state.is_raised() { return Err(AlertError::NotRaised(fingerprint.into())); }
+[?2004l[?2004h>         self.alerts[i].state = AlertState::Rerouting;
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn rerouted(&mut self, fingerprint: &str, check: &str, severity: Severity, at: u64) -> Result<(), AlertError> {
+[?2004l[?2004h>         let i = self.index(fingerprint)?;
+[?2004l[?2004h>         if !self.alerts[i].state.is_rerouting() { return Err(AlertError::NotRerouting(fingerprint.into())); }
+[?2004l[?2004h>         let slot = self.checked_slot(at)?;
+[?2004l[?2004h>         let receiver = self.alerts[i].receiver.clone();
+[?2004l[?2004h>         self.check_notifications(&receiver)?;
+[?2004l[?2004h>         self.consume(&receiver);
+[?2004l[?2004h>         let a = &mut self.alerts[i];
+[?2004l[?2004h>         if severity == Severity::None {
+[?2004l[?2004h>             a.state = AlertState::Resolved;
+[?2004l[?2004h>         } else {
+[?2004l[?2004h>             a.check = check.into();
+[?2004l[?2004h>             a.severity = severity;
+[?2004l[?2004h>             a.since = slot;
+[?2004l[?2004h>             a.state = AlertState::Raised;
+[?2004l[?2004h>         }
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn resolve(&mut self, fingerprint: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         let i = self.index(fingerprint)?;
+[?2004l[?2004h>         if !self.alerts[i].is_open() { return Err(AlertError::NotOpen(fingerprint.into())); }
+[?2004l[?2004h>         self.alerts[i].state = AlertState::Resolved;
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn reset(&mut self, receiver: &str, at: u64) -> Result<(), AlertError> {
+[?2004l[?2004h>         self.receiver_terms(receiver)?;
+[?2004l[?2004h>         let slot = self.checked_slot(at)?;
+[?2004l[?2004h>         let account = self.accounts.get_mut(receiver).unwrap();
+[?2004l[?2004h>         account.used = 0;
+[?2004l[?2004h>         account.last_reset = Some(slot);
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn silence(&mut self, receiver: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         self.receiver_terms(receiver)?;
+[?2004l[?2004h>         self.accounts.get_mut(receiver).unwrap().silenced = true;
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn unsilence(&mut self, receiver: &str) -> Result<(), AlertError> {
+[?2004l[?2004h>         self.receiver_terms(receiver)?;
+[?2004l[?2004h>         self.accounts.get_mut(receiver).unwrap().silenced = false;
+[?2004l[?2004h>         Ok(())
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn sweep(&mut self, at: u64) -> Result<Vec<String>, AlertError> {
+[?2004l[?2004h>         let slot = self.checked_slot(at)?;
+[?2004l[?2004h>         let mut lapsed = Vec::new();
+[?2004l[?2004h>         for a in &mut self.alerts {
+[?2004l[?2004h>             let horizon = self.terms.horizon_of(&a.receiver).unwrap_or(0);
+[?2004l[?2004h>             if a.state.is_raised() && a.since.saturating_add(u64::from(horizon)) < slot {
+[?2004l[?2004h>                 a.state = AlertState::Lapsed;
+[?2004l[?2004h>                 lapsed.push(a.fingerprint.clone());
+[?2004l[?2004h>             }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         self.mark = slot;
+[?2004l[?2004h>         Ok(lapsed)
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     pub fn alert_of(&self, fingerprint: &str) -> Option<Alert> { self.find(fingerprint).cloned() }
+[?2004l[?2004h>     pub fn state(&self, fingerprint: &str) -> Option<AlertState> { self.find(fingerprint).map(|a| a.state) }
+[?2004l[?2004h>     pub fn firing_as(&self, fingerprint: &str) -> Option<(String, Severity)> {
+[?2004l[?2004h>         self.find(fingerprint).filter(|a| a.is_open()).map(|a| (a.check.clone(), a.severity))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn fresh(&self, a: &Alert) -> u64 {
+[?2004l[?2004h>         a.since.saturating_add(u64::from(self.terms.horizon_of(&a.receiver).unwrap_or(0)))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn fresh_through(&self, fingerprint: &str) -> Option<u64> { self.find(fingerprint).map(|a| self.fresh(a)) }
+[?2004l[?2004h>     fn matching(&self, predicate: impl Fn(&Alert) -> bool) -> Vec<String> {
+[?2004l[?2004h>         self.alerts.iter().filter(|a| predicate(a)).map(|a| a.fingerprint.clone()).collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn fingerprints(&self) -> Vec<String> { self.matching(|_| true) }
+[?2004l[?2004h>     pub fn raised(&self, receiver: &str) -> Vec<String> {
+[?2004l[?2004h>         self.matching(|a| self.terms.get(receiver).is_some() && a.receiver == receiver && a.state.is_raised())
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn rerouting(&self) -> Vec<String> { self.matching(|a| a.state.is_rerouting()) }
+[?2004l[?2004h>     pub fn critical(&self) -> Vec<String> { self.matching(|a| a.is_open() && a.severity == Severity::Critical) }
+[?2004l[?2004h>     pub fn next_lapse(&self, receiver: &str) -> Option<(String, u64)> {
+[?2004l[?2004h>         self.terms.get(receiver)?;
+[?2004l[?2004h>         self.alerts.iter().filter(|a| a.receiver == receiver && a.state.is_raised())
+[?2004l[?2004h>             .min_by_key(|a| self.fresh(a)).map(|a| (a.fingerprint.clone(), self.fresh(a)))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn lapsing_by(&self, slot: u64) -> Vec<String> {
+[?2004l[?2004h>         self.matching(|a| a.state.is_raised() && self.terms.get(&a.receiver).is_some() && self.fresh(a) <= slot)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn open_of(&self, receiver: &str) -> Option<u32> {
+[?2004l[?2004h>         self.terms.get(receiver)?;
+[?2004l[?2004h>         Some(self.alerts.iter().filter(|a| a.receiver == receiver && a.is_open()).count() as u32)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn notifications_left(&self, receiver: &str) -> Option<u32> {
+[?2004l[?2004h>         self.terms.notifications_of(receiver).map(|n| n.saturating_sub(self.accounts[receiver].used))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn is_silenced(&self, receiver: &str) -> Option<bool> {
+[?2004l[?2004h>         self.terms.get(receiver)?;
+[?2004l[?2004h>         Some(self.accounts[receiver].silenced)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn last_reset(&self, receiver: &str) -> Option<u64> {
+[?2004l[?2004h>         self.terms.get(receiver)?;
+[?2004l[?2004h>         self.accounts[receiver].last_reset
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn tally_of(&self, receiver: &str) -> Tally {
+[?2004l[?2004h>         let mut t = Tally::default();
+[?2004l[?2004h>         for a in self.alerts.iter().filter(|a| a.receiver == receiver) {
+[?2004l[?2004h>             t.alerts += 1;
+[?2004l[?2004h>             match a.state {
+[?2004l[?2004h>                 AlertState::Raised => t.raised += 1,
+[?2004l[?2004h>                 AlertState::Rerouting => t.rerouting += 1,
+[?2004l[?2004h>                 AlertState::Lapsed => t.lapsed += 1,
+[?2004l[?2004h>                 AlertState::Resolved => t.resolved += 1,
+[?2004l[?2004h>                 AlertState::Abandoned => t.abandoned += 1,
+[?2004l[?2004h>                 AlertState::Orphaned => t.orphaned += 1,
+[?2004l[?2004h>             }
+[?2004l[?2004h>             if a.is_open() && a.severity == Severity::Critical { t.critical += 1; }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         t
+[?2004l[?2004h>     }
+[?2004l[?2004h>     pub fn tallies(&self) -> Vec<ReceiverTally> {
+[?2004l[?2004h>         self.terms.receivers.iter().map(|r| ReceiverTally { receiver: r.name.clone(), tally: self.tally_of(&r.name) }).collect()
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@c16ada575df2:/app# cat >> src/common/metrics/src/alerts.rs <<'EOF'
+[?2004le[?2004h> 
+[?2004lc[?2004h> // Versioned, length-delimited little-endian encoding. The checksum covers the
+[?2004l }
+        let mut decoder = Decoder(p[?2004h> // complete payload, including the version. No clocks or random seeds enter it.
+[?2004l[?2004h> const RECORD_MAGIC: &[u8] = b"RWALERT\x01";
+[?2004l[?2004h> 
+[?2004l[?2004h> fn checksum(bytes: &[u8]) -> u64 {
+[?2004l[?2004h>     // CRC-64/ECMA-182 detects corruption of both metadata and alert contents.
+[?2004l[?2004h>     let mut crc = 0u64;
+[?2004l [?2004h>     for &byte in bytes {
+[?2004l[?2004h>         crc ^= u64::from(byte) << 56;
+[?2004l[?2004h>         for _ in 0..8 {
+[?2004l[?2004h>             crc = if crc & (1 << 63) != 0 {
+[?2004l[?2004h>                 (crc << 1) ^ 0x42f0_e1eb_a9ea_3693
+[?2004l[?2004h>             } else {
+[?2004l [?2004h>                 crc << 1
+[?2004l[?2004h>             };
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004le[?2004h>     crc
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l3[?2004h> fn put_u64(out: &mut Vec<u8>, value: u64) {
+[?2004l[?2004h>     out.extend_from_slice(&value.to_le_bytes());
+[?2004l[?2004h> }
+[?2004l[?2004h> fn put_string(out: &mut Vec<u8>, value: &str) {
+[?2004l[?2004h>     put_u64(out, value.len() as u64);
+[?2004l[?2004h>     out.extend_from_slice(value.as_bytes());
+[?2004l[?2004h> }
+[?2004l[?2004h> 
+[?2004l[?2004h> /// All reads are bounded by the record, including strings and collection counts.
+[?2004l[?2004h> struct Decoder<'a>(&'a [u8]);
+[?2004l[?2004h> impl<'a> Decoder<'a> {
+[?2004l[?2004h>     fn take(&mut self, count: usize) -> Result<&'a [u8], AlertError> {
+[?2004l[?2004h>         if count > self.0.len() { return Err(AlertError::Unreadable); }
+[?2004l[?2004h>         let (value, rest) = self.0.split_at(count);
+[?2004l[?2004h>         self.0 = rest;
+[?2004l[?2004h>         Ok(value)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn byte(&mut self) -> Result<u8, AlertError> { Ok(self.take(1)?[0]) }
+[?2004l[?2004h>     fn boolean(&mut self) -> Result<bool, AlertError> {
+[?2004l[?2004h>         match self.byte()? {
+[?2004l [?2004h>             0 => Ok(false),
+[?2004l[?2004h>             1 => Ok(true),
+[?2004l>[?2004h>             _ => Err(AlertError::Unreadable),
+[?2004l[?2004h>         }
+[?2004ln[?2004h>     }
+[?2004l[?2004h>     fn u64(&mut self) -> Result<u64, AlertError> {
+[?2004l[?2004h>         Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| AlertError::Unreadable)?))
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn count(&mut self) -> Result<usize, AlertError> {
+[?2004l[?2004h>         let count = usize::try_from(self.u64()?).map_err(|_| AlertError::Unreadable)?;
+[?2004l[?2004h>         if count > self.0.len() { return Err(AlertError::Unreadable); }
+[?2004l [?2004h>         Ok(count)
+[?2004l[?2004h>     }
+[?2004l[?2004h>     fn string(&mut self) -> Result<String, AlertError> {
+[?2004l[?2004h>         let count = self.count()?;
+[?2004l[?2004h>         let value = std::str::from_utf8(self.take(count)?).map_err(|_| AlertError::Unreadable)?;
+[?2004l[?2004h>         Ok(value.into())
+[?2004l[?2004h>     }
+[?2004l [?2004h> }
+[?2004l[?2004h> 
+[?2004l [?2004h> impl AlertBook {
+[?2004lt[?2004h>     /// Write a deterministic snapshot, including accounts of former receivers.
+[?2004l[?2004h>     pub fn write(&self) -> Vec<u8> {
+[?2004l[?2004h>         let mut out = RECORD_MAGIC.to_vec();
+[?2004l [?2004h>         put_u64(&mut out, self.mark);
+[?2004l[?2004h>         put_u64(&mut out, self.accounts.len() as u64);
+[?2004l[?2004h>         for (name, account) in &self.accounts {
+[?2004l[?2004h>             put_string(&mut out, name);
+[?2004l[?2004h>             out.extend_from_slice(&account.used.to_le_bytes());
+[?2004l[?2004h>             out.push(u8::from(account.silenced));
+[?2004l[?2004h>             out.push(u8::from(account.last_reset.is_some()));
+[?2004l[?2004h>             if let Some(slot) = account.last_reset { put_u64(&mut out, slot); }
+[?2004l[?2004h>         }
+[?2004l[?2004h>         put_u64(&mut out, self.alerts.len() as u64);
+[?2004l[?2004h>         for a in &self.alerts {
+[?2004l[?2004h>             put_string(&mut out, &a.fingerprint);
+[?2004l[?2004h>             put_string(&mut out, &a.receiver);
+[?2004l[?2004h>             put_string(&mut out, &a.check);
+[?2004l[?2004h>             out.push(match a.severity { Severity::Critical => 0, Severity::Warning => 1, Severity::None => 2 });
+[?2004l[?2004h>             out.push(match a.state {
+[?2004l[?2004h>                 AlertState::Raised => 0,
+[?2004l[?2004h>                 AlertState::Rerouting => 1,
+[?2004l[?2004h>                 AlertState::Lapsed => 2,
+[?2004l[?2004h>                 AlertState::Resolved => 3,
+[?2004l[?2004h>                 AlertState::Abandoned => 4,
+[?2004l[?2004h>                 AlertState::Orphaned => 5,
+[?2004l[?2004h>             });
+[?2004l[?2004h>             put_u64(&mut out, a.since);
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let crc = checksum(&out);
+[?2004l[?2004h>         put_u64(&mut out, crc);
+[?2004l[?2004h>         out
+[?2004l[?2004h>     }
+[?2004l[?2004h> 
+[?2004l[?2004h>     /// Reopen under new terms without sweeping, refunding usage, or enforcing
+[?2004l[?2004h>     /// newly reduced caps on existing alerts. Interrupted reroutes are abandoned.
+[?2004l[?2004h>     pub fn read(record: &[u8], terms: &AlertTerms) -> Result<Self, AlertError> {
+[?2004l[?2004h>         let mut book = Self::open(terms.clone())?;
+[?2004l[?2004h>         let payload_len = record.len().checked_sub(8).ok_or(AlertError::Unreadable)?;
+[?2004l[?2004h>         let (payload, trailer) = record.split_at(payload_len);
+[?2004l[?2004h>         let expected = u64::from_le_bytes(trailer.try_into().map_err(|_| AlertError::Unreadable)?);
+[?2004l[?2004h>         if checksum(payload) != expected { return Err(AlertError::Unreadable); }
+[?2004l[?2004h>         let mut decoder = Decoder(payload);
+[?2004l[?2004h>         if decoder.take(RECORD_MAGIC.len())? != RECORD_MAGIC { return Err(AlertError::Unreadable); }
+[?2004l[?2004h>         book.mark = decoder.u64()?;
+[?2004l[?2004h>         let accounts = decoder.count()?;
+[?2004l[?2004h>         let mut previous = None;
+[?2004l[?2004h>         for _ in 0..accounts {
+[?2004l[?2004h>             let name = decoder.string()?;
+[?2004l[?2004h>             // Accounts are written in strictly increasing name order.
+[?2004l[?2004h>             if previous.as_ref().is_some_and(|p| p >= &name) { return Err(AlertError::Unreadable); }
+[?2004l[?2004h>             previous = Some(name.clone());
+[?2004l[?2004h>             let used = u32::from_le_bytes(decoder.take(4)?.try_into().map_err(|_| AlertError::Unreadable)?);
+[?2004l[?2004h>             let silenced = decoder.boolean()?;
+[?2004l[?2004h>             let last_reset = if decoder.boolean()? { Some(decoder.u64()?) } else { None };
+[?2004l[?2004h>             book.accounts.insert(name, ReceiverAccount { used, last_reset, silenced });
+[?2004l[?2004h>         }
+[?2004l[?2004h>         let alerts = decoder.count()?;
+[?2004l[?2004h>         let mut seen = BTreeSet::new();
+[?2004l[?2004h>         for _ in 0..alerts {
+[?2004l[?2004h>             let fingerprint = decoder.string()?;
+[?2004l[?2004h>             if !seen.insert(fingerprint.clone()) { return Err(AlertError::Unreadable); }
+[?2004l[?2004h>             let receiver = decoder.string()?;
+[?2004l[?2004h>             if !book.accounts.contains_key(&receiver) { return Err(AlertError::Unreadable); }
+[?2004l[?2004h>             let check = decoder.string()?;
+[?2004l[?2004h>             let severity = match decoder.byte()? {
+[?2004l[?2004h>                 0 => Severity::Critical,
+[?2004l[?2004h>                 1 => Severity::Warning,
+[?2004l[?2004h>                 // No successful transition ever stores severity None.
+[?2004l[?2004h>                 _ => return Err(AlertError::Unreadable),
+[?2004l[?2004h>             };
+[?2004l[?2004h>             let state = match decoder.byte()? {
+[?2004l[?2004h>                 0 => AlertState::Raised,
+[?2004l[?2004h>                 1 => AlertState::Rerouting,
+[?2004l[?2004h>                 2 => AlertState::Lapsed,
+[?2004l[?2004h>                 3 => AlertState::Resolved,
+[?2004l[?2004h>                 4 => AlertState::Abandoned,
+[?2004l[?2004h>                 5 => AlertState::Orphaned,
+[?2004l[?2004h>                 _ => return Err(AlertError::Unreadable),
+[?2004l[?2004h>             };
+[?2004l[?2004h>             let since = decoder.u64()?;
+[?2004l[?2004h>             let state = if state.is_rerouting() {
+[?2004l[?2004h>                 AlertState::Abandoned
+[?2004l[?2004h>             } else if state.is_open() && terms.get(&receiver).is_none() {
+[?2004l[?2004h>                 AlertState::Orphaned
+[?2004l[?2004h>             } else { state };
+[?2004l[?2004h>             book.alerts.push(Alert { fingerprint, receiver, check, severity, state, since });
+[?2004l[?2004h>         }
+[?2004l[?2004h>         if !decoder.0.is_empty() { return Err(AlertError::Unreadable); }
+[?2004l[?2004h>         Ok(book)
+[?2004l[?2004h>     }
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@c16ada575df2:/app# rustfmt --edition 2024 src/common/metrics/src/alerts.rs
+[?2004l[?2004hroot@c16ada575df2:/app# cargo test --offline -p risingwave_common_metrics --lib > /tmp/alerts-cargo-test.log 2>&1
+[?2004l[?2004hroot@c16ada575df2:/app# tail -50 /tmp/alerts-cargo-test.log; git diff --stat; rustc --edition 2024 --crate-type lib src/common/metrics/src/alerts.rs -o /tmp/libaalerts.rlib
+[?2004l   Compiling risingwave_common_metrics v3.2.0-alpha (/app/src/common/metrics)
+    Finished `test` profile [unoptimized] target(s) in 6.87s
+     Running unittests src/lib.rs (target/debug/deps/risingwave_common_metrics-0727f55b28d08aa0)
+
+running 12 tests
+test monitor::in_mem::tests::test_count_map ... ok
+test guarded_metrics::tests::test_short_lived_guarded_gauge ... ok
+test guarded_metrics::tests::test_label_guarded_metrics_drop ... ok
+test relabeled_metric::tests::test_aggregation_follows_the_effective_first_label ... ok
+test monitor::in_mem::tests::test_count_map_drop ... ok
+test relabeled_metric::tests::test_debug_passthrough_and_distinct_groups ... ok
+test relabeled_metric::tests::test_max_aggregation_update_clone_and_drop ... ok
+test relabeled_metric::tests::test_max_aggregation_ignores_absent_contributions ... ok
+test relabeled_metric::tests::test_min_aggregation_ignores_absent_contributions ... ok
+test relabeled_metric::tests::test_min_aggregation_ignores_uninitialized_handles ... ok
+test relabeled_metric::tests::test_sum_aggregation_update_clone_and_drop ... ok
+test relabeled_metric::tests::test_concurrent_adds_and_sets_keep_exported_value_consistent ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+ src/common/metrics/src/lib.rs | 12 [32m+++++++[m[31m-----[m
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[7m--More--[K(END)[27m[K/mp/alert_book_checks.rs <<'EOF'
+Pattern not found
+[K mut b = AlertBook::open(AlertTerms::new[?2004hroot@c16ada575df2:/app# #[path = "/app/src/common/metrics/src/alerts.rs"]
+[?2004l[?2004hroot@c16ada575df2:/app# mod alerts;
+[?2004lbash: mod: command not found
+[?2004hroot@c16ada575df2:/app# use alerts::*;
+[?2004l:bash: use: command not found
+[?2004hroot@c16ada575df2:/app# fn terms() -> AlertTerms {
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     AlertTerms::new(10, 3).receiver("pager", 1, 3, 2).receiver("email", 0, 4, 2)
+[?2004lbash: syntax error near unexpected token `10,'
+[?2004hroot@c16ada575df2:/app# }
+[?2004l()bash: syntax error near unexpected token `}'
+[?2004hroot@c16ada575df2:/app# #[test]
+[?2004l[?2004hroot@c16ada575df2:/app# fn lifecycle() {
+[?2004l)bash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     let mut b = AlertBook::open(terms()).unwrap();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     b.raise("a", "pager", "c", Severity::Critical, 10).unwrap();
+[?2004lbash: syntax error near unexpected token `"a",'
+[?2004hroot@c16ada575df2:/app#     b.raise("b", "pager", "c", Severity::Warning, 20).unwrap();
+[?2004lbash: syntax error near unexpected token `"b",'
+[?2004hroot@c16ada575df2:/app#     b.raise("c", "email", "c", Severity::Critical, 10).unwrap();
+[?2004lbash: syntax error near unexpected token `"c",'
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.next_lapse("pager"), Some(("a".into(), 2)));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.lapsing_by(2), ["a", "c"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.sweep(20).unwrap(), ["c"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     b.begin_reroute("a").unwrap();
+[?2004lbash: syntax error near unexpected token `"a"'
+[?2004hroot@c16ada575df2:/app#     assert!(b.sweep(30).unwrap().is_empty());
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     b.silence("pager").unwrap();
+[?2004lfbash: syntax error near unexpected token `"pager"'
+[?2004hroot@c16ada575df2:/app#     b.rerouted("a", "new", Severity::Warning, 30).unwrap();
+[?2004lbash: syntax error near unexpected token `"a",'
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.fingerprints(), ["a", "b", "c"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.notifications_left("pager"), Some(0));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.sweep(40).unwrap(), ["b"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.sweep(50).unwrap(), ["a"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     b.raise("c", "email", "new", Severity::Warning, 50).unwrap();
+[?2004lbash: syntax error near unexpected token `"c",'
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.fingerprints(), ["a", "b", "c"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     b.reset("pager", 50).unwrap();
+[?2004lbash: syntax error near unexpected token `"pager",'
+[?2004hroot@c16ada575df2:/app#     b.unsilence("pager").unwrap();
+[?2004lbash: syntax error near unexpected token `"pager"'
+[?2004hroot@c16ada575df2:/app#     b.raise("a", "pager", "x", Severity::Critical, 50).unwrap();
+[?2004lbash: syntax error near unexpected token `"a",'
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.fingerprints(), ["b", "c", "a"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     b.begin_reroute("a").unwrap();
+[?2004lbash: syntax error near unexpected token `"a"'
+[?2004hroot@c16ada575df2:/app#     b.rerouted("a", "ignored", Severity::None, 60).unwrap();
+[?2004lbash: syntax error near unexpected token `"a",'
+[?2004hroot@c16ada575df2:/app#     let a = b.alert_of("a").unwrap();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     assert_eq!(a.check(), "x");
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(a.severity(), Severity::Critical);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(a.since(), 5);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(a.state(), AlertState::Resolved);
+[?2004lobash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(b.firing_as("a"), None);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app# }
+[?2004lbash: syntax error near unexpected token `}'
+[?2004hroot@c16ada575df2:/app# #[test]
+[?2004l[?2004hroot@c16ada575df2:/app# fn persistence_and_retuning() {
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     let mut b = AlertBook::open(terms()).unwrap();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     b.raise("a", "pager", "c", Severity::Critical, 10).unwrap();
+[?2004lbash: syntax error near unexpected token `"a",'
+[?2004hroot@c16ada575df2:/app#     b.raise("b", "pager", "c", Severity::Warning, 20).unwrap();
+[?2004lbash: syntax error near unexpected token `"b",'
+[?2004hroot@c16ada575df2:/app#     b.raise("c", "email", "c", Severity::Critical, 10).unwrap();
+[?2004lbash: syntax error near unexpected token `"c",'
+[?2004hroot@c16ada575df2:/app#     b.reset("email", 20).unwrap();
+[?2004lbash: syntax error near unexpected token `"email",'
+[?2004hroot@c16ada575df2:/app#     b.silence("pager").unwrap();
+[?2004lbash: syntax error near unexpected token `"pager"'
+[?2004hroot@c16ada575df2:/app#     let bytes = b.write();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     assert_eq!(bytes, b.write());
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(AlertBook::read(&bytes, &terms()).unwrap(), b);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     b.begin_reroute("b").unwrap();
+[?2004lbash: syntax error near unexpected token `"b"'
+[?2004hroot@c16ada575df2:/app#     let new = AlertTerms::new(1, 1).receiver("pager", 0, 1, 1).receiver("new", 0, 1, 1);
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     let mut restored = AlertBook::read(&b.write(), &new).unwrap();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.state("b"), Some(AlertState::Abandoned));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.state("c"), Some(AlertState::Orphaned));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.fresh_through("c"), Some(1));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.notifications_left("pager"), Some(0));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.notifications_left("new"), Some(1));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.is_silenced("pager"), Some(true));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.tally_of("pager").abandoned(), 1);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.tally_of("email").orphaned(), 1);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.fingerprints(), ["a", "b", "c"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.sweep(2).unwrap(), ["a"]);
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     let restored = AlertBook::read(&restored.write(), &terms()).unwrap();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.last_reset("email"), Some(2));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.notifications_left("pager"), Some(1));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#     assert_eq!(restored.state("c"), Some(AlertState::Orphaned));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app# }
+[?2004lbash: syntax error near unexpected token `}'
+[?2004hroot@c16ada575df2:/app# #[test]
+[?2004l[?2004hroot@c16ada575df2:/app# fn corruption() {
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     let mut b = AlertBook::open(terms()).unwrap();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     b.raise("日本語", "pager", "", Severity::Critical, 0).unwrap();
+[?2004lbash: syntax error near unexpected token `$'"\346\227\245\346\234\254\350\252\236",''
+[?2004hroot@c16ada575df2:/app#     let record = b.write();
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#     for i in 0..record.len() {
+[?2004lbash: syntax error near unexpected token `('
+[?2004hroot@c16ada575df2:/app#         assert_eq!(AlertBook::read(&record[..i], &terms()), Err(AlertError::Unreadable));
+[?2004lbash: !: event not found
+[?2004hroot@c16ada575df2:/app#         for bit in 0..8 {
+[?2004l[?2004h>             let mut bad = record.clone();
+[?2004lbash: syntax error near unexpected token `let'
+[?2004hroot@c16ada575df2:/app#             bad[i] ^= 1 << bit;
+[?2004l[?2004h>             assert_eq!(AlertBook::read(&bad, &terms()), Err(AlertError::Unreadable));
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     let mut bad = record.clone();
+[?2004l[?2004h>     bad.push(0);
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&bad, &terms()), Err(AlertError::Unreadable));
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&[], &AlertTerms::new(0, 0)), Err(AlertError::ZeroSlot));
+[?2004l[?2004h>     let empty = AlertBook::open(AlertTerms::new(1, 1)).unwrap();
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&empty.write(), empty.terms()).unwrap(), empty);
+[?2004l[?2004h> }
+[?2004l[?2004h> #[test]
+[?2004l[?2004h> fn refusal_order_and_atomicity() {
+[?2004l[?2004h>     let mut b = AlertBook::open(AlertTerms::new(1, 1).receiver("p", 0, 1, 1)).unwrap();
+[?2004l[?2004h>     b.raise("f", "p", "c", Severity::Warning, 0).unwrap();
+[?2004l[?2004h>     b.begin_reroute("f").unwrap();
+[?2004l[?2004h>     b.sweep(2).unwrap();
+[?2004l[?2004h>     b.silence("p").unwrap();
+[?2004l[?2004h>     let old = b.clone();
+[?2004l[?2004h>     assert_eq!(b.raise("f", "unknown", "", Severity::None, 0), Err(AlertError::UnknownReceiver("unknown".into())));
+[?2004l[?2004h>     assert_eq!(b.raise("f", "p", "", Severity::None, 0), Err(AlertError::ReceiverSilenced("p".into())));
+[?2004l[?2004h>     assert_eq!(b.rerouted("f", "", Severity::None, 0), Err(AlertError::BeforeMark { slot: 0, mark: 2 }));
+[?2004l[?2004h>     assert_eq!(b.rerouted("f", "", Severity::None, 2), Err(AlertError::NoNotifications("p".into())));
+[?2004l[?2004h>     assert_eq!(b, old);
+[?2004l[?2004h>     b.unsilence("p").unwrap();
+[?2004l[?2004h>     assert_eq!(b.raise("f", "p", "", Severity::None, 0), Err(AlertError::AlreadyRaised("f".into())));
+[?2004l[?2004h>     assert_eq!(b.raise("g", "p", "", Severity::None, 0), Err(AlertError::BeforeMark { slot: 0, mark: 2 }));
+[?2004l[?2004h>     assert_eq!(b.raise("g", "p", "", Severity::None, 2), Err(AlertError::NothingToRaise("g".into())));
+[?2004l[?2004h>     assert_eq!(b.raise("g", "p", "", Severity::Warning, 2), Err(AlertError::Full));
+[?2004l[?2004h> }
+[?2004l[?2004h> #[test]
+[?2004l[?2004h> fn boundaries_and_labels() {
+[?2004l[?2004h>     assert_eq!(label_value([("x", ""), ("x", "later")], "x"), Some(""));
+[?2004l[?2004h>     assert_eq!(label_value([("X", "1")], "x"), None);
+[?2004l[?2004h>     let mut b = AlertBook::open(AlertTerms::new(1, 2).receiver("", u32::MAX, 2, 2)).unwrap();
+[?2004l[?2004h>     b.raise("a", "", "", Severity::Critical, u64::MAX).unwrap();
+[?2004l[?2004h>     b.raise("b", "", "", Severity::Critical, u64::MAX - 1).unwrap();
+[?2004l[?2004h>     assert_eq!(b.fresh_through("a"), Some(u64::MAX));
+[?2004l[?2004h>     assert_eq!(b.next_lapse(""), Some(("a".into(), u64::MAX)));
+[?2004l[?2004h>     assert!(b.sweep(u64::MAX).unwrap().is_empty());
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&b.write(), b.terms()).unwrap(), b);
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004h> rustc --edition 2024 --test /tmp/alert_book_checks.rs -o /tmp/alert_book_checks && /tmp/alert_book_checks
+[?2004l[?2004h> ^C[?2004l[?2004h[?2004l
+[?2004hroot@c16ada575df2:/app# export GIT_PAGER=cat PAGER=cat
+[?2004l[?2004hroot@c16ada575df2:/app# cat > /tmp/alert_book_checks.rs <<'EOF'
+[?2004l[?2004h> #[path = "/app/src/common/metrics/src/alerts.rs"]
+[?2004l[?2004h> mod alerts;
+[?2004l[?2004h> use alerts::*;
+[?2004l[?2004h> fn terms() -> AlertTerms { AlertTerms::new(10, 3).receiver("p", 1, 3, 2).receiver("e", 0, 4, 2) }
+[?2004l[?2004h> #[test]
+[?2004l[?2004h> fn lifecycle() {
+[?2004l[?2004h>     let mut b = AlertBook::open(terms()).unwrap();
+[?2004l[?2004h>     b.raise("a", "p", "c", Severity::Critical, 10).unwrap();
+[?2004l[?2004h>     b.raise("b", "p", "c", Severity::Warning, 20).unwrap();
+[?2004l[?2004h>     b.raise("c", "e", "c", Severity::Critical, 10).unwrap();
+[?2004l[?2004h>     assert_eq!(b.next_lapse("p"), Some(("a".into(), 2)));
+[?2004l[?2004h>     assert_eq!(b.lapsing_by(2), ["a", "c"]);
+[?2004l[?2004h>     assert_eq!(b.sweep(20).unwrap(), ["c"]);
+[?2004l[?2004h>     b.begin_reroute("a").unwrap();
+[?2004l[?2004h>     assert!(b.sweep(30).unwrap().is_empty());
+[?2004l[?2004h>     b.silence("p").unwrap();
+[?2004l[?2004h>     b.rerouted("a", "new", Severity::Warning, 30).unwrap();
+[?2004l[?2004h>     assert_eq!(b.fingerprints(), ["a", "b", "c"]);
+[?2004l[?2004h>     assert_eq!(b.notifications_left("p"), Some(0));
+[?2004l[?2004h>     assert_eq!(b.sweep(40).unwrap(), ["b"]);
+[?2004l[?2004h>     assert_eq!(b.sweep(50).unwrap(), ["a"]);
+[?2004l[?2004h>     b.reset("p", 50).unwrap();
+[?2004l[?2004h>     b.unsilence("p").unwrap();
+[?2004l[?2004h>     b.raise("a", "p", "x", Severity::Critical, 50).unwrap();
+[?2004l[?2004h>     assert_eq!(b.fingerprints(), ["b", "c", "a"]);
+[?2004l[?2004h>     b.begin_reroute("a").unwrap();
+[?2004l[?2004h>     b.rerouted("a", "ignored", Severity::None, 60).unwrap();
+[?2004l[?2004h>     let a = b.alert_of("a").unwrap();
+[?2004l[?2004h>     assert_eq!(a.check(), "x");
+[?2004l[?2004h>     assert_eq!(a.severity(), Severity::Critical);
+[?2004l[?2004h>     assert_eq!(a.since(), 5);
+[?2004l[?2004h>     assert_eq!(a.state(), AlertState::Resolved);
+[?2004l[?2004h> }
+[?2004l[?2004h> #[test]
+[?2004l[?2004h> fn restart() {
+[?2004l[?2004h>     let mut b = AlertBook::open(terms()).unwrap();
+[?2004l[?2004h>     b.raise("a", "p", "c", Severity::Critical, 10).unwrap();
+[?2004l[?2004h>     b.raise("b", "p", "c", Severity::Warning, 20).unwrap();
+[?2004l[?2004h>     b.raise("c", "e", "c", Severity::Critical, 10).unwrap();
+[?2004l[?2004h>     b.reset("e", 20).unwrap();
+[?2004l[?2004h>     b.silence("p").unwrap();
+[?2004l[?2004h>     assert_eq!(b.write(), b.write());
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&b.write(), &terms()).unwrap(), b);
+[?2004l[?2004h>     b.begin_reroute("b").unwrap();
+[?2004l[?2004h>     let new = AlertTerms::new(1, 1).receiver("p", 0, 1, 1);
+[?2004l[?2004h>     let r = AlertBook::read(&b.write(), &new).unwrap();
+[?2004l[?2004h>     assert_eq!(r.state("b"), Some(AlertState::Abandoned));
+[?2004l[?2004h>     assert_eq!(r.state("c"), Some(AlertState::Orphaned));
+[?2004l[?2004h>     assert_eq!(r.notifications_left("p"), Some(0));
+[?2004l[?2004h>     assert_eq!(r.is_silenced("p"), Some(true));
+[?2004l[?2004h>     let r = AlertBook::read(&r.write(), &terms()).unwrap();
+[?2004l[?2004h>     assert_eq!(r.notifications_left("p"), Some(1));
+[?2004l[?2004h>     assert_eq!(r.last_reset("e"), Some(2));
+[?2004l[?2004h> }
+[?2004l[?2004h> #[test]
+[?2004l[?2004h> fn corruption() {
+[?2004l[?2004h>     let mut b = AlertBook::open(terms()).unwrap();
+[?2004l[?2004h>     b.raise("f", "p", "", Severity::Critical, 0).unwrap();
+[?2004l[?2004h>     let record = b.write();
+[?2004l[?2004h>     for i in 0..record.len() {
+[?2004l[?2004h>         assert_eq!(AlertBook::read(&record[..i], &terms()), Err(AlertError::Unreadable));
+[?2004l[?2004h>         for bit in 0..8 {
+[?2004l[?2004h>             let mut bad = record.clone();
+[?2004l[?2004h>             bad[i] ^= 1 << bit;
+[?2004l[?2004h>             assert_eq!(AlertBook::read(&bad, &terms()), Err(AlertError::Unreadable));
+[?2004l[?2004h>         }
+[?2004l[?2004h>     }
+[?2004l[?2004h>     let mut bad = record.clone();
+[?2004l[?2004h>     bad.push(0);
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&bad, &terms()), Err(AlertError::Unreadable));
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&[], &AlertTerms::new(0, 0)), Err(AlertError::ZeroSlot));
+[?2004l[?2004h>     let empty = AlertBook::open(AlertTerms::new(1, 1)).unwrap();
+[?2004l[?2004h>     assert_eq!(AlertBook::read(&empty.write(), empty.terms()).unwrap(), empty);
+[?2004l[?2004h> }
+[?2004l[?2004h> #[test]
+[?2004l[?2004h> fn atomicity_and_boundaries() {
+[?2004l[?2004h>     assert_eq!(label_value([("x", ""), ("x", "later")], "x"), Some(""));
+[?2004l[?2004h>     let mut b = AlertBook::open(AlertTerms::new(1, 1).receiver("p", u32::MAX, 1, 1)).unwrap();
+[?2004l[?2004h>     b.raise("f", "p", "c", Severity::Critical, u64::MAX).unwrap();
+[?2004l[?2004h>     assert_eq!(b.fresh_through("f"), Some(u64::MAX));
+[?2004l[?2004h>     assert!(b.sweep(u64::MAX).unwrap().is_empty());
+[?2004l[?2004h>     b.begin_reroute("f").unwrap();
+[?2004l[?2004h>     b.silence("p").unwrap();
+[?2004l[?2004h>     let old = b.clone();
+[?2004l[?2004h>     assert_eq!(b.raise("f", "unknown", "", Severity::None, 0), Err(AlertError::UnknownReceiver("unknown".into())));
+[?2004l[?2004h>     assert_eq!(b.raise("f", "p", "", Severity::None, 0), Err(AlertError::ReceiverSilenced("p".into())));
+[?2004l[?2004h>     assert_eq!(b.rerouted("f", "", Severity::None, 0), Err(AlertError::BeforeMark { slot: 0, mark: u64::MAX }));
+[?2004l[?2004h>     assert_eq!(b.rerouted("f", "", Severity::None, u64::MAX), Err(AlertError::NoNotifications("p".into())));
+[?2004l[?2004h>     assert_eq!(b, old);
+[?2004l[?2004h> }
+[?2004l[?2004h> EOF
+[?2004l[?2004hroot@c16ada575df2:/app# rustc --edition 2024 -A dead_code --test /tmp/alert_book_checks.rs -o /tmp/alert_book_checks && /tmp/alert_book_checks
+[?2004l
+running 4 tests
+test lifecycle ... [32mok[m
+test atomicity_and_boundaries ... [32mok[m
+test restart ... [32mok[m
+test corruption ... [32mok[m
+
+test result: [32mok[m. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[?2004hroot@c16ada575df2:/app# git --no-pager diff --check; git status --short; git --no-pager diff -- src/common/metrics/src/lib.rs; rustfmt --edition 2024 --check srcc/common/metrics/src/alerts.rs
+[?2004l [31mM[m src/common/metrics/src/lib.rs
+[31m??[m src/common/metrics/src/alerts.rs
+[1mdiff --git a/src/common/metrics/src/lib.rs b/src/common/metrics/src/lib.rs[m
+[1mindex 9f54fd3..34b244d 100644[m
+[1m--- a/src/common/metrics/src/lib.rs[m
+[1m+++ b/src/common/metrics/src/lib.rs[m
+[36m@@ -30,6 +30,8 @@[m [muse tracing_subscriber::Layer;[m
+ use tracing_subscriber::layer::Context;[m
+ use tracing_subscriber::registry::LookupSpan;[m
+ [m
+[32m+[m[32mpub mod alerts;[m
+[32m+[m
+ mod error_metrics;[m
+ mod gauge_ext;[m
+ mod guarded_metrics;[m
+[36m@@ -149,11 +151,11 @@[m [mimpl PartialOrd for MetricLevel {[m
+ }[m
+ [m
+ pub fn get_label<T: std::str::FromStr>(metric: &Metric, label: &str) -> Option<T> {[m
+[31m-    metric[m
+[31m-        .get_label()[m
+[31m-        .iter()[m
+[31m-        .find(|lp| lp.name() == label)[m
+[31m-        .and_then(|lp| lp.value().parse::<T>().ok())[m
+[32m+[m[32m    alerts::label_value([m
+[32m+[m[32m        metric.get_label().iter().map(|lp| (lp.name(), lp.value())),[m
+[32m+[m[32m        label,[m
+[32m+[m[32m    )[m
+[32m+[m[32m    .and_then(|value| value.parse::<T>().ok())[m
+ }[m
+ [m
+ // Must ensure the label exists and can be parsed into `T`[m
+[?2004hroot@c16ada575df2:/app# 
